@@ -12,6 +12,7 @@ dependencies = [
   "Pillow==11.3.0",
   "pillow-heif==1.1.1",
   "numpy==2.3.2",
+  "pypng==0.20220715.0",
   "scipy==1.16.1",
 ]
 
