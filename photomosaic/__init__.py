@@ -69,6 +69,24 @@ from .layout import (
     normalize_fit_mode,
     target_cell_bounds,
 )
+from .assignment import (
+    COST_VERSION,
+    SCORE_VERSION,
+    DEFAULT_COST_MATRIX_LIMIT_BYTES,
+    DEFAULT_DESCRIPTOR_CHUNK_PIXELS,
+    AssignmentResult,
+    AssignmentSettings,
+    CellAssignment,
+    CostCalculation,
+    PreviewData,
+    SourceImage,
+    blend_rgb,
+    build_preview_data,
+    calculate_costs,
+    solve_assignment,
+    source_from_pool_item,
+    source_item_id,
+)
 
 __version__ = "0.1.0"
 
@@ -136,4 +154,20 @@ __all__ = [
     "validate_output_size",
     "normalize_fit_mode",
     "target_cell_bounds",
+    "COST_VERSION",
+    "SCORE_VERSION",
+    "DEFAULT_COST_MATRIX_LIMIT_BYTES",
+    "DEFAULT_DESCRIPTOR_CHUNK_PIXELS",
+    "AssignmentResult",
+    "AssignmentSettings",
+    "CellAssignment",
+    "CostCalculation",
+    "PreviewData",
+    "SourceImage",
+    "blend_rgb",
+    "build_preview_data",
+    "calculate_costs",
+    "solve_assignment",
+    "source_from_pool_item",
+    "source_item_id",
 ]

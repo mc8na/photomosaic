@@ -251,9 +251,10 @@ def normalize_fit_mode(fit_mode: str) -> str:
 
 def srgb_to_linear(srgb: np.ndarray) -> np.ndarray:
     """Convert encoded sRGB to linear sRGB at the documented 0.04045 breakpoint."""
-    channels = np.asarray(srgb, dtype=np.float64)
+    original = np.asarray(srgb)
+    channels = np.asarray(original, dtype=np.float64)
     if channels.size:
-        if channels.max() > 1.0:
+        if np.issubdtype(original.dtype, np.integer) or channels.max() > 1.0:
             channels = channels / 255.0
     return np.where(channels <= 0.04045, channels / 12.92,
                     ((channels + 0.055) / 1.055) ** 2.4).astype(np.float64)

@@ -1,0 +1,483 @@
+"""T4 cost calculation, one-to-one assignment, scores, and preview contracts.
+
+Numerical conventions: inputs are oriented uint8 sRGB; target and source means
+are computed in linear sRGB; Lab uses T3's D65 conversion. Blend v1 mixes
+linear-light pixels toward the linear-light target-cell mean, encodes to sRGB,
+and rounds with NumPy's nearest-even ``rint`` to uint8 before describing them.
+Cost v1 is the mean of ``2*dL**2 + da**2 + db**2`` over sixteen spatial bins.
+Same-input determinism is specified for a fixed NumPy/SciPy implementation;
+cross-version solver and floating-point reproducibility is not promised.
+
+The cost-matrix limit is a conservative estimate for T4-owned arrays and
+working storage, not a process RSS limit. It excludes caller-owned images,
+Python/allocator overhead, and unbounded third-party native allocations.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from fractions import Fraction
+import hashlib
+import json
+import math
+from numbers import Integral, Real
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+from .layout import (
+    Crop,
+    CropBounds,
+    LayoutError,
+    LayoutResult,
+    all_crop_positions,
+    linear_srgb_to_lab,
+    partition_axis,
+    srgb_to_linear,
+    target_cell_bounds,
+)
+
+
+COST_VERSION = 1
+SCORE_VERSION = 1
+DEFAULT_COST_MATRIX_LIMIT_BYTES = 512 * 1024 * 1024
+DEFAULT_DESCRIPTOR_CHUNK_PIXELS = 262_144
+_CROP_TIE_ORDER = ("center", "start", "end")
+
+
+@dataclass(frozen=True)
+class SourceImage:
+    """One eligible pool item, retaining a stable ID and oriented RGB pixels."""
+
+    source_id: str
+    rgb: np.ndarray
+
+
+@dataclass(frozen=True)
+class AssignmentSettings:
+    blend_strength: float = 0.0
+    cell_chunk_size: int = 8
+    photo_chunk_size: int = 32
+    descriptor_chunk_pixels: int = DEFAULT_DESCRIPTOR_CHUNK_PIXELS
+    max_cost_matrix_bytes: int = DEFAULT_COST_MATRIX_LIMIT_BYTES
+
+    def __post_init__(self) -> None:
+        value = self.blend_strength
+        if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+            raise LayoutError("Blend strength must be a finite number from 0 to 0.5")
+        if not 0.0 <= float(value) <= 0.5:
+            raise LayoutError("Blend strength must be between 0 and 0.5 inclusive")
+        for name in ("cell_chunk_size", "photo_chunk_size", "descriptor_chunk_pixels",
+                     "max_cost_matrix_bytes"):
+            item = getattr(self, name)
+            if isinstance(item, bool) or not isinstance(item, Integral) or item < 1:
+                raise LayoutError(f"{name} must be an integer of at least 1")
+
+
+@dataclass(frozen=True)
+class CostCalculation:
+    source_ids: tuple[str, ...]
+    cell_bounds: tuple[CropBounds, ...]
+    target_descriptors: np.ndarray
+    target_cell_mean_linear: np.ndarray
+    costs: np.ndarray
+    crop_indices: np.ndarray
+    crop_options: tuple[tuple[Crop, Crop, Crop], ...]
+    blend_strength: float
+    cost_version: int = COST_VERSION
+
+
+@dataclass(frozen=True)
+class CellAssignment:
+    cell_index: int
+    row: int
+    column: int
+    source_id: str
+    crop: Crop
+    target_cell_bounds: CropBounds
+    target_cell_mean_linear: tuple[float, float, float]
+    cost: float
+
+
+@dataclass(frozen=True)
+class AssignmentResult:
+    assignment_id: str
+    target_id: str
+    cell_assignments: tuple[CellAssignment, ...]
+    total_cost: float
+    rmse: float
+    relative_match_score: float
+    relaxed_total_cost: float
+    relaxed_rmse: float
+    relaxed_relative_match_score: float
+    score_version: int = SCORE_VERSION
+    cost_version: int = COST_VERSION
+
+
+@dataclass(frozen=True)
+class PreviewData:
+    """T5/T6 handoff: exact T3 target crop and the scored source crop per cell."""
+
+    target_id: str
+    layout: LayoutResult
+    target_crop: Crop
+    source_ids: tuple[str, ...]
+    cell_assignments: tuple[CellAssignment, ...]
+    blend_strength: float
+    assignment: AssignmentResult
+    cost_calculation: CostCalculation
+    cost_version: int = COST_VERSION
+    score_version: int = SCORE_VERSION
+
+
+def source_item_id(item: object) -> str:
+    """Return a stable ID for a T2 PoolItem; path distinguishes included duplicates."""
+    record = getattr(item, "record", item)
+    path = getattr(record, "path", getattr(item, "path", None))
+    digest = getattr(item, "content_hash", None)
+    if not digest:
+        rgb = getattr(record, "rgb_srgb", None)
+        if rgb is None:
+            raise LayoutError("Source item needs a content hash or decoded RGB pixels")
+        digest = hashlib.sha256(np.ascontiguousarray(rgb).tobytes()).hexdigest()
+    if path is None:
+        raise LayoutError("Source item needs a stable path")
+    identity = json.dumps([str(digest), str(Path(path).resolve())], separators=(",", ":"))
+    return "src-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def source_from_pool_item(item: object) -> SourceImage:
+    record = getattr(item, "record", item)
+    if not getattr(record, "success", True) or not getattr(item, "included", True):
+        raise LayoutError("Source item must be successful and included")
+    rgb = getattr(record, "rgb_srgb", None)
+    return SourceImage(source_item_id(item), rgb)
+
+
+def _validate_rgb(rgb: np.ndarray, name: str) -> np.ndarray:
+    pixels = np.asarray(rgb)
+    if (pixels.ndim != 3 or pixels.shape[2] != 3 or pixels.dtype != np.uint8
+            or pixels.shape[0] < 1 or pixels.shape[1] < 1):
+        raise LayoutError(f"{name} must be a non-empty H x W x 3 uint8 sRGB array")
+    return pixels
+
+
+def _validate_inputs(layout: LayoutResult, target: np.ndarray,
+                     sources: Sequence[SourceImage], settings: AssignmentSettings):
+    target_pixels = _validate_rgb(target, "Target")
+    if not isinstance(sources, Sequence):
+        raise LayoutError("Sources must be a sequence of SourceImage items")
+    if not layout.cells:
+        raise LayoutError("Cannot assign a layout with zero cells")
+    if len(sources) < len(layout.cells):
+        raise LayoutError("Eligible source count must be at least the cell count")
+    if any(not isinstance(source, SourceImage) for source in sources):
+        raise LayoutError("Sources must contain only SourceImage items")
+    source_ids = [source.source_id for source in sources]
+    if any(not isinstance(source_id, str) or not source_id.strip() for source_id in source_ids):
+        raise LayoutError("Every source needs a non-empty stable source_id")
+    if len(set(source_ids)) != len(source_ids):
+        raise LayoutError("Source IDs must be unique")
+    if target_pixels.shape[1] != layout.target_crop.source_width or target_pixels.shape[0] != layout.target_crop.source_height:
+        raise LayoutError("Target dimensions do not match layout target geometry")
+    if (layout.grid.cell_count != len(layout.cells)
+            or layout.grid.columns < 1 or layout.grid.rows < 1):
+        raise LayoutError("Layout cell geometry is inconsistent")
+    for source in sources:
+        _validate_rgb(source.rgb, f"Source {source.source_id}")
+    cell_count = len(layout.cells)
+    source_count = len(sources)
+    descriptor_transients = int(settings.descriptor_chunk_pixels) * 3 * 8 * 16
+    target_arrays = cell_count * (4 * 4 * 3 * 8 + 3 * 8) * 2
+    cost_assignment = cell_count * source_count * (8 + 1 + 8 + 8)
+    metadata_allowance = cell_count * 256 + source_count * 2048
+    working_bytes = cost_assignment + target_arrays + descriptor_transients + metadata_allowance
+    if working_bytes > settings.max_cost_matrix_bytes:
+        raise LayoutError(
+            f"Cost and assignment working set requires {working_bytes:,} bytes, exceeding the configured "
+            f"limit of {settings.max_cost_matrix_bytes:,} bytes"
+        )
+    return target_pixels
+
+
+def _mean_linear(pixels: np.ndarray, chunk_pixels: int) -> np.ndarray:
+    total = np.zeros(3, dtype=np.float64)
+    count = pixels.shape[0] * pixels.shape[1]
+    for row in pixels:
+        for offset in range(0, pixels.shape[1], chunk_pixels):
+            sample = row[offset:offset + chunk_pixels]
+            total += srgb_to_linear(sample.astype(np.float64) / 255.0).sum(axis=0)
+    return total / count
+
+
+def _bin_edges(length: int) -> tuple[tuple[int, int], ...]:
+    if length < 4:
+        positions = np.floor((np.arange(4, dtype=np.float64) + 0.5) * length / 4.0).astype(int)
+        positions = np.clip(positions, 0, length - 1)
+        return tuple((int(position), int(position + 1)) for position in positions)
+    edges = partition_axis(length, 4)
+    return tuple((edges[index], edges[index + 1]) for index in range(4))
+
+
+def blend_rgb(source_rgb: np.ndarray, target_mean_linear: Sequence[float],
+              strength: float,
+              chunk_pixels: int = DEFAULT_DESCRIPTOR_CHUNK_PIXELS) -> np.ndarray:
+    """Apply blend v1 and return uint8 sRGB; useful to preview/render the same tile."""
+    source = _validate_rgb(source_rgb, "Source crop")
+    if isinstance(strength, bool) or not isinstance(strength, Real) or not math.isfinite(strength) or not 0 <= strength <= 0.5:
+        raise LayoutError("Blend strength must be between 0 and 0.5 inclusive")
+    if isinstance(chunk_pixels, bool) or not isinstance(chunk_pixels, Integral) or chunk_pixels < 1:
+        raise LayoutError("chunk_pixels must be an integer of at least 1")
+    target_mean = np.asarray(target_mean_linear, dtype=np.float64)
+    if target_mean.shape != (3,) or not np.isfinite(target_mean).all() or np.any(target_mean < 0) or np.any(target_mean > 1):
+        raise LayoutError("Target mean must contain three finite linear-sRGB channels in [0, 1]")
+    output = np.empty_like(source)
+    for row_index, row in enumerate(source):
+        for offset in range(0, source.shape[1], int(chunk_pixels)):
+            section = row[offset:offset + int(chunk_pixels)]
+            linear = srgb_to_linear(section.astype(np.float64) / 255.0)
+            blended = linear * (1.0 - float(strength)) + target_mean * float(strength)
+            encoded = np.where(blended <= 0.0031308, blended * 12.92,
+                               1.055 * np.power(blended, 1.0 / 2.4) - 0.055)
+            output[row_index, offset:offset + len(section)] = np.clip(
+                np.rint(encoded * 255.0), 0, 255
+            ).astype(np.uint8)
+    return output
+
+
+def _blended_descriptor(source: np.ndarray, crop: Crop, target_mean: np.ndarray,
+                        strength: float, chunk_pixels: int) -> np.ndarray:
+    return _descriptor_for_bounds(source, crop.bounds, target_mean, strength, chunk_pixels)
+
+
+def _descriptor_for_bounds(source: np.ndarray, bounds: CropBounds,
+                           target_mean: np.ndarray | None, strength: float,
+                           chunk_pixels: int) -> np.ndarray:
+    pixels = source[bounds.y0:bounds.y1, bounds.x0:bounds.x1]
+    x_bins = _bin_edges(pixels.shape[1])
+    y_bins = _bin_edges(pixels.shape[0])
+    result = np.empty((4, 4, 3), dtype=np.float64)
+    for row, (y0, y1) in enumerate(y_bins):
+        for column, (x0, x1) in enumerate(x_bins):
+            total = np.zeros(3, dtype=np.float64)
+            pixel_count = (y1 - y0) * (x1 - x0)
+            for image_row in pixels[y0:y1]:
+                for offset in range(x0, x1, chunk_pixels):
+                    sample = image_row[offset:min(offset + chunk_pixels, x1)]
+                    linear = srgb_to_linear(sample.astype(np.float64) / 255.0)
+                    if strength:
+                        mixed = linear * (1.0 - strength) + target_mean * strength
+                        encoded = np.where(mixed <= 0.0031308, mixed * 12.92,
+                                           1.055 * np.power(mixed, 1.0 / 2.4) - 0.055)
+                        quantized = np.clip(np.rint(encoded * 255.0), 0, 255).astype(np.uint8)
+                        linear = srgb_to_linear(quantized.astype(np.float64) / 255.0)
+                    total += linear.sum(axis=0)
+            mean = total / pixel_count
+            result[row, column] = linear_srgb_to_lab(mean)
+    return result
+
+
+def _cost(target_descriptor: np.ndarray, source_descriptor: np.ndarray) -> float:
+    difference = target_descriptor - source_descriptor
+    values = 2.0 * difference[..., 0] ** 2 + difference[..., 1] ** 2 + difference[..., 2] ** 2
+    return float(np.mean(values, dtype=np.float64))
+
+
+def calculate_costs(layout: LayoutResult, target: np.ndarray,
+                    sources: Sequence[SourceImage],
+                    settings: AssignmentSettings | None = None) -> CostCalculation:
+    """Calculate selected-crop costs in cell/photo chunks, retaining crop indices."""
+    if settings is None:
+        settings = AssignmentSettings()
+    if not isinstance(settings, AssignmentSettings):
+        raise LayoutError("settings must be an AssignmentSettings instance")
+    target_pixels = _validate_inputs(layout, target, sources, settings)
+    sorted_sources = tuple(sorted(sources, key=lambda source: source.source_id))
+    ids = tuple(source.source_id for source in sorted_sources)
+    bounds = target_cell_bounds(layout, target_pixels)
+    if any(cell.width < 1 or cell.height < 1 for cell in bounds):
+        raise LayoutError("Target crop is too small for the layout: a target cell has zero pixels")
+    target_descriptors = np.stack(tuple(
+        _descriptor_for_bounds(target_pixels, cell, None, 0.0,
+                               settings.descriptor_chunk_pixels)
+        for cell in bounds
+    ))
+    target_means = np.stack(tuple(
+        _mean_linear(target_pixels[cell.y0:cell.y1, cell.x0:cell.x1], settings.descriptor_chunk_pixels)
+        for cell in bounds
+    ))
+    crop_options = tuple(
+        tuple(next(crop for crop in all_crop_positions(source.rgb.shape[1], source.rgb.shape[0], layout.grid.nominal_aspect)
+                   if crop.position == position) for position in _CROP_TIE_ORDER)
+        for source in sorted_sources
+    )
+    costs = np.empty((len(bounds), len(sorted_sources)), dtype=np.float64)
+    crop_indices = np.empty((len(bounds), len(sorted_sources)), dtype=np.uint8)
+    strength = float(settings.blend_strength)
+    for cell_start in range(0, len(bounds), settings.cell_chunk_size):
+        cell_end = min(cell_start + settings.cell_chunk_size, len(bounds))
+        for photo_start in range(0, len(sorted_sources), settings.photo_chunk_size):
+            photo_end = min(photo_start + settings.photo_chunk_size, len(sorted_sources))
+            for cell_index in range(cell_start, cell_end):
+                for source_index in range(photo_start, photo_end):
+                    best_cost = math.inf
+                    best_crop = 0
+                    for crop_index, crop in enumerate(crop_options[source_index]):
+                        descriptor = _blended_descriptor(
+                            sorted_sources[source_index].rgb, crop, target_means[cell_index],
+                            strength, settings.descriptor_chunk_pixels,
+                        )
+                        candidate = _cost(target_descriptors[cell_index], descriptor)
+                        if candidate < best_cost:
+                            best_cost, best_crop = candidate, crop_index
+                    costs[cell_index, source_index] = best_cost
+                    crop_indices[cell_index, source_index] = best_crop
+    for array in (target_descriptors, target_means, costs, crop_indices):
+        array.setflags(write=False)
+    return CostCalculation(ids, bounds, target_descriptors, target_means, costs,
+                           crop_indices, crop_options, strength)
+
+
+def _assignment_costs(costs: np.ndarray, rows: Sequence[int],
+                      columns: Sequence[int]) -> tuple[float, ...]:
+    if not rows:
+        return ()
+    row_indices, column_indices = linear_sum_assignment(costs[np.ix_(rows, columns)])
+    return tuple(float(costs[rows[row], columns[column]])
+                 for row, column in zip(row_indices, column_indices))
+
+
+def _objective(costs: np.ndarray, rows: Sequence[int], columns: Sequence[int]) -> Fraction:
+    return sum((Fraction.from_float(value) for value in _assignment_costs(costs, rows, columns)),
+               Fraction())
+
+
+def _stable_assignment(costs: np.ndarray, source_ids: tuple[str, ...]) -> tuple[int, ...]:
+    row_count, column_count = costs.shape
+    if row_count == 0:
+        raise LayoutError("Cannot assign zero target cells")
+    if column_count < row_count:
+        raise LayoutError("Eligible source count must be at least the cell count")
+    available = list(range(column_count))
+    rows = list(range(row_count))
+    optimum = _objective(costs, rows, available)
+    chosen: list[int] = []
+    for row in rows:
+        selected = None
+        for column in sorted(available, key=lambda index: source_ids[index]):
+            remaining_columns = [item for item in available if item != column]
+            remaining_rows = list(range(row + 1, row_count))
+            remaining_costs = _assignment_costs(costs, remaining_rows, remaining_columns)
+            candidate_total = sum((Fraction.from_float(value) for value in remaining_costs),
+                                  Fraction.from_float(float(costs[row, column])))
+            if candidate_total == optimum:
+                selected = column
+                optimum = sum((Fraction.from_float(value) for value in remaining_costs), Fraction())
+                break
+        if selected is None:
+            raise LayoutError("Could not resolve a stable optimal assignment")
+        chosen.append(selected)
+        available.remove(selected)
+    return tuple(chosen)
+
+
+def _score(total_cost: float, cell_count: int) -> tuple[float, float]:
+    rmse = math.sqrt(total_cost / cell_count)
+    return rmse, 100.0 * max(0.0, 1.0 - rmse / 30.0)
+
+
+def solve_assignment(layout: LayoutResult, target_id: str,
+                     calculation: CostCalculation) -> AssignmentResult:
+    if not isinstance(target_id, str) or not target_id.strip():
+        raise LayoutError("Target needs a non-empty stable target_id")
+    if not isinstance(calculation, CostCalculation):
+        raise LayoutError("calculation must be a CostCalculation instance")
+    if calculation.cost_version != COST_VERSION:
+        raise LayoutError("Cost calculation uses an unsupported cost version")
+    costs = calculation.costs
+    if (not isinstance(costs, np.ndarray) or costs.dtype != np.float64
+            or costs.ndim != 2 or costs.shape[0] == 0
+            or costs.shape[1] != len(calculation.source_ids)
+            or not np.isfinite(costs).all() or np.any(costs < 0.0)):
+        raise LayoutError("Cost calculation must contain finite, non-negative float64 costs")
+    if (any(not isinstance(source_id, str) or not source_id.strip()
+            for source_id in calculation.source_ids)
+            or len(set(calculation.source_ids)) != len(calculation.source_ids)):
+        raise LayoutError("Cost calculation must have unique, non-empty source IDs")
+    if (costs.shape[0] != len(layout.cells)
+            or len(calculation.cell_bounds) != costs.shape[0]
+            or len(calculation.target_descriptors) != costs.shape[0]
+            or len(calculation.target_cell_mean_linear) != costs.shape[0]
+            or len(calculation.crop_options) != costs.shape[1]
+            or any(len(options) != 3 for options in calculation.crop_options)
+            or not isinstance(calculation.crop_indices, np.ndarray)
+            or calculation.crop_indices.shape != costs.shape
+            or calculation.crop_indices.dtype != np.uint8
+            or np.any(calculation.crop_indices > 2)):
+        raise LayoutError("Cost calculation does not match the layout and source contracts")
+    target_descriptors = np.asarray(calculation.target_descriptors)
+    target_means = np.asarray(calculation.target_cell_mean_linear)
+    if (target_descriptors.shape != (costs.shape[0], 4, 4, 3)
+            or not np.isfinite(target_descriptors).all()
+            or target_means.shape != (costs.shape[0], 3)
+            or not np.isfinite(target_means).all()
+            or np.any(target_means < 0.0) or np.any(target_means > 1.0)):
+        raise LayoutError("Cost calculation contains invalid target descriptors or means")
+    selected_columns = _stable_assignment(costs, calculation.source_ids)
+    cell_assignments = []
+    selected_costs = []
+    for cell_index, source_index in enumerate(selected_columns):
+        crop = calculation.crop_options[source_index][int(calculation.crop_indices[cell_index, source_index])]
+        cell = layout.cells[cell_index]
+        cost = float(costs[cell_index, source_index])
+        selected_costs.append(cost)
+        cell_assignments.append(CellAssignment(
+            cell_index, cell.row, cell.column, calculation.source_ids[source_index], crop,
+            calculation.cell_bounds[cell_index],
+            tuple(float(value) for value in calculation.target_cell_mean_linear[cell_index]), cost,
+        ))
+    total_cost = math.fsum(selected_costs)
+    rmse, score = _score(total_cost, len(cell_assignments))
+    relaxed_total = math.fsum(float(value) for value in np.min(costs, axis=1))
+    relaxed_rmse, relaxed_score = _score(relaxed_total, len(cell_assignments))
+    identity = {
+        "target": target_id,
+        "cost_version": COST_VERSION,
+        "score_version": SCORE_VERSION,
+        "blend": calculation.blend_strength.hex(),
+        "assignments": [
+            [item.cell_index, item.source_id, item.crop.position,
+             item.crop.bounds.x0, item.crop.bounds.y0,
+             item.crop.bounds.x1, item.crop.bounds.y1, item.cost.hex()]
+            for item in cell_assignments
+        ],
+    }
+    assignment_id = "assignment-v1-" + hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return AssignmentResult(assignment_id, target_id, tuple(cell_assignments), total_cost,
+                            rmse, score, relaxed_total, relaxed_rmse, relaxed_score,
+                            SCORE_VERSION, COST_VERSION)
+
+
+def build_preview_data(layout: LayoutResult, target_id: str, target: np.ndarray,
+                       sources: Sequence[SourceImage],
+                       settings: AssignmentSettings | None = None) -> PreviewData:
+    if not isinstance(target_id, str) or not target_id.strip():
+        raise LayoutError("Target needs a non-empty stable target_id")
+    calculation = calculate_costs(layout, target, sources, settings)
+    assignment = solve_assignment(layout, target_id, calculation)
+    return PreviewData(target_id, layout, layout.target_crop, calculation.source_ids,
+                       assignment.cell_assignments, calculation.blend_strength,
+                       assignment, calculation, COST_VERSION, SCORE_VERSION)
+
+
+__all__ = [
+    "COST_VERSION", "SCORE_VERSION", "DEFAULT_COST_MATRIX_LIMIT_BYTES",
+    "DEFAULT_DESCRIPTOR_CHUNK_PIXELS", "SourceImage", "AssignmentSettings",
+    "CostCalculation", "CellAssignment", "AssignmentResult", "PreviewData",
+    "source_item_id", "source_from_pool_item", "blend_rgb", "calculate_costs",
+    "solve_assignment", "build_preview_data",
+]
