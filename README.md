@@ -30,3 +30,19 @@ python -m unittest discover -s tests -v
 
 The foundation test uses a programmatically generated synthetic PNG fixture and
 does not require personal photographs or external fixtures.
+
+## T1 image records
+
+`photomosaic.probe_image()` and `photomosaic.decode_image()` provide image-only
+probing and normalization for JPEG, PNG, TIFF, still WebP, P6 PPM, HEIC/HEIF,
+and formats whose installed decoder support is verified. Decoding selects the
+first frame, applies image orientation exactly once, and records the policy.
+Untagged images are explicitly assumed to be sRGB. ICC profiles are converted
+to sRGB; malformed or unsupported color metadata requires
+`approved_color_fallback=True` and that approval is recorded. Alpha is
+composited over white in linear sRGB light. The default decoded-pixel limit is
+250 million pixels and may be configured per call.
+
+Malformed, unsupported, corrupt, codec-unavailable, memory-limited, and
+oversized files return a per-file `ImageRecord.error` instead of raising through
+a batch boundary. Original files are never modified.
