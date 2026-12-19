@@ -1,0 +1,482 @@
+"""Image pool inventory and private per-session analysis caching."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+from typing import Iterable, Iterator
+
+import numpy as np
+from PIL import Image
+
+from .images import (
+    DEFAULT_DECODED_PIXEL_LIMIT,
+    ImageError,
+    ImageRecord,
+    decode_image,
+    probe_image,
+)
+
+
+T2_CACHE_VERSION = 1
+DEFAULT_POOL_COUNT_LIMIT = 5000
+DEFAULT_IMPORT_FILE_LIMIT = 500
+DEFAULT_MAX_FILE_BYTES = 100 * 1024 * 1024
+DEFAULT_SESSION_STORAGE_LIMIT = 2 * 1024 * 1024 * 1024
+DEFAULT_ANALYSIS_RESOURCE_LIMIT = 500_000_000
+DEFAULT_THUMBNAIL_SIZE = 256
+
+
+@dataclass(frozen=True)
+class PoolLimits:
+    max_files_per_import: int = DEFAULT_IMPORT_FILE_LIMIT
+    max_pool_count: int = DEFAULT_POOL_COUNT_LIMIT
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
+    per_file_decoded_pixels: int = DEFAULT_DECODED_PIXEL_LIMIT
+    session_storage_bytes: int = DEFAULT_SESSION_STORAGE_LIMIT
+    analysis_resource_pixels: int = DEFAULT_ANALYSIS_RESOURCE_LIMIT
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("max_files_per_import", self.max_files_per_import),
+            ("max_pool_count", self.max_pool_count),
+            ("max_file_bytes", self.max_file_bytes),
+            ("per_file_decoded_pixels", self.per_file_decoded_pixels),
+            ("session_storage_bytes", self.session_storage_bytes),
+            ("analysis_resource_pixels", self.analysis_resource_pixels),
+        ):
+            if value < 1:
+                raise ValueError(f"{name} must be at least 1")
+
+
+@dataclass(frozen=True)
+class NormalizationSettings:
+    thumbnail_size: int = DEFAULT_THUMBNAIL_SIZE
+    decoded_pixel_limit: int = DEFAULT_DECODED_PIXEL_LIMIT
+    approved_color_fallback: bool = False
+    color_policy: str = "sRGB normalization"
+    transparency: str = "linear sRGB over white"
+    first_frame_policy: str = "first displayed frame"
+
+    def __post_init__(self) -> None:
+        if self.thumbnail_size < 1:
+            raise ValueError("thumbnail_size must be at least 1")
+        if self.decoded_pixel_limit < 1:
+            raise ValueError("decoded_pixel_limit must be at least 1")
+
+
+@dataclass
+class PoolItem:
+    record: ImageRecord
+    content_hash: str | None = None
+    duplicate: bool = False
+    duplicate_group: str | None = None
+    included: bool = True
+    thumbnail: np.ndarray | None = None
+
+    @property
+    def path(self) -> str:
+        return self.record.path
+
+
+@dataclass
+class DuplicateGroup:
+    content_hash: str
+    paths: list[str] = field(default_factory=list)
+    included_count: int = 0
+
+
+class PrivateAnalysisCache:
+    """A private, per-session cache for thumbnails and metadata."""
+
+    def __init__(
+        self,
+        session_dir: str | Path | None = None,
+        storage_limit: int = DEFAULT_SESSION_STORAGE_LIMIT,
+    ) -> None:
+        if storage_limit < 1:
+            raise ValueError("storage_limit must be at least 1")
+        self.storage_limit = storage_limit
+        owns_root = session_dir is None
+        if session_dir is None:
+            session_dir = tempfile.mkdtemp(prefix="photomosaic-session-")
+        self.root = Path(session_dir)
+        self._owns_root = owns_root
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._private_permissions(self.root)
+        self.entries_dir = self.root / "analysis-cache"
+        self.entries_dir.mkdir(parents=True, exist_ok=True)
+        self._private_permissions(self.entries_dir)
+        self._cleaned = False
+
+    @staticmethod
+    def _private_permissions(path: Path) -> None:
+        os.chmod(path, 0o700)
+
+    def _directory_size(self) -> int:
+        total = 0
+        for path in self.entries_dir.rglob("*"):
+            if path.is_file():
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    def cache_key(
+        self,
+        content_hash: str,
+        settings: NormalizationSettings,
+    ) -> str:
+        payload = {
+            "cache_version": T2_CACHE_VERSION,
+            "source_sha256": content_hash,
+            "settings": asdict(settings),
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def get_or_create(
+        self,
+        record: ImageRecord,
+        content_hash: str,
+        settings: NormalizationSettings,
+    ) -> tuple[np.ndarray | None, ImageRecord, str | None]:
+        if not record.success or record.rgb_srgb is None:
+            return None, record, None
+
+        key = self.cache_key(content_hash, settings)
+        entry = self.entries_dir / key
+        thumbnail_path = entry / "thumbnail.png"
+        metadata_path = entry / "metadata.json"
+
+        if thumbnail_path.is_file() and metadata_path.is_file():
+            try:
+                with Image.open(thumbnail_path) as image:
+                    thumbnail = np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
+                metadata = json.loads(metadata_path.read_text("utf-8"))
+                cached_record = metadata.get("record")
+                expected_record = _serializable_record(record, content_hash)
+                cached_record = dict(cached_record) if isinstance(cached_record, dict) else None
+                if cached_record:
+                    cached_record.pop("path", None)
+                expected_record.pop("path", None)
+                if (cached_record != expected_record
+                        or metadata.get("cache_key") != key
+                        or thumbnail.shape != _thumbnail(record.rgb_srgb, settings.thumbnail_size).shape):
+                    raise ValueError("cached record is stale")
+                return thumbnail, record, key
+            except (OSError, ValueError, MemoryError, json.JSONDecodeError):
+                shutil.rmtree(entry, ignore_errors=True)
+
+        try:
+            entry.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(entry, 0o700)
+            thumbnail = _thumbnail(record.rgb_srgb, settings.thumbnail_size)
+
+            thumbnail_bytes = _png_bytes(thumbnail)
+            metadata_bytes = json.dumps(
+                {"cache_key": key, "record": _serializable_record(record, content_hash)},
+                sort_keys=True,
+            ).encode("utf-8")
+            if len(thumbnail_bytes) + len(metadata_bytes) + self._directory_size() > self.storage_limit:
+                shutil.rmtree(entry, ignore_errors=True)
+                return None, record, "session_storage_limit"
+
+            thumbnail_tmp = entry / "thumbnail.png.tmp"
+            metadata_tmp = entry / "metadata.json.tmp"
+            thumbnail_tmp.write_bytes(thumbnail_bytes)
+            os.chmod(thumbnail_tmp, 0o600)
+            metadata_tmp.write_bytes(metadata_bytes)
+            os.chmod(metadata_tmp, 0o600)
+            thumbnail_tmp.replace(thumbnail_path)
+            metadata_tmp.replace(metadata_path)
+            return thumbnail, record, key
+        except (OSError, ValueError, MemoryError) as exc:
+            shutil.rmtree(entry, ignore_errors=True)
+            return None, record, "cache_error"
+
+    def invalidate(self, content_hash: str | None = None) -> int:
+        if content_hash is None:
+            count = sum(1 for path in self.entries_dir.iterdir() if path.is_dir())
+            shutil.rmtree(self.entries_dir, ignore_errors=True)
+            self.entries_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(self.entries_dir, 0o700)
+            return count
+
+        removed = 0
+        for entry in list(self.entries_dir.iterdir()):
+            metadata_path = entry / "metadata.json"
+            if not metadata_path.is_file():
+                continue
+            try:
+                metadata = json.loads(metadata_path.read_text("utf-8"))
+                record = metadata.get("record", {})
+                if record.get("content_hash") == content_hash:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed += 1
+            except (OSError, json.JSONDecodeError):
+                pass
+        return removed
+
+    def close(self) -> None:
+        self.cleanup()
+
+    def cleanup(self) -> None:
+        if not self._cleaned:
+            shutil.rmtree(self.entries_dir, ignore_errors=True)
+            if self._owns_root:
+                shutil.rmtree(self.root, ignore_errors=True)
+            self._cleaned = True
+
+    def __enter__(self) -> "PrivateAnalysisCache":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.cleanup()
+
+
+def _png_bytes(rgb: np.ndarray) -> bytes:
+    from io import BytesIO
+
+    buffer = BytesIO()
+    Image.fromarray(rgb).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _thumbnail(rgb: np.ndarray, size: int) -> np.ndarray:
+    height, width = rgb.shape[:2]
+    thumb_width = max(1, width)
+    thumb_height = max(1, height)
+    scale = min(size / thumb_width, size / thumb_height)
+    if scale != 1:
+        thumb_width = max(1, round(thumb_width * scale))
+        thumb_height = max(1, round(thumb_height * scale))
+    return np.asarray(Image.fromarray(rgb).resize((thumb_width, thumb_height), Image.Resampling.LANCZOS), dtype=np.uint8)
+
+
+def _serializable_record(record: ImageRecord, content_hash: str | None = None) -> dict:
+    metadata = record.metadata
+    policy = record.policy
+    return {
+        "path": record.path,
+        "success": record.success,
+        "format": record.format,
+        "size": list(record.size) if record.size else None,
+        "content_hash": content_hash,
+        "metadata": {
+            "format": metadata.format,
+            "mime_type": metadata.mime_type,
+            "original_size": list(metadata.original_size) if metadata.original_size else None,
+            "original_mode": metadata.original_mode,
+            "frame_count": metadata.frame_count,
+            "selected_frame": metadata.selected_frame,
+            "exif_orientation": metadata.exif_orientation,
+            "icc_profile_present": metadata.icc_profile_present,
+            "nclx_profile_present": metadata.nclx_profile_present,
+            "nclx_profile": metadata.nclx_profile,
+        },
+        "policy": asdict(policy) if policy is not None else None,
+        "error": {"code": record.error.code, "message": record.error.message} if record.error else None,
+    }
+
+
+def content_hash(path: str | Path) -> str:
+    source = Path(path)
+    digest = hashlib.sha256()
+    with source.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class ImagePool:
+    """Inventory and duplicate policy over T1 ImageRecords."""
+
+    def __init__(
+        self,
+        limits: PoolLimits | None = None,
+        cache: PrivateAnalysisCache | None = None,
+        settings: NormalizationSettings | None = None,
+        include_duplicates: bool = False,
+    ) -> None:
+        self.limits = limits or PoolLimits()
+        self.cache = cache or PrivateAnalysisCache(storage_limit=(limits or PoolLimits()).session_storage_bytes)
+        self.settings = settings or NormalizationSettings(decoded_pixel_limit=self.limits.per_file_decoded_pixels)
+        self.include_duplicates = include_duplicates
+        self.items: list[PoolItem] = []
+        self.duplicate_groups: dict[str, DuplicateGroup] = {}
+        self._include_by_hash: dict[str, bool] = {}
+        self._analysis_resource_pixels_used = 0
+
+    @property
+    def inventory(self) -> list[PoolItem]:
+        return list(self.items)
+
+    @property
+    def errors(self) -> list[PoolItem]:
+        return [item for item in self.items if not item.record.success]
+
+    @property
+    def usable(self) -> list[PoolItem]:
+        return [item for item in self.items if item.record.success and item.included]
+
+    @property
+    def records(self) -> list[ImageRecord]:
+        return [item.record for item in self.usable]
+
+    def import_files(
+        self,
+        paths: Iterable[str | Path],
+        include_duplicates: bool | None = None,
+    ) -> list[PoolItem]:
+        if include_duplicates is not None:
+            self.include_duplicates = include_duplicates
+        incoming = [Path(path) for path in paths]
+        if len(incoming) > self.limits.max_files_per_import:
+            allowed = incoming[: self.limits.max_files_per_import]
+            rejected = incoming[self.limits.max_files_per_import :]
+        else:
+            allowed = incoming
+            rejected = []
+
+        imported: list[PoolItem] = []
+        for source in rejected:
+            if len(self.items) >= self.limits.max_pool_count:
+                error = ImageError("pool_limit", f"Pool count limit of {self.limits.max_pool_count} reached")
+            else:
+                error = ImageError("pool_limit", f"Import exceeds pool import limit of {self.limits.max_files_per_import} files")
+            record = ImageRecord(path=str(source), success=False, error=error)
+            item = PoolItem(record=record)
+            if len(self.items) < self.limits.max_pool_count:
+                self.items.append(item)
+                imported.append(item)
+
+        for source in allowed:
+            if len(self.items) >= self.limits.max_pool_count:
+                record = ImageRecord(
+                    path=str(source),
+                    success=False,
+                    error=ImageError("pool_limit", f"Pool count limit of {self.limits.max_pool_count} reached"),
+                )
+                item = PoolItem(record=record)
+                imported.append(item)
+                continue
+
+            try:
+                if not source.is_file():
+                    record = probe_image(source, decoded_pixel_limit=self.settings.decoded_pixel_limit)
+                    digest = None
+                else:
+                    size = source.stat().st_size
+                    if size > self.limits.max_file_bytes:
+                        record = ImageRecord(path=str(source), success=False, error=ImageError("pool_limit", f"File exceeds per-file byte limit of {self.limits.max_file_bytes}"))
+                        digest = None
+                    else:
+                        digest = content_hash(source)
+                        record = probe_image(source, decoded_pixel_limit=self.settings.decoded_pixel_limit)
+                        if record.success:
+                            analysis_pixels = record.size[0] * record.size[1] if record.size else 0
+                            if (analysis_pixels > self.limits.analysis_resource_pixels
+                                    or self._analysis_resource_pixels_used + analysis_pixels > self.limits.analysis_resource_pixels):
+                                record.success = False
+                                record.error = ImageError("analysis_resource_limit", f"Analysis-resource limit of {self.limits.analysis_resource_pixels} pixels reached")
+                            else:
+                                record = decode_image(source, decoded_pixel_limit=self.settings.decoded_pixel_limit, approved_color_fallback=self.settings.approved_color_fallback)
+                                if record.success:
+                                    final_digest = content_hash(source)
+                                    if final_digest != digest:
+                                        record = ImageRecord(path=str(source), success=False, error=ImageError("corrupt_input", "Source changed while it was being imported"))
+                                        digest = None
+            except (OSError, MemoryError) as exc:
+                record = ImageRecord(path=str(source), success=False, error=ImageError("memory_error" if isinstance(exc, MemoryError) else "corrupt_input", str(exc)))
+                digest = None
+
+            item = PoolItem(record=record, content_hash=digest)
+            if digest:
+                group = self.duplicate_groups.get(digest)
+                item.duplicate = group is not None
+                item.duplicate_group = digest
+                if group is None:
+                    group = DuplicateGroup(content_hash=digest)
+                    self.duplicate_groups[digest] = group
+                group.paths.append(str(source))
+                item.included = False if not record.success else self._include_by_hash.get(digest, self.include_duplicates if item.duplicate else True)
+            self.items.append(item)
+            imported.append(item)
+
+            if record.success and digest:
+                analysis_pixels = record.size[0] * record.size[1] if record.size else 0
+                thumbnail, _, cache_error = self.cache.get_or_create(record, digest, self.settings)
+                if cache_error == "session_storage_limit":
+                    record.success = False
+                    record.error = ImageError("session_storage_limit", f"Session storage limit of {self.cache.storage_limit} bytes reached")
+                elif cache_error == "cache_error":
+                    record.success = False
+                    record.error = ImageError("cache_error", "Private analysis cache could not store the thumbnail")
+                else:
+                    self._analysis_resource_pixels_used += analysis_pixels
+                    item.thumbnail = thumbnail
+            if digest:
+                group = self.duplicate_groups.get(digest)
+                if group:
+                    group.included_count = sum(
+                        1 for candidate in self.items
+                        if candidate.content_hash == digest
+                        and candidate.record.success
+                        and candidate.included
+                    )
+        return imported
+
+    def set_duplicate_inclusion(self, content_hash: str, included: bool) -> None:
+        self._include_by_hash[content_hash] = included
+        seen_successful = 0
+        for item in self.items:
+            if item.content_hash == content_hash:
+                if item.record.success:
+                    seen_successful += 1
+                    item.included = included or seen_successful == 1
+                else:
+                    item.included = False
+        group = self.duplicate_groups.get(content_hash)
+        if group:
+            group.included_count = sum(1 for item in self.items if item.content_hash == content_hash and item.record.success and item.included)
+
+    def set_path_inclusion(self, path: str | Path, included: bool) -> None:
+        target = str(Path(path))
+        for item in self.items:
+            if item.path == target:
+                item.included = included
+                item.included = included
+                if item.content_hash:
+                    group = self.duplicate_groups.get(item.content_hash)
+                    if group:
+                        group.included_count = sum(1 for candidate in self.items if candidate.content_hash == item.content_hash and candidate.included)
+                return
+
+    def __iter__(self) -> Iterator[PoolItem]:
+        return iter(self.usable)
+
+
+Pool = ImagePool
+SessionCache = PrivateAnalysisCache
+AnalysisCache = PrivateAnalysisCache
+
+__all__ = [
+    "T2_CACHE_VERSION",
+    "PoolLimits",
+    "NormalizationSettings",
+    "PoolItem",
+    "DuplicateGroup",
+    "PrivateAnalysisCache",
+    "SessionCache",
+    "AnalysisCache",
+    "ImagePool",
+    "Pool",
+    "content_hash",
+]

@@ -46,3 +46,14 @@ composited over white in linear sRGB light. The default decoded-pixel limit is
 Malformed, unsupported, corrupt, codec-unavailable, memory-limited, and
 oversized files return a per-file `ImageRecord.error` instead of raising through
 a batch boundary. Original files are never modified.
+
+## T2 image pool and private cache
+
+`ImagePool` inventories T1 image records, hashes source bytes to identify exact
+duplicates, and lets callers include or exclude duplicate files through
+`include_duplicates` or `set_duplicate_inclusion()`. `PrivateAnalysisCache`
+stores normalized thumbnails and metadata in private per-session directories.
+Cache entries use a versioned key derived from source content and normalization
+settings. Pool, file, storage, and analysis limits are configurable through
+`PoolLimits`. Cache directories and files are cleaned explicitly and on context
+manager exit.

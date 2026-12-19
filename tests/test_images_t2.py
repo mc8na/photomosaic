@@ -1,0 +1,244 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+
+import photomosaic
+
+
+class T2PoolAndCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def save_image(self, name="image.png", size=(8, 6), color=(100, 120, 140)):
+        path = self.root / name
+        Image.fromarray(np.full((size[1], size[0], 3), color, dtype=np.uint8)).save(path)
+        return path
+
+    def test_exact_duplicates_can_be_excluded_or_included(self):
+        first = self.save_image("first.png")
+        second = self.root / "second.png"
+        second.write_bytes(first.read_bytes())
+
+        excluded = photomosaic.ImagePool()
+        try:
+            items = excluded.import_files([first, second])
+            self.assertEqual(len(excluded.duplicate_groups), 1)
+            self.assertTrue(items[0].duplicate is False)
+            self.assertTrue(items[1].duplicate)
+            self.assertEqual(len(excluded.records), 1)
+
+            digest = items[0].content_hash
+            excluded.set_duplicate_inclusion(digest, True)
+            self.assertEqual(len(excluded.records), 2)
+            excluded.set_duplicate_inclusion(digest, False)
+            self.assertEqual(len(excluded.records), 1)
+        finally:
+            excluded.cache.cleanup()
+
+    def test_changed_source_content_changes_cache_key_and_thumbnail(self):
+        source = self.save_image("source.png", color=(10, 20, 30))
+        settings = photomosaic.NormalizationSettings(thumbnail_size=32)
+        cache = photomosaic.PrivateAnalysisCache(storage_limit=1024 * 1024)
+        try:
+            record = photomosaic.decode_image(source)
+            digest = photomosaic.content_hash(source)
+            thumb_one, _, key_one = cache.get_or_create(record, digest, settings)
+
+            Image.fromarray(np.full((6, 8, 3), (200, 210, 220), dtype=np.uint8)).save(source)
+            changed_digest = photomosaic.content_hash(source)
+            changed_record = photomosaic.decode_image(source)
+            thumb_two, _, key_two = cache.get_or_create(changed_record, changed_digest, settings)
+
+            self.assertNotEqual(digest, changed_digest)
+            self.assertNotEqual(key_one, key_two)
+            self.assertFalse(np.array_equal(thumb_one, thumb_two))
+            self.assertEqual(cache.invalidate(changed_digest), 1)
+        finally:
+            cache.cleanup()
+
+    def test_changed_normalization_settings_change_cache_key(self):
+        source = self.save_image("settings.png")
+        record = photomosaic.decode_image(source)
+        digest = photomosaic.content_hash(source)
+        cache = photomosaic.PrivateAnalysisCache(storage_limit=1024 * 1024)
+        try:
+            _, _, first = cache.get_or_create(record, digest, photomosaic.NormalizationSettings(thumbnail_size=32))
+            _, _, second = cache.get_or_create(record, digest, photomosaic.NormalizationSettings(thumbnail_size=64))
+            self.assertNotEqual(first, second)
+        finally:
+            cache.cleanup()
+
+    def test_broken_files_do_not_stop_other_files(self):
+        broken = self.root / "broken.jpg"
+        broken.write_bytes(b"not an image")
+        good = self.save_image("good.png")
+        pool = photomosaic.ImagePool()
+        try:
+            pool.import_files([broken, good])
+            self.assertEqual(len(pool.errors), 1)
+            self.assertEqual(len(pool.records), 1)
+            self.assertIsNotNone(pool.errors[0].record.error)
+        finally:
+            pool.cache.cleanup()
+
+    def test_private_permissions_and_cleanup(self):
+        cache = photomosaic.PrivateAnalysisCache(session_dir=self.root / "private")
+        source = self.save_image("private-image.png")
+        record = photomosaic.decode_image(source)
+        cache.get_or_create(record, photomosaic.content_hash(source), photomosaic.NormalizationSettings())
+
+        if os.name != "nt":
+            self.assertEqual(os.stat(cache.root).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(cache.entries_dir).st_mode & 0o777, 0o700)
+            for entry in cache.entries_dir.iterdir():
+                if entry.is_dir():
+                    self.assertEqual(os.stat(entry).st_mode & 0o777, 0o700)
+                    for file in entry.iterdir():
+                        self.assertEqual(os.stat(file).st_mode & 0o777, 0o600)
+
+        cache.cleanup()
+        self.assertTrue(cache.root.exists())
+        self.assertFalse(cache.entries_dir.exists())
+
+    def test_file_pool_and_analysis_resource_limits(self):
+        first = self.save_image("one.png", size=(10, 10))
+        second = self.save_image("two.png", size=(10, 10))
+        third = self.save_image("three.png", size=(10, 10))
+
+        pool = photomosaic.ImagePool(limits=photomosaic.PoolLimits(
+            max_files_per_import=2,
+            max_pool_count=2,
+            max_file_bytes=1,
+            per_file_decoded_pixels=100,
+            analysis_resource_pixels=20,
+            session_storage_bytes=1024 * 1024,
+        ))
+        try:
+            pool.import_files([first, second, third])
+            self.assertTrue(any(item.record.error and item.record.error.code == "pool_limit" for item in pool.inventory))
+            byte_limited = photomosaic.ImagePool(limits=photomosaic.PoolLimits(max_file_bytes=1))
+            try:
+                items = byte_limited.import_files([first])
+                self.assertEqual(items[0].record.error.code, "pool_limit")
+            finally:
+                byte_limited.cache.cleanup()
+
+            analysis = photomosaic.ImagePool(limits=photomosaic.PoolLimits(analysis_resource_pixels=20))
+            try:
+                items = analysis.import_files([first])
+                self.assertFalse(items[0].record.success)
+                self.assertEqual(items[0].record.error.code, "analysis_resource_limit")
+            finally:
+                analysis.cache.cleanup()
+        finally:
+            pool.cache.cleanup()
+
+    def test_repeated_import_cannot_bypass_pool_count_limit(self):
+        first = self.save_image("pool-one.png")
+        second = self.save_image("pool-two.png")
+        third = self.save_image("pool-three.png")
+        pool = photomosaic.ImagePool(limits=photomosaic.PoolLimits(max_pool_count=2))
+        try:
+            pool.import_files([first, second])
+            rejected = pool.import_files([third])
+            self.assertEqual(len(pool.inventory), 2)
+            self.assertEqual(rejected[0].record.error.code, "pool_limit")
+        finally:
+            pool.cache.cleanup()
+
+    def test_analysis_limit_is_checked_before_decode(self):
+        source = self.save_image("large-analysis.png", size=(100, 100))
+        pool = photomosaic.ImagePool(limits=photomosaic.PoolLimits(analysis_resource_pixels=20))
+        try:
+            with patch("photomosaic.pool.decode_image") as decode:
+                items = pool.import_files([source])
+            decode.assert_not_called()
+            self.assertEqual(items[0].record.error.code, "analysis_resource_limit")
+        finally:
+            pool.cache.cleanup()
+
+    def test_duplicate_cache_reused_across_paths(self):
+        first = self.save_image("cache-one.png")
+        second = self.root / "cache-two.png"
+        second.write_bytes(first.read_bytes())
+        first_record = photomosaic.decode_image(first)
+        second_record = photomosaic.decode_image(second)
+        digest = photomosaic.content_hash(first)
+        cache = photomosaic.PrivateAnalysisCache(storage_limit=1024 * 1024)
+        try:
+            _, _, first_key = cache.get_or_create(first_record, digest, photomosaic.NormalizationSettings(thumbnail_size=32))
+            thumbnail, _, second_key = cache.get_or_create(second_record, digest, photomosaic.NormalizationSettings(thumbnail_size=32))
+            self.assertEqual(first_key, second_key)
+            self.assertIsNotNone(thumbnail)
+        finally:
+            cache.cleanup()
+
+    def test_broken_duplicate_files_are_grouped(self):
+        first = self.root / "broken-one.jpg"
+        second = self.root / "broken-two.jpg"
+        first.write_bytes(b"broken duplicate")
+        second.write_bytes(b"broken duplicate")
+        pool = photomosaic.ImagePool()
+        try:
+            pool.import_files([first, second])
+            digest = first.read_bytes()
+            self.assertEqual(len(pool.duplicate_groups), 1)
+            group = next(iter(pool.duplicate_groups.values()))
+            self.assertEqual(len(group.paths), 2)
+            self.assertEqual(pool.errors[0].record.error.code, "unsupported_format")
+        finally:
+            pool.cache.cleanup()
+
+    def test_corrupt_cache_entry_is_rebuilt(self):
+        source = self.save_image("corrupt-cache.png")
+        record = photomosaic.decode_image(source)
+        digest = photomosaic.content_hash(source)
+        settings = photomosaic.NormalizationSettings(thumbnail_size=32)
+        cache = photomosaic.PrivateAnalysisCache(storage_limit=1024 * 1024)
+        try:
+            cache.get_or_create(record, digest, settings)
+            entry = next(path for path in cache.entries_dir.iterdir() if path.is_dir())
+            (entry / "thumbnail.png").write_bytes(b"not a png")
+            thumbnail, _, result = cache.get_or_create(record, digest, settings)
+            self.assertIsNotNone(thumbnail)
+            self.assertIsNotNone(result)
+        finally:
+            cache.cleanup()
+
+    def test_cache_write_error_is_per_file(self):
+        source = self.save_image("cache-error.png")
+        record = photomosaic.decode_image(source)
+        digest = photomosaic.content_hash(source)
+        pool = photomosaic.ImagePool(cache=photomosaic.PrivateAnalysisCache(storage_limit=1024 * 1024))
+        try:
+            with patch("photomosaic.pool._png_bytes", side_effect=MemoryError("cache allocation failed")):
+                items = pool.import_files([source])
+            self.assertFalse(items[0].record.success)
+            self.assertEqual(items[0].record.error.code, "cache_error")
+        finally:
+            pool.cache.cleanup()
+
+    def test_session_storage_limit_and_cleanup(self):
+        source = self.save_image("storage.png")
+        cache = photomosaic.PrivateAnalysisCache(storage_limit=1)
+        try:
+            record = photomosaic.decode_image(source)
+            thumbnail, _, result = cache.get_or_create(record, photomosaic.content_hash(source), photomosaic.NormalizationSettings())
+            self.assertIsNone(thumbnail)
+            self.assertEqual(result, "session_storage_limit")
+        finally:
+            cache.cleanup()
+        self.assertFalse(cache.root.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

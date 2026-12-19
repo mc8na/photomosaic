@@ -59,6 +59,10 @@ class ImageError(Exception):
         "memory_error",
         "pixel_limit",
         "missing_file",
+        "pool_limit",
+        "session_storage_limit",
+        "analysis_resource_limit",
+        "cache_error",
     ]
     message: str
 
