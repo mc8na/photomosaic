@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Test and build output
+.pytest_cache/
+build/
+dist/
+.coverage
+htmlcov/
+
+# Local runtime data
+sessions/
+.tmp/
