@@ -87,6 +87,12 @@ from .assignment import (
     source_from_pool_item,
     source_item_id,
 )
+from .ranking import (
+    RankedTarget,
+    RankingProgress,
+    RankingResult,
+    rank_targets,
+)
 
 __version__ = "0.1.0"
 
@@ -170,4 +176,8 @@ __all__ = [
     "solve_assignment",
     "source_from_pool_item",
     "source_item_id",
+    "RankedTarget",
+    "RankingProgress",
+    "RankingResult",
+    "rank_targets",
 ]
