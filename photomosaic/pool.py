@@ -530,6 +530,12 @@ class ImagePool:
                                                 record = ImageRecord(path=str(source), success=False,
                                                                      error=ImageError("corrupt_input", "Source changed while it was being imported"))
                                                 digest = None
+                                record.path = str(source)
+                                if record.error:
+                                    record.error = ImageError(
+                                        record.error.code,
+                                        record.error.message.replace(copy.name, str(source)),
+                                    )
             except (OSError, MemoryError) as exc:
                 record = ImageRecord(path=str(source), success=False, error=ImageError("memory_error" if isinstance(exc, MemoryError) else "corrupt_input", str(exc)))
                 digest = None

@@ -55,6 +55,17 @@ class T8HTTPTests(unittest.TestCase):
         self.assertEqual(status, 201)
         return payload
 
+    def import_pool(self, token, payload):
+        status, started = self.request("POST", "/api/import", payload, token)
+        self.assertEqual(status, 202)
+        self.assertEqual(started["status"], "running")
+        for _ in range(200):
+            status, state = self.request("GET", "/api/status/import", token=token)
+            if state["status"] in ("complete", "failed", "cancelled"):
+                return status, state
+            time.sleep(0.01)
+        self.fail("Pool import did not reach a terminal state")
+
     def test_loopback_host_origin_and_session_authentication(self):
         status, _ = self.request("GET", "/api/status/missing", host="evil.example")
         self.assertEqual(status, 403)
@@ -87,10 +98,12 @@ class T8HTTPTests(unittest.TestCase):
             self.assertEqual(status, 200)
             uploaded_paths = [item["path"] for item in upload["uploaded"]]
 
-        status, imported = self.request("POST", "/api/import",
-                                        {"uploaded_paths": uploaded_paths,
-                                         "include_duplicates": True}, token)
+        status, import_state = self.import_pool(token, {"uploaded_paths": uploaded_paths,
+                                "include_duplicates": True})
         self.assertEqual(status, 200)
+        self.assertEqual(import_state["status"], "complete")
+        self.assertEqual(import_state["completed"], import_state["total"])
+        imported = import_state["result"]
         self.assertEqual(imported["usable_count"], 2)
         candidates = [item["id"] for item in imported["inventory"] if item["included"]]
 
@@ -110,7 +123,8 @@ class T8HTTPTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(polled["status"], "complete")
         self.assertEqual(len(polled["result"]["results"]), 2)
-        self.assertEqual(polled["result"]["rmse_warning_state"], "unconfigured")
+        self.assertEqual(polled["result"]["rmse_warning_state"], "provisional")
+        self.assertEqual(polled["result"]["rmse_warning_threshold"], 20.0)
         self.assertIn("cost_version", polled["result"]["results"][0])
 
         target_id = polled["result"]["results"][0]["target_id"]
@@ -193,10 +207,10 @@ class T8HTTPTests(unittest.TestCase):
             }, token)
             self.assertEqual(status, 200)
             uploaded_paths = [item["path"] for item in upload["uploaded"]]
-            status, imported = self.request("POST", "/api/import",
-                                            {"uploaded_paths": uploaded_paths,
-                                             "include_duplicates": True}, token)
+            status, import_state = self.import_pool(token, {"uploaded_paths": uploaded_paths,
+                                                            "include_duplicates": True})
             self.assertEqual(status, 200)
+            imported = import_state["result"]
             candidate = next(item["id"] for item in imported["inventory"] if item["included"])
 
         status, started = self.request("POST", "/api/compare", {
@@ -219,10 +233,10 @@ class T8HTTPTests(unittest.TestCase):
         }, token)
         self.assertEqual(status, 200)
 
-        status, imported_again = self.request("POST", "/api/import",
-                                               {"uploaded_paths": uploaded_paths,
-                                                "include_duplicates": True}, token)
+        status, import_again = self.import_pool(token, {"uploaded_paths": uploaded_paths,
+                                "include_duplicates": True})
         self.assertEqual(status, 200)
+        self.assertEqual(import_again["status"], "complete")
         status, stale_download = self.request("GET", preview["download_url"], token=token)
         self.assertEqual(status, 400)
         self.assertIn("stale", stale_download["error"])
@@ -248,9 +262,9 @@ class T8HTTPTests(unittest.TestCase):
             status, _ = self.request("POST", "/api/import",
                                      {"paths": [str(outside)]}, token)
             self.assertEqual(status, 400)
-            status, imported = self.request("POST", "/api/import",
-                                            {"paths": [str(root)]}, token)
+            status, import_state = self.import_pool(token, {"paths": [str(root)]})
             self.assertEqual(status, 200)
+            imported = import_state["result"]
             self.assertEqual(imported["usable_count"], 1)
             symlink = root / "link.png"
             try:
@@ -267,6 +281,35 @@ class T8HTTPTests(unittest.TestCase):
                                                   {"paths": [str(symlink)]}, token)
             self.assertEqual(status, 400)
             self.assertIn("Symlinks", symlink_result["error"])
+
+    def test_import_status_preserves_individual_file_errors(self):
+        session = self.create_session()
+        token = session["token"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            good = root / "good.png"
+            bad = root / "bad.png"
+            Image.new("RGB", (8, 8), (40, 60, 80)).save(good)
+            bad.write_bytes(b"not an image")
+            status, authorized = self.request("POST", "/api/authorize-folder",
+                                              {"folder": str(root)}, token)
+            self.assertEqual(status, 200)
+            status, started = self.request("POST", "/api/import",
+                                           {"paths": [str(good), str(bad)]}, token)
+            self.assertEqual(status, 202)
+            self.assertEqual(started["total"], 2)
+            for _ in range(200):
+                status, state = self.request("GET", "/api/status/import", token=token)
+                if state["status"] in ("complete", "failed", "cancelled"):
+                    break
+                time.sleep(0.01)
+        self.assertEqual(state["status"], "complete", state)
+        self.assertEqual(state["completed"], 2)
+        self.assertEqual(state["stage"], "complete")
+        inventory = state["result"]["inventory"]
+        self.assertEqual(len(inventory), 2)
+        self.assertEqual(sum(item["success"] for item in inventory), 1, inventory)
+        self.assertTrue(any(item["error"] for item in inventory))
 
 
 if __name__ == "__main__":

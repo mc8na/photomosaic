@@ -64,7 +64,8 @@ class T7CliTests(unittest.TestCase):
             self.assertEqual(result["status"], "complete")
             self.assertEqual(len(result["results"]), 3)
             self.assertEqual(result["chosen_target_id"], scored["chosen_target_id"])
-            self.assertIsNone(result["rmse_warning_threshold"])
+            self.assertEqual(result["rmse_warning_threshold"], cli.PROVISIONAL_RMSE_WARNING_THRESHOLD)
+            self.assertEqual(result["rmse_warning_state"], "provisional")
             with Image.open(output) as image:
                 self.assertEqual(image.size, (24, 16))
                 self.assertEqual(image.info.get("srgb"), 0)

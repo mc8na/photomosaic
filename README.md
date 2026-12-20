@@ -1,9 +1,9 @@
 # Photomosaic
 
 Photomosaic is a local application for building print-resolution mosaics from a
-collection of photographs. A command-line engine supports import, single-target
-scoring, explicit candidate comparison, preview, and print rendering; the browser
-application is not yet built.
+collection of photographs. It provides a command-line engine and a loopback-only
+browser workflow for import, explicit candidate comparison, preview, and print
+rendering.
 
 ## Requirements
 
@@ -59,8 +59,10 @@ Output is JSON on stdout; candidate progress and errors are JSON on stderr.
 Ctrl-C during comparison requests cancellation between candidates and returns
 `partial` results. Candidate results are ordered by exact mean assignment error
 and stable target ID; the relative match score is supplementary, not percent
-fidelity. RMSE is reported exactly and no advisory threshold is configured
-pending real-photo visual assessment. Individual import failures do not stop
+fidelity. RMSE is reported exactly. A provisional advisory threshold of 20.0
+RMSE warns at and above that value; it maps to a 33.3 relative match score under
+score v1. This is not an empirically calibrated fidelity or print-quality
+threshold and must be revised after real-photo assessment. Individual import failures do not stop
 other files. Duplicates are excluded by default; `--include-duplicates`
 includes separate files with identical bytes. Color fallback requires
 `--approve-color-fallback`. See `python -m photomosaic compare --help` and
@@ -117,7 +119,7 @@ supplies or rechecks an approved `DestinationSnapshot`.
 Benchmark methodology and measured 12 MP results are in
 `docs/T6_BENCHMARK.md`. The 400 MP limit has not been exercised by a benchmark.
 
-## T8 local app backend
+## T8/T9 local browser app
 
 Start the loopback-only HTTP backend with:
 
@@ -125,19 +127,34 @@ Start the loopback-only HTTP backend with:
 python -m photomosaic serve --host 127.0.0.1 --port 8765
 ```
 
-The server binds only to loopback and requires an exact loopback `Host`, matching
-loopback `Origin`, and per-session bearer token or `X-Session-Token`. Create a
-session with `POST /api/session`, then authorize a folder with
-`POST /api/authorize-folder`, or upload base64 files with `POST /api/upload`.
-Pool import and comparison use `POST /api/import` and `POST /api/compare`.
-Preview, status, cancellation, render, and private preview download use
-`POST /api/preview`, `GET /api/status/{job_id}`, `POST /api/cancel/{job_id}`,
-`POST /api/render`, and `GET /api/download/{preview_id}`.
+Open `http://127.0.0.1:8765/` in a browser on the same Mac. The app binds only
+to loopback; no launcher or macOS shortcut is included in this checkpoint.
 
-Browser folder upload and private downloads are separate workflows; a browser
-is not given arbitrary server filesystem access. Replacing a destination with
-`replace=True` is always refused, and existing destinations are never
-overwritten. Session files and cache data are private and removed on deletion.
+The server requires an exact loopback `Host`, matching loopback `Origin`, and a
+per-session bearer token or `X-Session-Token`. The browser holds its token in
+memory and does not receive arbitrary server filesystem access. To import a
+local folder, enter its absolute path and explicitly authorize it; alternatively,
+select files in the browser upload control. Imports show progress and individual
+failures. Exact duplicates are excluded by default and can be included as
+separate tiles.
+
+Select one to three target candidates explicitly. Each comparison fits only
+those candidates against one shared pool that includes all selected targets;
+replace candidates and compare again as needed. Results show RMSE, exact mean
+assignment error, and the supplementary 0-100 relative match score. The RMSE
+warning threshold is provisionally 20.0 and warns at and above the boundary;
+the UI labels it provisional pending real-photo validation. Paper
+presets, custom inches or centimeters, fill-paper or keep-target-shape fitting,
+DPI, nominal tile shape, cell limit, and blending are available. Review the
+private preview and crop, upscaling, grid, output, memory, and disk warnings
+before approval. Enter a new absolute destination path to render; the browser
+can also download the private preview PNG.
+
+Imports, comparisons, previews, and renders expose status and cancellation.
+Changing pool, candidate, or comparison settings invalidates prior comparison
+and preview state. Session files and cache data are private; use **End private
+session** to delete them. `replace=True` is refused and existing output files
+are never overwritten.
 
 ## T2 image pool and private cache
 

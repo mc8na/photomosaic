@@ -415,7 +415,8 @@ def render_print(preview: PreviewData,
                  replace: bool = False,
                  expected_destination: DestinationSnapshot | None = None,
                  session_temp_dir: os.PathLike[str] | str | None = None,
-                 cancel_event: object | None = None) -> RenderResult:
+                 cancel_event: object | None = None,
+                 progress_callback: object | None = None) -> RenderResult:
     preview = _require_preview(preview)
     if isinstance(dpi, bool) or not isinstance(dpi, Integral) or not 1 <= int(dpi) <= 10000:
         raise RenderError("DPI must be an integer from 1 to 10000")
@@ -430,6 +431,8 @@ def render_print(preview: PreviewData,
         raise ReplacementDisabledError(
             "Replacement publication is disabled; choose a new destination instead"
         )
+    if progress_callback is not None and not callable(progress_callback):
+        raise RenderError("progress_callback must be callable")
 
     estimate = validate_render_settings(preview, settings)
     width, height = estimate.width, estimate.height
@@ -464,7 +467,8 @@ def render_print(preview: PreviewData,
                              unit_is_meter=True, chunk_limit=PNG_CHUNK_LIMIT)
         with staging.open("wb") as output:
             def rows():
-                for strip_y0 in range(0, height, settings.strip_height):
+                strip_count = math.ceil(height / settings.strip_height)
+                for strip_index, strip_y0 in enumerate(range(0, height, settings.strip_height), start=1):
                     if _is_cancelled(cancel_event):
                         raise CancelledRenderError("Print rendering cancelled")
                     strip_y1 = min(strip_y0 + settings.strip_height, height)
@@ -498,6 +502,9 @@ def render_print(preview: PreviewData,
                     for row in strip:
                         yield row.tobytes()
                     del strip
+                    if progress_callback is not None:
+                        progress_callback({"completed": strip_index, "total": strip_count,
+                                           "stage": "rendering"})
             writer.write(output, rows())
             output.flush()
             os.fsync(output.fileno())

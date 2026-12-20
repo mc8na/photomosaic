@@ -18,3 +18,6 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 include = ["photomosaic*"]
+
+[tool.setuptools.package-data]
+photomosaic = ["static/*"]

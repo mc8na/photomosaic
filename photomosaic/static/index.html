@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Photomosaic Studio</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Photomosaic Studio home">
+      <span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span>PHOTOMOSAIC <b>STUDIO</b></span>
+    </a>
+    <div class="session-tools">
+      <span id="connectionStatus" class="connection" role="status">Connecting</span>
+      <button id="endSession" class="quiet-button" type="button" disabled>End private session</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="intro" aria-labelledby="pageTitle">
+      <div>
+        <p class="eyebrow">LOCAL WORKSPACE / PRINT MOSAIC</p>
+        <h1 id="pageTitle">Make a photograph<br><em>from photographs.</em></h1>
+      </div>
+      <p class="intro-note">Your source files stay where they are. This page reads only an explicitly authorized folder or files you choose to upload.</p>
+    </section>
+
+    <nav class="workflow" aria-label="Workflow stages">
+      <a href="#collection"><span>01</span> Collection</a>
+      <a href="#comparison"><span>02</span> Compare</a>
+      <a href="#proof"><span>03</span> Preview</a>
+      <a href="#output"><span>04</span> Print</a>
+    </nav>
+
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+
+    <section id="collection" class="stage" aria-labelledby="collectionTitle">
+      <div class="stage-heading">
+        <div class="stage-number">01</div>
+        <div>
+          <p class="eyebrow">SOURCE PHOTOGRAPHS</p>
+          <h2 id="collectionTitle">Build your tile pool</h2>
+        </div>
+        <p class="stage-copy">Choose one route. Folder authorization grants read access only to the path you enter; browser uploads are copied into private session storage.</p>
+      </div>
+
+      <div class="intake-grid">
+        <form id="folderForm" class="intake-route">
+          <div class="route-head"><span class="route-index">A</span><h3>Authorize a local folder</h3></div>
+          <label for="folderPath">Absolute folder path</label>
+          <div class="inline-field">
+            <input id="folderPath" name="folder" type="text" autocomplete="off" placeholder="/Users/you/Pictures/Collection" required>
+            <button id="authorizeFolder" class="button secondary" type="submit" disabled>Authorize</button>
+          </div>
+          <label class="checkline"><input id="recursiveFolder" type="checkbox" checked> Include subfolders</label>
+          <p id="authorizedRoot" class="field-note">No folder authorized.</p>
+          <button id="scanFolder" class="button dark" type="button" disabled>Import authorized folder</button>
+        </form>
+
+        <form id="uploadForm" class="intake-route">
+          <div class="route-head"><span class="route-index">B</span><h3>Upload selected files</h3></div>
+          <label for="fileInput">Photographs</label>
+          <input id="fileInput" name="files" type="file" accept="image/*,.heic,.heif,.ppm" multiple>
+          <label class="checkline"><input id="includeDuplicates" type="checkbox"> Include exact duplicate files as separate tiles</label>
+          <p id="uploadSelection" class="field-note">Up to 500 files; 100 MB per file.</p>
+          <button id="uploadAndImport" class="button dark" type="submit" disabled>Upload and import</button>
+        </form>
+      </div>
+
+      <div id="importProgress" class="progress-block" hidden>
+        <div class="progress-label"><strong id="importProgressTitle">Importing</strong><span id="importProgressText"></span></div>
+        <progress id="importProgressBar" max="1" value="0">0%</progress>
+        <button id="cancelImport" class="button secondary compact" type="button">Cancel import</button>
+      </div>
+
+      <div id="poolSummary" class="pool-summary" hidden></div>
+      <div id="inventoryWrap" class="inventory-wrap" hidden>
+        <div class="inventory-title">
+          <h3>Imported inventory</h3>
+          <p>Failed files remain visible. Exact duplicates are controlled by the inclusion choice above.</p>
+        </div>
+        <div id="inventory" class="inventory" role="list" aria-label="Imported photographs"></div>
+      </div>
+    </section>
+
+    <section id="comparison" class="stage" aria-labelledby="comparisonTitle">
+      <div class="stage-heading">
+        <div class="stage-number">02</div>
+        <div>
+          <p class="eyebrow">EXACT CANDIDATE FITS</p>
+          <h2 id="comparisonTitle">Compare a short list</h2>
+        </div>
+        <p class="stage-copy">Select one to three targets from the imported pool. Every fit uses the same eligible tile pool, including every selected target.</p>
+      </div>
+
+      <div class="compare-layout">
+        <div class="candidate-picker">
+          <div class="subhead"><h3>Target candidates</h3><span id="candidateCount" class="count">0 / 3</span></div>
+          <p class="small-copy">No targets are fitted automatically. Replace selections and compare again whenever you like.</p>
+          <div id="candidateList" class="candidate-list"><p class="empty-state">Import a pool to choose candidates.</p></div>
+        </div>
+
+        <fieldset class="settings-panel" id="settingsPanel" disabled>
+          <legend>Shared mosaic settings</legend>
+          <div class="settings-grid">
+            <div class="setting wide">
+              <label for="paperPreset">Paper size</label>
+              <select id="paperPreset">
+                <option value="12x18">12 x 18 in</option>
+                <option value="18x24">18 x 24 in</option>
+                <option value="24x36" selected>24 x 36 in</option>
+                <option value="36x48">36 x 48 in</option>
+                <option value="48x72">48 x 72 in</option>
+                <option value="custom">Custom dimensions</option>
+              </select>
+            </div>
+            <div id="customPaper" class="setting wide custom-paper" hidden>
+              <label for="paperUnit">Custom units</label>
+              <select id="paperUnit"><option value="in">Inches</option><option value="cm">Centimeters</option></select>
+              <div class="dimension-inputs">
+                <label>Width <input id="paperWidth" type="number" min="1" max="200" step="0.1" value="24"></label>
+                <label>Height <input id="paperHeight" type="number" min="1" max="200" step="0.1" value="36"></label>
+              </div>
+            </div>
+            <div class="setting">
+              <label for="fitMode">Paper fit</label>
+              <select id="fitMode"><option value="fill_paper">Fill paper</option><option value="keep_target_shape">Keep target shape</option></select>
+            </div>
+            <div class="setting">
+              <label for="dpi">Resolution</label>
+              <select id="dpi"><option value="150">150 DPI</option><option value="200">200 DPI</option><option value="300" selected>300 DPI</option></select>
+            </div>
+            <div class="setting">
+              <label for="tileShape">Tile shape</label>
+              <select id="tileShape"><option value="auto">Automatic</option><option value="square">Square</option><option value="3:2">3:2 landscape</option><option value="2:3">2:3 portrait</option></select>
+            </div>
+            <div class="setting">
+              <label for="cellLimit">Cell limit <span class="optional">optional</span></label>
+              <input id="cellLimit" type="number" min="1" max="500" inputmode="numeric" placeholder="Use as many as practical">
+            </div>
+            <div class="setting wide blend-setting">
+              <label for="blend">Color blending <span id="blendValue">Off</span></label>
+              <input id="blend" type="range" min="0" max="50" step="1" value="0">
+              <p class="field-note">Blending moves tile colors toward their target cell; original files are unchanged.</p>
+            </div>
+          </div>
+          <div id="dimensionReadout" class="dimension-readout">Actual dimensions appear after target selection.</div>
+          <button id="runComparison" class="button accent" type="button" disabled>Compare selected targets</button>
+        </fieldset>
+      </div>
+
+      <div id="compareProgress" class="progress-block" hidden>
+        <div class="progress-label"><strong id="compareProgressTitle">Comparing candidates</strong><span id="compareProgressText"></span></div>
+        <progress id="compareProgressBar" max="1" value="0">0%</progress>
+        <button id="cancelCompare" class="button secondary compact" type="button">Cancel comparison</button>
+      </div>
+      <div id="comparisonResults" class="comparison-results" hidden></div>
+      <p id="rmseNotice" class="rmse-notice" hidden></p>
+    </section>
+
+    <section id="proof" class="stage" aria-labelledby="proofTitle">
+      <div class="stage-heading">
+        <div class="stage-number">03</div>
+        <div>
+          <p class="eyebrow">REVIEW THE EXACT ASSIGNMENT</p>
+          <h2 id="proofTitle">Choose and inspect</h2>
+        </div>
+        <p class="stage-copy">The preview reuses the candidate's scored pool, assignment, crops, blend and output geometry.</p>
+      </div>
+      <div class="final-target-row">
+        <label for="finalTarget">Final target</label>
+        <select id="finalTarget" disabled><option value="">Choose after comparison</option></select>
+        <button id="makePreview" class="button dark" type="button" disabled>Build private preview</button>
+      </div>
+      <div id="previewProgress" class="progress-block" hidden>
+        <div class="progress-label"><strong>Building preview</strong><span id="previewProgressText">Validating sources and rendering a review image</span></div>
+        <progress max="1" value="0.45">45%</progress>
+      </div>
+      <div id="previewResult" class="preview-result" hidden>
+        <div class="preview-image-wrap"><img id="previewImage" alt="Photomosaic preview of the selected target"></div>
+        <div class="preview-details">
+          <div id="previewDimensions" class="dimension-readout"></div>
+          <div id="previewWarnings" class="warning-list"></div>
+          <div id="resourceSummary" class="resource-summary"></div>
+          <button id="downloadPreview" class="button secondary" type="button">Download private preview PNG</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="output" class="stage final-stage" aria-labelledby="outputTitle">
+      <div class="stage-heading">
+        <div class="stage-number">04</div>
+        <div>
+          <p class="eyebrow">NO-REPLACE PRINT PUBLICATION</p>
+          <h2 id="outputTitle">Approve and render</h2>
+        </div>
+        <p class="stage-copy">A destination must be new. Existing files are never replaced. A private preview download is available without granting browser access to server folders.</p>
+      </div>
+      <div class="render-layout">
+        <div class="render-controls">
+          <label for="destinationPath">New output PNG path on this Mac</label>
+          <input id="destinationPath" type="text" autocomplete="off" placeholder="/Users/you/Desktop/mosaic.png">
+          <p class="field-note">Enter an absolute path. The destination filesystem is checked again when rendering begins.</p>
+          <label id="warningApprovalRow" class="approval-line" hidden><input id="approveWarnings" type="checkbox"> I reviewed and approve the warnings for this exact preview.</label>
+          <label id="gridApprovalRow" class="approval-line" hidden><input id="approveGrid" type="checkbox"> I explicitly approve the grid aspect mismatch.</label>
+          <button id="renderButton" class="button accent" type="button" disabled>Approve and render PNG</button>
+          <div id="renderProgress" class="progress-block" hidden>
+            <div class="progress-label"><strong id="renderProgressTitle">Rendering</strong><span id="renderProgressText"></span></div>
+            <progress id="renderProgressBar" max="1" value="0">0%</progress>
+            <button id="cancelRender" class="button secondary compact" type="button">Cancel render</button>
+          </div>
+          <div id="renderResult" class="render-result" role="status" aria-live="polite"></div>
+        </div>
+        <aside class="print-note">
+          <span class="note-mark" aria-hidden="true">!</span>
+          <h3>Before print</h3>
+          <p>Unique source photos cap the mosaic cell count. A complex target may not read clearly at normal viewing distance; judge the preview first.</p>
+          <p>Large outputs are bounded by 40,000 pixels per side and 400 million pixels. Above 200 million pixels, review resource and disk estimates carefully.</p>
+        </aside>
+      </div>
+    </section>
+  </main>
+  <footer><span>Private local session</span><span id="footerSession">No active session</span></footer>
+</body>
+</html>

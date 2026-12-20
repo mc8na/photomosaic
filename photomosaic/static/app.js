@@ -1,0 +1,837 @@
+"use strict";
+
+const state = {
+  session: null,
+  root: null,
+  uploadNames: new Map(),
+  inventory: [],
+  selectedCandidates: [],
+  comparison: null,
+  comparisonJobId: null,
+  finalTargetId: "",
+  preview: null,
+  previewUrl: null,
+  renderJobId: null,
+  generation: 0,
+  invalidateTimer: null,
+  invalidatePromise: Promise.resolve(),
+};
+
+const byId = (id) => document.getElementById(id);
+const statusTerminal = new Set(["complete", "failed", "cancelled"]);
+const outputLimits = { side: 40000, pixels: 400000000, warnPixels: 200000000 };
+
+function showNotice(message, type = "") {
+  const notice = byId("notice");
+  notice.textContent = message;
+  notice.className = `notice ${type}`.trim();
+  notice.hidden = false;
+}
+
+function clearNotice() {
+  byId("notice").hidden = true;
+  byId("notice").textContent = "";
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${units[unit]}`;
+}
+
+function displayName(path) {
+  if (state.uploadNames.has(String(path))) return state.uploadNames.get(String(path));
+  return String(path || "Unknown file").split(/[\\/]/).filter(Boolean).pop() || "Unknown file";
+}
+
+function recordName(item) {
+  return item?.display_name || displayName(item?.path || item);
+}
+
+function setConnected(connected, message) {
+  const indicator = byId("connectionStatus");
+  indicator.textContent = message;
+  indicator.className = `connection ${connected ? "online" : "offline"}`;
+  byId("authorizeFolder").disabled = !connected;
+  byId("scanFolder").disabled = !connected || !state.root;
+  byId("uploadAndImport").disabled = !connected || !byId("fileInput").files.length;
+  byId("endSession").disabled = false;
+  byId("footerSession").textContent = connected ? "Token held in memory only" : "No active session";
+}
+
+async function request(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (state.session?.token) headers.set("Authorization", `Bearer ${state.session.token}`);
+  if (options.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  const response = await fetch(path, { ...options, headers, cache: "no-store", credentials: "same-origin" });
+  const contentType = response.headers.get("Content-Type") || "";
+  const value = contentType.includes("application/json") ? await response.json() : await response.blob();
+  if (!response.ok) throw new Error(value?.error || `Request failed (${response.status})`);
+  return value;
+}
+
+function post(path, value) {
+  return request(path, { method: "POST", body: JSON.stringify(value) });
+}
+
+async function createSession() {
+  const session = await post("/api/session", {});
+  state.session = session;
+  byId("endSession").textContent = "End private session";
+  setConnected(true, "Private session ready");
+}
+
+function clearPreview() {
+  if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
+  state.previewUrl = null;
+  state.preview = null;
+  byId("previewResult").hidden = true;
+  byId("previewProgress").hidden = true;
+  byId("previewImage").removeAttribute("src");
+  byId("warningApprovalRow").hidden = true;
+  byId("gridApprovalRow").hidden = true;
+  byId("approveWarnings").checked = false;
+  byId("approveGrid").checked = false;
+  byId("renderButton").disabled = true;
+  byId("renderResult").textContent = "";
+  byId("renderResult").className = "render-result";
+}
+
+async function discardPreview() {
+  state.generation += 1;
+  const previewId = state.preview?.preview_id;
+  if (previewId) {
+    if (state.renderJobId) {
+      await cancelJob(state.renderJobId);
+      state.renderJobId = null;
+      byId("renderProgress").hidden = true;
+    }
+    try { await post("/api/invalidate-preview", { preview_id: previewId }); }
+    catch (error) { showNotice(`Could not invalidate the previous preview: ${error.message}`, "error"); }
+  }
+  clearPreview();
+}
+
+function updateRenderButton() {
+  if (!state.preview) {
+    byId("renderButton").disabled = true;
+    return;
+  }
+  const needsWarningApproval = state.preview.warnings.length > 0;
+  const needsGridApproval = state.preview.layout.mismatch_requires_approval;
+  byId("renderButton").disabled = !byId("destinationPath").value.trim()
+    || (needsWarningApproval && !byId("approveWarnings").checked)
+    || (needsGridApproval && !byId("approveGrid").checked);
+}
+
+function clearComparison() {
+  state.comparison = null;
+  state.comparisonJobId = null;
+  state.finalTargetId = "";
+  byId("comparisonResults").hidden = true;
+  byId("comparisonResults").replaceChildren();
+  byId("rmseNotice").hidden = true;
+  byId("finalTarget").replaceChildren(new Option("Choose after comparison", ""));
+  byId("finalTarget").disabled = true;
+  byId("makePreview").disabled = true;
+  byId("compareProgress").hidden = true;
+  clearPreview();
+}
+
+function invalidateLocalState(reason) {
+  state.generation += 1;
+  const hasServerState = Boolean(state.comparisonJobId || state.preview || state.renderJobId);
+  clearComparison();
+  state.renderJobId = null;
+  byId("renderProgress").hidden = true;
+  if (hasServerState && state.session) {
+    clearTimeout(state.invalidateTimer);
+    state.invalidateTimer = setTimeout(() => {
+      state.invalidatePromise = post("/api/invalidate", { reason }).catch((error) => {
+        showNotice(`Changed inputs locally; server invalidation failed: ${error.message}`, "error");
+      });
+    }, 120);
+  }
+}
+
+function recordById(id) {
+  return state.inventory.find((item) => item.id === id);
+}
+
+function renderInventory() {
+  const inventory = byId("inventory");
+  inventory.replaceChildren();
+  const summary = byId("poolSummary");
+  const successful = state.inventory.filter((item) => item.success).length;
+  const included = state.inventory.filter((item) => item.success && item.included).length;
+  const failures = state.inventory.length - successful;
+  const duplicates = state.inventory.filter((item) => item.success && item.duplicate).length;
+  summary.replaceChildren();
+  [
+    [included, "eligible tiles"],
+    [state.inventory.length, "files reviewed"],
+    [duplicates, "exact duplicates"],
+    [failures, "file failures"],
+  ].forEach(([count, label]) => {
+    const item = document.createElement("span");
+    item.innerHTML = `<strong>${count}</strong> ${label}`;
+    summary.append(item);
+  });
+  summary.hidden = false;
+  byId("inventoryWrap").hidden = false;
+  byId("settingsPanel").disabled = included === 0;
+
+  state.inventory.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "inventory-row";
+    row.setAttribute("role", "listitem");
+    const name = document.createElement("span");
+    name.className = "file-name";
+    name.textContent = recordName(item);
+    name.title = recordName(item);
+    const size = document.createElement("span");
+    size.className = "file-meta";
+    size.textContent = item.size ? `${item.size[0]} x ${item.size[1]}` : "No dimensions";
+    const status = document.createElement("span");
+    status.className = `status-tag ${item.success ? (item.duplicate ? "duplicate" : "") : "failed"}`;
+    status.textContent = item.success ? (item.duplicate ? (item.included ? "Duplicate included" : "Duplicate excluded") : "Usable") : "Failed";
+    const details = document.createElement("span");
+    details.className = "file-meta";
+    const policy = item.policy
+      ? [item.policy.color_policy, item.policy.untagged_assumption].filter(Boolean).join("; ")
+      : "";
+    const frame = item.frame_count > 1 ? `first displayed image (${item.selected_frame + 1} of ${item.frame_count})` : "";
+    details.textContent = item.error?.message || [item.format || "Image", frame, policy].filter(Boolean).join(" / ");
+    details.title = item.error?.message || details.textContent;
+    row.append(name, size, status, details);
+    inventory.append(row);
+  });
+  renderCandidatePicker();
+}
+
+function renderCandidatePicker() {
+  const list = byId("candidateList");
+  list.replaceChildren();
+  const eligible = state.inventory.filter((item) => item.success && item.included && item.id);
+  byId("candidateCount").textContent = `${state.selectedCandidates.length} / 3`;
+  if (!eligible.length) {
+    list.innerHTML = '<p class="empty-state">Import usable photographs to choose candidates.</p>';
+    byId("runComparison").disabled = true;
+    return;
+  }
+  eligible.forEach((item) => {
+    const label = document.createElement("label");
+    label.className = "candidate-row";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = item.id;
+    checkbox.checked = state.selectedCandidates.includes(item.id);
+    checkbox.setAttribute("aria-label", `Select ${recordName(item)} as a target candidate`);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked && state.selectedCandidates.length >= 3) {
+        checkbox.checked = false;
+        showNotice("A comparison accepts no more than three target candidates.", "error");
+        return;
+      }
+      state.selectedCandidates = checkbox.checked
+        ? [...state.selectedCandidates, item.id]
+        : state.selectedCandidates.filter((id) => id !== item.id);
+      invalidateLocalState("candidate selection changed");
+      renderCandidatePicker();
+      [...list.querySelectorAll("input[type=checkbox]")]
+        .find((candidate) => candidate.value === item.id)?.focus();
+      updateDimensionReadout();
+    });
+    const name = document.createElement("span");
+    name.className = "candidate-name";
+    name.textContent = recordName(item);
+    const dimensions = document.createElement("span");
+    dimensions.className = "candidate-dimensions";
+    dimensions.textContent = item.size ? `${item.size[0]} x ${item.size[1]}` : "image";
+    label.append(checkbox, name, dimensions);
+    list.append(label);
+  });
+  byId("runComparison").disabled = state.selectedCandidates.length < 1;
+}
+
+function selectedTargetRecord() {
+  return recordById(state.selectedCandidates[0]);
+}
+
+function paperSettings() {
+  const preset = byId("paperPreset").value;
+  let width;
+  let height;
+  let followTarget = preset !== "custom";
+  if (preset === "custom") {
+    const unitFactor = byId("paperUnit").value === "cm" ? 1 / 2.54 : 1;
+    width = Number(byId("paperWidth").value) * unitFactor;
+    height = Number(byId("paperHeight").value) * unitFactor;
+  } else {
+    [width, height] = preset.split("x").map(Number);
+    const target = selectedTargetRecord();
+    if (target?.size && target.size[0] > target.size[1]) [width, height] = [height, width];
+  }
+  return {
+    paper_width_inches: width,
+    paper_height_inches: height,
+    paper_follow_target: followTarget,
+    dpi: Number(byId("dpi").value),
+    fit_mode: byId("fitMode").value,
+  };
+}
+
+function resolveDimensions(target, paper) {
+  if (!target?.size || !Number.isFinite(paper.paper_width_inches) || !Number.isFinite(paper.paper_height_inches)) return null;
+  const targetWidth = Number(target.size[0]);
+  const targetHeight = Number(target.size[1]);
+  if (paper.fit_mode === "keep_target_shape") {
+    const longEdge = Math.max(Math.round(paper.paper_width_inches * paper.dpi), Math.round(paper.paper_height_inches * paper.dpi));
+    if (targetWidth >= targetHeight) return [longEdge, Math.max(1, Math.round(longEdge * targetHeight / targetWidth))];
+    return [Math.max(1, Math.round(longEdge * targetWidth / targetHeight)), longEdge];
+  }
+  const outputWidth = Math.round(paper.paper_width_inches * paper.dpi);
+  const outputHeight = Math.round(paper.paper_height_inches * paper.dpi);
+  return [outputWidth, outputHeight];
+}
+
+function updateDimensionReadout() {
+  const target = selectedTargetRecord();
+  const paper = paperSettings();
+  const dimensions = resolveDimensions(target, paper);
+  const box = byId("dimensionReadout");
+  if (!dimensions || !dimensions.every(Number.isFinite)) {
+    box.textContent = "Select a target and valid paper dimensions to estimate the output.";
+    return;
+  }
+  const [width, height] = dimensions;
+  const pixels = width * height;
+  let message = `For ${recordName(target)}: ${width.toLocaleString()} x ${height.toLocaleString()} px at ${paper.dpi} DPI; ${ (width / paper.dpi).toFixed(2)} x ${(height / paper.dpi).toFixed(2)} in after rounding.`;
+  if (byId("paperPreset").value === "custom" && width !== height) {
+    const targetLandscape = target.size[0] > target.size[1];
+    if (targetLandscape !== (paper.paper_width_inches > paper.paper_height_inches)) {
+      message += " Custom width/height orientation does not match this target; swap the explicit dimensions.";
+    }
+  }
+  if (paper.paper_follow_target && target.size && target.size[0] > target.size[1]) message += " Preset orientation follows this landscape target.";
+  if (width > outputLimits.side || height > outputLimits.side || pixels > outputLimits.pixels) message += " Exceeds the hard output limit.";
+  else if (pixels > outputLimits.warnPixels) message += " Resource review required above 200 MP.";
+  box.textContent = message;
+}
+
+function renderComparison(result) {
+  const container = byId("comparisonResults");
+  container.replaceChildren();
+  const heading = document.createElement("h3");
+  heading.textContent = "Exact comparison results";
+  const grid = document.createElement("div");
+  grid.className = "result-grid";
+  result.results.forEach((candidate) => {
+    const item = recordById(candidate.target_id);
+    const card = document.createElement("article");
+    card.className = "result-card";
+    const title = document.createElement("h4");
+    title.textContent = recordName(item || candidate.target_id);
+    const dimension = document.createElement("div");
+    dimension.className = "result-dim";
+    dimension.textContent = `${candidate.layout.width.toLocaleString()} x ${candidate.layout.height.toLocaleString()} px / ${candidate.layout.columns} columns x ${candidate.layout.rows} rows`;
+    const metrics = document.createElement("div");
+    metrics.className = "metric-pair";
+    [[candidate.rmse, "RMSE"], [candidate.relative_match_score, "Relative match score / 100"]].forEach(([value, label]) => {
+      const metric = document.createElement("div");
+      metric.className = "metric";
+      const strong = document.createElement("strong");
+      strong.textContent = Number(value).toFixed(2);
+      const caption = document.createElement("span");
+      caption.textContent = label;
+      metric.append(strong, caption);
+      metrics.append(metric);
+    });
+    const exact = document.createElement("p");
+    exact.className = "result-extra";
+    exact.textContent = `Exact mean assignment error: ${Number(candidate.mean_assignment_error).toFixed(3)}. Tile pool: ${candidate.eligible_source_ids.length} sources. Nominal ${candidate.layout.tile_shape}; actual cell aspect ${candidate.layout.actual_cell_aspect.toFixed(3)}; deviation ${(candidate.layout.relative_aspect_error * 100).toFixed(2)}%. Target area retained ${(candidate.layout.target_retained_fraction * 100).toFixed(1)}%.`;
+    card.append(title, dimension, metrics, exact);
+    grid.append(card);
+  });
+  container.append(heading, grid);
+  container.hidden = false;
+
+  const finalTarget = byId("finalTarget");
+  finalTarget.replaceChildren(new Option("Choose the final target", ""));
+  result.results.forEach((candidate) => {
+    const item = recordById(candidate.target_id);
+    finalTarget.add(new Option(recordName(item || candidate.target_id), candidate.target_id));
+  });
+  finalTarget.disabled = false;
+  const warning = byId("rmseNotice");
+  if (result.rmse_warning_state === "unconfigured" || result.rmse_warning_threshold == null) {
+    warning.textContent = "RMSE warning threshold: unconfigured. No visual-calibration threshold has been approved; compare exact RMSE values directly.";
+  } else {
+    const threshold = Number(result.rmse_warning_threshold);
+    const boundary = result.results.some((candidate) => Number(candidate.rmse) >= threshold);
+    const qualifier = result.rmse_warning_state === "provisional"
+      ? "Provisional RMSE advisory"
+      : "RMSE advisory";
+    const validation = result.rmse_warning_state === "provisional"
+      ? " This threshold is not empirically calibrated and should be updated after real-photo tests."
+      : "";
+    warning.textContent = boundary
+      ? `${qualifier}: one or more candidates meet or exceed ${threshold.toFixed(2)}.${validation}`
+      : `${qualifier}: all candidates are below ${threshold.toFixed(2)}.${validation}`;
+  }
+  warning.hidden = false;
+}
+
+async function pollJob(jobId, kind, generation) {
+  const progress = {
+    import: ["importProgress", "importProgressBar", "importProgressText", "importProgressTitle"],
+    compare: ["compareProgress", "compareProgressBar", "compareProgressText", "compareProgressTitle"],
+    render: ["renderProgress", "renderProgressBar", "renderProgressText", "renderProgressTitle"],
+  }[kind];
+  const [blockId, barId, textId, titleId] = progress;
+  byId(blockId).hidden = false;
+  while (true) {
+    if (generation !== state.generation) return null;
+    const job = await request(`/api/status/${encodeURIComponent(jobId)}`);
+    if (generation !== state.generation) return null;
+    const total = Number(job.total || 0);
+    const completed = Number(job.completed || 0);
+    const bar = byId(barId);
+    bar.max = Math.max(total, 1);
+    bar.value = Math.min(completed, Math.max(total, 1));
+    byId(textId).textContent = `${completed} / ${total}${job.stage ? ` - ${job.stage}` : ""}`;
+    if (job.current_target_id) byId(textId).textContent += ` - ${recordName(recordById(job.current_target_id) || job.current_target_id)}`;
+    byId(titleId).textContent = kind === "render" && total ? "Rendering print PNG" : kind === "compare" ? "Comparing selected targets" : "Importing photographs";
+    if (statusTerminal.has(job.status)) {
+      byId(blockId).hidden = true;
+      if (job.status === "failed") throw new Error(job.error?.message || "The job failed");
+      if (job.status === "cancelled") throw new Error(job.error?.message || "The job was cancelled");
+      return job;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  }
+}
+
+async function cancelJob(jobId) {
+  if (!jobId || !state.session) return;
+  try {
+    await post(`/api/cancel/${encodeURIComponent(jobId)}`, {});
+  } catch (error) {
+    showNotice(`Cancellation request failed: ${error.message}`, "error");
+  }
+}
+
+async function runImport(payload) {
+  const generation = state.generation;
+  byId("importProgress").hidden = false;
+  const started = await post("/api/import", payload);
+  state.importJobId = started.job_id;
+  const job = await pollJob(started.job_id, "import", generation);
+  state.importJobId = null;
+  if (!job) return;
+  state.inventory = job.result.inventory;
+  state.selectedCandidates = [];
+  renderInventory();
+  showNotice(`${job.result.usable_count} usable photographs imported; ${state.inventory.length - job.result.usable_count} file(s) need review.`, "success");
+}
+
+async function scanAuthorizedFolder() {
+  if (!state.root) return;
+  clearNotice();
+  invalidateLocalState("pool import started");
+  try {
+    await state.invalidatePromise;
+    await runImport({ paths: [state.root.path], include_duplicates: byId("includeDuplicates").checked });
+  } catch (error) {
+    byId("importProgress").hidden = true;
+    showNotice(error.message, "error");
+  }
+}
+
+function fileToBase64(file) {
+  return file.arrayBuffer().then((buffer) => {
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let offset = 0; offset < bytes.length; offset += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + chunk, bytes.length)));
+    }
+    return btoa(binary);
+  });
+}
+
+async function uploadSelectedFiles(files) {
+  const uploaded = [];
+  const failures = [];
+  const message = byId("uploadSelection");
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index];
+    message.textContent = `Uploading ${index + 1} of ${files.length}: ${file.name}`;
+    if (file.size > 100 * 1024 * 1024) {
+      failures.push({ path: file.name, success: false, error: { message: "File exceeds the 100 MB per-file upload limit." } });
+      continue;
+    }
+    try {
+      const data = await fileToBase64(file);
+      const response = await post("/api/upload", { files: [{ name: file.name, data }] });
+      const path = response.uploaded[0].path;
+      state.uploadNames.set(path, file.name);
+      uploaded.push(path);
+    } catch (error) {
+      failures.push({ path: file.name, success: false, error: { message: error.message } });
+    }
+  }
+  return { uploaded, failures };
+}
+
+async function buildPreview() {
+  if (!state.comparisonJobId || !state.finalTargetId) return;
+  clearNotice();
+  await discardPreview();
+  const generation = state.generation;
+  byId("previewProgress").hidden = false;
+  byId("makePreview").disabled = true;
+  try {
+    const preview = await post("/api/preview", {
+      comparison_job_id: state.comparisonJobId,
+      target_id: state.finalTargetId,
+      dpi: Number(byId("dpi").value),
+    });
+    if (generation !== state.generation) {
+      byId("previewProgress").hidden = true;
+      return;
+    }
+    state.preview = preview;
+    const imageResponse = await request(preview.download_url, { method: "GET" });
+    if (generation !== state.generation) {
+      byId("previewProgress").hidden = true;
+      return;
+    }
+    state.previewUrl = URL.createObjectURL(imageResponse);
+    byId("previewImage").src = state.previewUrl;
+    renderPreviewDetails(preview);
+    byId("previewProgress").hidden = true;
+    byId("previewResult").hidden = false;
+    byId("warningApprovalRow").hidden = preview.warnings.length === 0;
+    byId("gridApprovalRow").hidden = !preview.layout.mismatch_requires_approval;
+    updateRenderButton();
+  } catch (error) {
+    byId("previewProgress").hidden = true;
+    showNotice(error.message, "error");
+  } finally {
+    byId("makePreview").disabled = !state.comparisonJobId || !state.finalTargetId;
+  }
+}
+
+const warningText = {
+  grid_aspect_mismatch: "Actual cell aspect differs from the selected nominal tile shape by more than 2%; explicit approval is required.",
+  substantial_target_crop: "The target crop retains less than 75% of the original target area.",
+  substantial_source_crop: "At least one selected tile retains less than 75% of its source area.",
+  tile_upscaling: "One or more selected tiles are enlarged beyond their cropped source dimensions.",
+  output_resource_review: "The output exceeds 200 million pixels and requires resource review.",
+};
+
+function renderPreviewDetails(preview) {
+  const details = byId("previewDimensions");
+  const dims = preview.dimensions;
+  const layout = preview.layout;
+  const targetCrop = layout.target_crop;
+  details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${dims.physical_height_inches.toFixed(2)} in after rounding. ${layout.columns} x ${layout.rows} grid; ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation). Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Blend ${(preview.blend_strength * 100).toFixed(0)}%.`;
+  const warnings = byId("previewWarnings");
+  warnings.replaceChildren();
+  if (preview.warnings.length) {
+    preview.warnings.forEach((code) => {
+      const item = document.createElement("div");
+      item.className = "warning-item";
+      item.textContent = warningText[code] || code;
+      warnings.append(item);
+    });
+  } else {
+    const item = document.createElement("div");
+    item.className = "warning-item ok";
+    item.textContent = "No crop, upscaling, grid, or large-output warnings were reported.";
+    warnings.append(item);
+  }
+  const heavilyCropped = preview.cells.filter((cell) => cell.retained_fraction < 0.75);
+  if (heavilyCropped.length) {
+    const cropDetails = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = `Heavily cropped tiles (${heavilyCropped.length})`;
+    const list = document.createElement("ul");
+    heavilyCropped.forEach((cell) => {
+      const line = document.createElement("li");
+      line.textContent = `${recordName(recordById(cell.source_id) || cell.source_id)}: ${(cell.retained_fraction * 100).toFixed(1)}% retained`;
+      list.append(line);
+    });
+    cropDetails.append(summary, list);
+    warnings.append(cropDetails);
+  }
+  const resources = preview.resources;
+  const minimum = Math.max(1024 * 1024, resources.estimated_png_bytes * 0.5);
+  const maximum = resources.estimated_png_bytes * 2;
+  const memory = resources.strip_rgb_bytes * 5 + 64 * 1024 * 1024;
+  const resourceBox = byId("resourceSummary");
+  resourceBox.textContent = `Resource estimate: working strip ${formatBytes(resources.strip_rgb_bytes)}; estimated render memory about ${formatBytes(memory)}; PNG size roughly ${formatBytes(minimum)} to ${formatBytes(maximum)} (content-dependent, not a promise). Output filesystems are checked at render time.`;
+}
+
+async function startComparison() {
+  clearNotice();
+  if (state.selectedCandidates.length < 1 || state.selectedCandidates.length > 3) {
+    showNotice("Choose one to three target candidates.", "error");
+    return;
+  }
+  const generation = state.generation;
+  clearComparison();
+  state.generation = generation;
+  await state.invalidatePromise;
+  if (generation !== state.generation) return;
+  const paper = paperSettings();
+  if (!(paper.paper_width_inches > 0) || !(paper.paper_height_inches > 0)) {
+    showNotice("Enter valid positive paper dimensions.", "error");
+    return;
+  }
+  if (byId("paperPreset").value === "custom" && paper.paper_width_inches !== paper.paper_height_inches) {
+    const mismatch = state.selectedCandidates.some((id) => {
+      const target = recordById(id);
+      return target?.size && (target.size[0] > target.size[1]) !==
+        (paper.paper_width_inches > paper.paper_height_inches);
+    });
+    if (mismatch) {
+      showNotice("Custom width and height must match every selected target's orientation. Swap the explicit dimensions or compare candidates with matching orientations.", "error");
+      return;
+    }
+  }
+  const selectedIds = [...state.selectedCandidates];
+  const settings = {
+    candidate_ids: selectedIds,
+    ...paper,
+    tile_shape: byId("tileShape").value,
+    blend: Number(byId("blend").value) / 100,
+    cell_limit: byId("cellLimit").value ? Number(byId("cellLimit").value) : null,
+  };
+  if (settings.cell_limit !== null && (!Number.isInteger(settings.cell_limit) || settings.cell_limit < 1 || settings.cell_limit > 500)) {
+    showNotice("Cell limit must be a whole number from 1 to 500.", "error");
+    return;
+  }
+  try {
+    const started = await post("/api/compare", settings);
+    state.comparisonJobId = started.job_id;
+    if (generation !== state.generation) {
+      await cancelJob(started.job_id);
+      await post("/api/invalidate", { reason: "settings changed during comparison startup" });
+      return;
+    }
+    const job = await pollJob(started.job_id, "compare", generation);
+    if (!job) return;
+    if (job.result.candidate_count > 3 || job.result.completed_candidates !== selectedIds.length) {
+      throw new Error("Comparison result did not match the selected candidate count.");
+    }
+    const candidateSet = new Set(job.result.pool_source_ids);
+    if (!selectedIds.every((id) => candidateSet.has(id))) {
+      throw new Error("The shared eligible tile pool does not include every selected target.");
+    }
+    if (job.result.results.some((candidate) => candidate.eligible_source_ids.length !== candidateSet.size
+      || candidate.eligible_source_ids.some((id) => !candidateSet.has(id)))) {
+      throw new Error("Candidates were not fitted against an identical frozen tile pool.");
+    }
+    state.comparison = job.result;
+    renderComparison(job.result);
+    showNotice(`Compared ${job.result.completed_candidates} explicit target candidate(s) against one shared pool of ${candidateSet.size} tiles.`, "success");
+  } catch (error) {
+    byId("compareProgress").hidden = true;
+    state.comparisonJobId = null;
+    showNotice(error.message, "error");
+  }
+}
+
+async function renderPrint() {
+  if (!state.preview || !byId("destinationPath").value.trim()) return;
+  clearNotice();
+  byId("renderButton").disabled = true;
+  byId("renderResult").textContent = "";
+  try {
+    const destination = byId("destinationPath").value.trim();
+    const started = await post("/api/render", {
+      preview_id: state.preview.preview_id,
+      destination,
+      dpi: state.preview.dimensions.dpi,
+      replace: false,
+      approved_preview_id: state.preview.preview_id,
+      approve_warnings: byId("approveWarnings").checked,
+      approve_grid_mismatch: byId("approveGrid").checked,
+    });
+    state.renderJobId = started.job_id;
+    const generation = state.generation;
+    const job = await pollJob(started.job_id, "render", generation);
+    if (!job) return;
+    state.renderJobId = null;
+    const rendered = job.result;
+    byId("renderResult").className = "render-result success";
+    byId("renderResult").textContent = `Published ${rendered.width.toLocaleString()} x ${rendered.height.toLocaleString()} px PNG at ${rendered.dpi} DPI (${formatBytes(rendered.png_bytes)}) to ${rendered.destination}.`;
+    showNotice("Print PNG rendered successfully. The destination was created without replacing an existing file.", "success");
+  } catch (error) {
+    state.renderJobId = null;
+    byId("renderProgress").hidden = true;
+    byId("renderResult").className = "render-result error";
+    byId("renderResult").textContent = error.message;
+  } finally {
+    updateRenderButton();
+  }
+}
+
+function bindEvents() {
+  byId("folderForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const folder = byId("folderPath").value.trim();
+    if (!folder) return;
+    try {
+      const root = await post("/api/authorize-folder", { folder, recursive: byId("recursiveFolder").checked });
+      state.root = root;
+      byId("folderPath").value = root.path;
+      byId("authorizedRoot").textContent = `Authorized: ${root.path}${root.recursive ? " (including subfolders)" : " (this folder only)"}`;
+      byId("scanFolder").disabled = false;
+      showNotice("Folder authorized for this private session. Import reads the selected files in place.", "success");
+    } catch (error) {
+      showNotice(error.message, "error");
+    }
+  });
+
+  byId("folderPath").addEventListener("input", () => {
+    if (state.root && byId("folderPath").value.trim() !== state.root.path) {
+      state.root = null;
+      byId("authorizedRoot").textContent = "Folder path changed; authorize it again before importing.";
+      byId("scanFolder").disabled = true;
+    }
+  });
+  byId("recursiveFolder").addEventListener("change", () => {
+    if (state.root) {
+      state.root = null;
+      byId("authorizedRoot").textContent = "Folder scope changed; authorize it again before importing.";
+      byId("scanFolder").disabled = true;
+    }
+  });
+
+  byId("scanFolder").addEventListener("click", scanAuthorizedFolder);
+  byId("fileInput").addEventListener("change", () => {
+    const files = byId("fileInput").files;
+    byId("uploadSelection").textContent = files.length ? `${files.length} file(s) selected; up to 500 files, 100 MB each.` : "Up to 500 files; 100 MB per file.";
+    byId("uploadAndImport").disabled = !state.session || !files.length;
+  });
+  byId("includeDuplicates").addEventListener("change", () => {
+    if (state.inventory.length) {
+      showNotice("Duplicate inclusion applies on the next import. Re-import the authorized folder or selected files to change the current pool.");
+    }
+  });
+
+  byId("uploadForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const files = [...byId("fileInput").files];
+    if (!files.length) return;
+    if (files.length > 500) {
+      showNotice("Select no more than 500 files for one import.", "error");
+      return;
+    }
+    clearNotice();
+    invalidateLocalState("uploaded pool changed");
+    byId("uploadAndImport").disabled = true;
+    try {
+      await state.invalidatePromise;
+      const { uploaded, failures } = await uploadSelectedFiles(files);
+      byId("uploadSelection").textContent = `${uploaded.length} file(s) uploaded; ${failures.length} upload failure(s).`;
+      if (uploaded.length) {
+        await runImport({ uploaded_paths: uploaded, include_duplicates: byId("includeDuplicates").checked });
+      }
+      if (failures.length) {
+        const old = state.inventory;
+        state.inventory = [...old, ...failures];
+        renderInventory();
+        showNotice(`${failures.length} upload(s) failed individually. Successful uploads were still imported.`, "error");
+      }
+    } catch (error) {
+      byId("importProgress").hidden = true;
+      showNotice(error.message, "error");
+    } finally {
+      byId("uploadAndImport").disabled = !byId("fileInput").files.length;
+    }
+  });
+
+  byId("cancelImport").addEventListener("click", () => cancelJob(state.importJobId));
+  byId("runComparison").addEventListener("click", startComparison);
+  byId("cancelCompare").addEventListener("click", () => cancelJob(state.comparisonJobId));
+  byId("finalTarget").addEventListener("change", async () => {
+    state.finalTargetId = byId("finalTarget").value;
+    await discardPreview();
+    byId("makePreview").disabled = !state.finalTargetId;
+  });
+  byId("makePreview").addEventListener("click", buildPreview);
+  byId("downloadPreview").addEventListener("click", () => {
+    if (!state.previewUrl) return;
+    const anchor = document.createElement("a");
+    anchor.href = state.previewUrl;
+    anchor.download = "photomosaic-preview.png";
+    anchor.click();
+  });
+  byId("renderButton").addEventListener("click", renderPrint);
+  byId("cancelRender").addEventListener("click", () => cancelJob(state.renderJobId));
+  byId("destinationPath").addEventListener("input", () => {
+    updateRenderButton();
+  });
+  byId("approveWarnings").addEventListener("change", () => {
+    updateRenderButton();
+  });
+  byId("approveGrid").addEventListener("change", () => {
+    updateRenderButton();
+  });
+
+  byId("paperPreset").addEventListener("change", () => {
+    byId("customPaper").hidden = byId("paperPreset").value !== "custom";
+    invalidateLocalState("paper settings changed");
+    updateDimensionReadout();
+  });
+  byId("paperUnit").addEventListener("change", () => { invalidateLocalState("paper units changed"); updateDimensionReadout(); });
+  ["paperWidth", "paperHeight", "fitMode", "dpi", "tileShape", "cellLimit", "blend"].forEach((id) => {
+    byId(id).addEventListener("input", () => {
+      if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
+      invalidateLocalState("mosaic settings changed");
+      updateDimensionReadout();
+    });
+    byId(id).addEventListener("change", () => {
+      if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
+      updateDimensionReadout();
+    });
+  });
+  byId("endSession").addEventListener("click", async () => {
+    if (!state.session) {
+      try { await createSession(); } catch (error) { showNotice(error.message, "error"); }
+      return;
+    }
+    try {
+      await request(`/api/session/${encodeURIComponent(state.session.session_id)}`, { method: "DELETE" });
+      state.session = null;
+      state.root = null;
+      state.uploadNames.clear();
+      state.inventory = [];
+      state.selectedCandidates = [];
+      clearComparison();
+      renderInventory();
+      byId("authorizedRoot").textContent = "No folder authorized.";
+      byId("scanFolder").disabled = true;
+      byId("endSession").textContent = "Start a private session";
+      setConnected(false, "Session ended");
+      showNotice("Session files and private analysis data were deleted.", "success");
+    } catch (error) { showNotice(error.message, "error"); }
+  });
+}
+
+bindEvents();
+byId("customPaper").hidden = true;
+createSession().catch((error) => {
+  setConnected(false, "Cannot connect");
+  showNotice(error.message, "error");
+});

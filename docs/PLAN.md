@@ -1,6 +1,6 @@
 # Photomosaic implementation plan
 
-Status: tasks T0 through T7 have implementation in the repository; completion
+Status: tasks T0 through T9 have implementation in the repository; completion
 and checkpoint acceptance must be established separately, not inferred from
 that fact. Work one task at a time and stop at its checkpoint. The user
 approves each checkpoint and any substantive change in scope or design. Do not
@@ -22,8 +22,12 @@ approves a change. Proposed performance targets are goals, not guarantees.
 
 T7a checkpoint accepted (2026-12-19): no-replace-only publication is approved;
 `replace=True` is refused. The 500-, 1,000-, and 1,500-photo benchmarks are
-deferred to a later benchmark stage. T7 real-photo calibration remains pending,
-and T8 additionally requires acceptance of that calibration.
+deferred to a later benchmark stage. At the user's direction, T7 real-photo
+calibration is provisionally complete (2026-12-20) with an RMSE warning
+threshold of 20.0, warning at and above the threshold. This is a provisional
+setting, not a result of real-photo visual assessment; revise it after actual
+photo tests. The threshold is advisory, not a fidelity or print-quality
+guarantee.
 
 ## Product and constraints
 
@@ -518,9 +522,11 @@ user's visual assessment. Adjust the metric only with approval; if it changes,
 update score version, matching, pruning proof and tests together. Do not begin
 the UI until this checkpoint is accepted.
 
-Checkpoint status (2026-12-19): The user accepted the T7 engine
-implementation checkpoint. T7 real-photo calibration remains pending until
-T7a is accepted.
+Checkpoint status: The user accepted the T7 engine implementation checkpoint
+on 2026-12-19. On 2026-12-20, the user directed provisional completion of the
+real-photo calibration checkpoint using threshold 20.0, to be updated after
+actual photo tests. No real-photo visual comparison was performed for this
+provisional setting.
 
 ### T7a: Performance and correctness before calibration
 
@@ -576,8 +582,8 @@ pool import, background analysis of one to three
 user-selected target candidates against one shared tile pool containing every
 selected target image for every fit. Provide preview, render and publication
 endpoints, and return exact comparison metrics with the advisory RMSE warning
-state if a threshold has been calibrated and approved, or an explicit
-unconfigured state otherwise. Do not automatically calculate target fits for
+state for the configured provisional threshold, or an explicit unconfigured
+state if none is set. Do not automatically calculate target fits for
 the entire pool. Serialize expensive jobs unless the user approves a measured
 alternative. A separate worker process is
 recommended for cancellation and resource isolation; use argument arrays,
@@ -601,8 +607,9 @@ Implement the complete workflow: authorized local-folder selection or launcher
 handoff and file upload, pool import and progress, per-file failures
 and duplicates, selection and side-by-side comparison of up to three target
 candidates using one shared tile pool that includes all selected targets,
-individual score/error metrics and progress, advisory calibrated RMSE warning
-when configured, candidate replacement, explicit final target selection, preview, tile shape
+individual score/error metrics and progress, advisory RMSE warning for a
+configured threshold (clearly identified as provisional or calibrated),
+candidate replacement, explicit final target selection, preview, tile shape
 and crop warnings, blending, paper/fit/DPI controls, actual
 dimensions and resource warnings,
 download and/or destination selection, approval, render progress, cancel and

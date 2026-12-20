@@ -19,6 +19,12 @@ from .layout import LayoutSettings, PixelCell, build_layout, partition_axis
 from .pool import ImagePool, NormalizationSettings, PrivateAnalysisCache
 from .renderer import RenderError, RenderSettings, estimate_render_resources, render_print
 
+PROVISIONAL_RMSE_WARNING_THRESHOLD = 20.0
+
+
+def _rmse_warning_for(rmse: float) -> bool:
+    return float(rmse) >= PROVISIONAL_RMSE_WARNING_THRESHOLD
+
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="photomosaic")
@@ -206,6 +212,7 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
                 "assignment_id": assignment.assignment_id,
                 "mean_assignment_error": assignment.total_cost / len(layout.cells),
                 "rmse": assignment.rmse,
+                "rmse_warning": _rmse_warning_for(assignment.rmse),
                 "relative_match_score": assignment.relative_match_score,
                 "relaxed_rmse_diagnostic": assignment.relaxed_rmse,
                 "score_version": assignment.score_version,
@@ -241,7 +248,8 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
         "completed_candidates": len(candidate_results),
         "pool_source_ids": list(source_ids),
         "results": candidate_results,
-        "rmse_warning_threshold": None,
+        "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
+        "rmse_warning_state": "provisional",
     }
     if not complete or chosen_item is None:
         return result

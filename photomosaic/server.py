@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
 import hashlib
 import json
+import mimetypes
 import multiprocessing
 import os
 from pathlib import Path
+import queue as queue_module
 import secrets
 import shutil
 import tempfile
@@ -18,8 +20,9 @@ import time
 from urllib.parse import urlsplit
 
 from .assignment import AssignmentSettings, build_preview_data, source_from_pool_item, source_item_id
-from .cli import _preview_warnings, _small_preview
-from .layout import LayoutSettings, build_layout
+from .cli import (PROVISIONAL_RMSE_WARNING_THRESHOLD, _preview_warnings,
+                  _rmse_warning_for, _small_preview)
+from .layout import LayoutSettings, build_layout, resolve_output_size
 from .pool import ImagePool, NormalizationSettings, PoolLimits, PrivateAnalysisCache
 from .renderer import RenderError, RenderSettings, estimate_render_resources, publish_png, render_print
 
@@ -28,6 +31,7 @@ MAX_REQUEST_BYTES = 140 * 1024 * 1024
 MAX_POOL_FILES = 500
 MAX_SESSION_BYTES = 2 * 1024 * 1024 * 1024
 MAX_FOLDER_DEPTH = 8
+STATIC_FILES = {"/": "index.html", "/app.css": "app.css", "/app.js": "app.js"}
 
 
 class BackendError(ValueError):
@@ -46,7 +50,10 @@ class Session:
         self.jobs: dict[str, dict] = {}
         self.results: dict[str, dict] = {}
         self.uploaded_bytes = 0
+        self.upload_original_names: dict[str, str] = {}
+        self.folder_errors: dict[str, str] = {}
         self.pool_generation = 0
+        self.comparison_generation = 0
         self.import_cancellation = threading.Event()
         self.import_job: dict | None = None
         self.lock = threading.RLock()
@@ -118,6 +125,42 @@ class LocalAppBackend:
             "session_root": str(root),
         }
 
+    def invalidate_comparisons(self, session: Session) -> dict:
+        session.comparison_generation += 1
+        running = [job for job in session.jobs.values() if job.get("status") == "running"]
+        for job in running:
+            job["cancellation"].set()
+        for job in running:
+            thread = job.get("thread")
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=5)
+            process = job.get("process")
+            if thread is not None and thread.is_alive() and process is not None and process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+                thread.join(timeout=5)
+        for job in session.jobs.values():
+            job.pop("previews", None)
+            job.pop("sources", None)
+            job.pop("targets", None)
+        for record in session.results.values():
+            try:
+                record["path"].unlink(missing_ok=True)
+            except OSError:
+                pass
+        session.results.clear()
+        return {"status": "invalidated", "comparison_generation": session.comparison_generation}
+
+    def invalidate_preview(self, session: Session, preview_id: str) -> dict:
+        record = session.results.pop(preview_id, None)
+        if record is None:
+            return {"status": "already_stale", "preview_id": preview_id}
+        try:
+            record["path"].unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {"status": "invalidated", "preview_id": preview_id}
+
     def get_session(self, request_token: str | None) -> tuple[str, Session]:
         if not request_token:
             raise BackendError("Session token required")
@@ -176,10 +219,19 @@ class LocalAppBackend:
         files: list[Path] = []
         base = base or root
         if not recursive:
-            candidates = base.iterdir()
+            try:
+                candidates = list(base.iterdir())
+            except OSError as exc:
+                session.folder_errors[str(base.resolve(strict=False))] = (
+                    f"Could not list authorized folder: {type(exc).__name__}: {exc}"
+                )
+                return [base]
         else:
             candidates = []
-            for directory, dirnames, filenames in os.walk(base, followlinks=False):
+            walk_errors = []
+            permission_error_paths = set()
+            for directory, dirnames, filenames in os.walk(base, followlinks=False,
+                                                           onerror=walk_errors.append):
                 directory_path = Path(directory)
                 depth = len(directory_path.relative_to(base).parts)
                 dirnames[:] = [name for name in dirnames
@@ -187,16 +239,26 @@ class LocalAppBackend:
                                and not (directory_path / name).is_symlink()]
                 for name in filenames:
                     candidates.append(directory_path / name)
+            for error in walk_errors:
+                error_path = Path(error.filename or base)
+                if self._is_within(error_path, root) and not error_path.is_symlink():
+                    candidates.append(error_path)
+                    permission_error_paths.add(error_path)
+                    session.folder_errors[str(error_path.resolve(strict=False))] = (
+                        f"Could not read authorized folder: {type(error).__name__}: {error}"
+                    )
+        if not recursive:
+            permission_error_paths = set()
         file_count = 0
         for candidate in candidates:
-            if candidate.is_symlink() or not candidate.is_file():
+            if candidate.is_symlink() or (candidate not in permission_error_paths and not candidate.is_file()):
                 continue
             file_count += 1
             if file_count > MAX_POOL_FILES:
                 raise BackendError(f"Folder import exceeds {MAX_POOL_FILES}-file limit")
             if len(files) >= MAX_POOL_FILES:
                 break
-            if candidate.is_symlink() or not candidate.is_file():
+            if candidate.is_symlink() or (candidate not in permission_error_paths and not candidate.is_file()):
                 continue
             resolved = candidate.resolve(strict=False)
             try:
@@ -246,6 +308,7 @@ class LocalAppBackend:
                 with os.fdopen(fd, "wb") as output:
                     output.write(content)
                 session.uploaded_bytes += len(content)
+                session.upload_original_names[str(destination.resolve(strict=False))] = destination.name.split("-", 2)[-1]
                 saved.append(str(destination))
             return [{"path": path} for path in saved]
         except Exception:
@@ -254,6 +317,7 @@ class LocalAppBackend:
                     if destination.exists():
                         destination.unlink()
                         session.uploaded_bytes = max(0, session.uploaded_bytes - len(content))
+                        session.upload_original_names.pop(str(destination.resolve(strict=False)), None)
                 except (FileNotFoundError, OSError):
                     pass
             raise
@@ -270,12 +334,15 @@ class LocalAppBackend:
         return total
 
     def import_pool(self, session: Session, payload: dict) -> dict:
+        if session.import_job is not None and session.import_job.get("status") == "running":
+            raise BackendError("A pool import is already running")
         paths_payload = payload.get("paths", [])
         uploaded_payload = payload.get("uploaded_paths", [])
         if not isinstance(paths_payload, list) or not isinstance(uploaded_payload, list):
             raise BackendError("paths and uploaded_paths must be arrays")
         include_duplicates = bool(payload.get("include_duplicates", False))
         approved_fallback = bool(payload.get("approve_color_fallback", False))
+        session.folder_errors = {}
         paths: list[Path] = []
         for item in paths_payload:
             if not isinstance(item, str):
@@ -314,38 +381,82 @@ class LocalAppBackend:
             raise BackendError("No import paths were provided")
         if len(paths) > MAX_POOL_FILES:
             raise BackendError(f"Pool import exceeds {MAX_POOL_FILES} files")
-        pool = self._pool(session, include_duplicates, approved_fallback)
-        session.import_cancellation = threading.Event()
-        session.import_job = {"status": "running", "cancellation": session.import_cancellation,
-                              "completed": 0, "total": len(paths)}
-        pool.import_files(paths, include_duplicates=include_duplicates,
-                          cancel_event=session.import_cancellation)
-        if session.import_cancellation.is_set():
-            session.import_job["status"] = "cancelled"
-            session.import_job["cancelled"] = True
-            raise BackendError("Pool import cancelled")
-        pool.verify_sources()
-        session.import_job["status"] = "complete"
-        session.pool = pool
+        cancellation = threading.Event()
+        job = {"status": "running", "cancellation": cancellation,
+               "completed": 0, "total": len(paths), "stage": "queued",
+               "result": None, "error": None}
+        session.import_cancellation = cancellation
+        session.import_job = job
+        self.invalidate_comparisons(session)
         session.pool_generation += 1
-        inventory = []
-        for item in pool.inventory:
-            record = item.record
-            inventory.append({
-                "path": record.path,
-                "id": source_item_id(item) if record.success else None,
-                "success": record.success,
-                "included": bool(record.success and item.included),
-                "duplicate": item.duplicate,
-                "content_hash": item.content_hash,
-                "size": record.size,
-                "format": record.format,
-                "frame_count": record.metadata.frame_count,
-                "selected_frame": record.metadata.selected_frame,
-                "policy": asdict(record.policy) if record.policy else None,
-                "error": asdict(record.error) if record.error else None,
-            })
-        return {"status": "complete", "usable_count": len(pool.usable), "inventory": inventory}
+        session.pool = None
+        thread = threading.Thread(target=self._run_import,
+                                  args=(session, job, paths, include_duplicates, approved_fallback),
+                                  daemon=True)
+        job["thread"] = thread
+        try:
+            thread.start()
+        except Exception as exc:
+            job["status"] = "failed"
+            job["error"] = {"type": type(exc).__name__, "message": str(exc)}
+            raise BackendError(f"Could not start pool import: {exc}")
+        return {"job_id": "import", "status": "running", "total": len(paths)}
+
+    def _run_import(self, session: Session, job: dict, paths: list[Path],
+                    include_duplicates: bool, approved_fallback: bool) -> None:
+        pool = self._pool(session, include_duplicates, approved_fallback)
+        def progress(update: dict) -> None:
+            job.update({"completed": update.get("completed", job["completed"]),
+                        "total": update.get("total", job["total"]),
+                        "stage": update.get("stage", "import")})
+        try:
+            pool.import_files(paths, include_duplicates=include_duplicates,
+                              cancel_event=job["cancellation"], progress_callback=progress)
+            if job["cancellation"].is_set():
+                job["status"] = "cancelled"
+                job["stage"] = "cancelled"
+                return
+            pool.verify_sources()
+            inventory = []
+            for item in pool.inventory:
+                record = item.record
+                source_path = str(Path(record.path).resolve(strict=False))
+                traversal_error = session.folder_errors.get(source_path)
+                display_name = session.upload_original_names.get(source_path, Path(record.path).name)
+                error = asdict(record.error) if record.error else None
+                if error:
+                    for private_name in (record.path, source_path, Path(record.path).name):
+                        error["message"] = error["message"].replace(private_name, display_name)
+                if traversal_error:
+                    for private_name in (record.path, source_path, Path(record.path).name):
+                        traversal_error = traversal_error.replace(private_name, display_name)
+                inventory.append({
+                    "path": record.path,
+                    "display_name": display_name,
+                    "id": source_item_id(item) if record.success else None,
+                    "success": record.success,
+                    "included": bool(record.success and item.included),
+                    "duplicate": item.duplicate,
+                    "content_hash": item.content_hash,
+                    "size": record.size,
+                    "format": record.format,
+                    "frame_count": record.metadata.frame_count,
+                    "selected_frame": record.metadata.selected_frame,
+                    "policy": asdict(record.policy) if record.policy else None,
+                    "error": ({"code": "permission_denied", "message": traversal_error}
+                              if traversal_error else error),
+                })
+            session.pool = pool
+            session.pool_generation += 1
+            job["result"] = {"status": "complete", "usable_count": len(pool.usable),
+                              "inventory": inventory}
+            job["status"] = "complete"
+            job["stage"] = "complete"
+        except Exception as exc:
+            job["error"] = {"type": type(exc).__name__, "message": str(exc)}
+            job["status"] = "cancelled" if job["cancellation"].is_set() else "failed"
+            job["stage"] = job["status"]
+            pool.cache.cleanup()
 
     @staticmethod
     def _is_within(path: Path, root: Path) -> bool:
@@ -365,6 +476,23 @@ class LocalAppBackend:
             raise BackendError("Each target candidate must be selected only once")
         width = payload.get("width")
         height = payload.get("height")
+        fit_mode = payload.get("fit_mode", "fill_paper")
+        paper_width = payload.get("paper_width_inches")
+        paper_height = payload.get("paper_height_inches")
+        paper_follow_target = payload.get("paper_follow_target", False)
+        dpi = payload.get("dpi", 300)
+        paper_settings = None
+        if paper_width is not None or paper_height is not None:
+            if paper_width is None or paper_height is None:
+                raise BackendError("Both paper dimensions are required")
+            if not isinstance(paper_follow_target, bool):
+                raise BackendError("paper_follow_target must be a boolean")
+            if isinstance(dpi, bool) or not isinstance(dpi, int):
+                raise BackendError("DPI must be an integer")
+            paper_settings = {"width": paper_width, "height": paper_height,
+                              "dpi": dpi, "fit_mode": fit_mode,
+                              "follow_target": paper_follow_target}
+            width = height = 1
         if isinstance(width, bool) or isinstance(height, bool):
             raise BackendError("Width and height must be integers")
         if not isinstance(width, int) or not isinstance(height, int):
@@ -373,7 +501,8 @@ class LocalAppBackend:
             tile_shape = payload.get("tile_shape", "auto")
             blend = payload.get("blend", 0.0)
             cell_limit = payload.get("cell_limit")
-            layout_settings = LayoutSettings(tile_shape=tile_shape, cell_limit=cell_limit)
+            layout_settings = LayoutSettings(fit_mode=fit_mode, tile_shape=tile_shape,
+                                             cell_limit=cell_limit)
             assignment_settings = AssignmentSettings(blend_strength=float(blend))
         except (TypeError, ValueError) as exc:
             raise BackendError(str(exc))
@@ -394,20 +523,44 @@ class LocalAppBackend:
         pool_inventory = tuple(session.pool.inventory)
         targets = {source_item_id(items_by_id[candidate]): source_from_pool_item(items_by_id[candidate])
                    for candidate in candidates}
+        if paper_settings is not None:
+            try:
+                for target in targets.values():
+                    if (not paper_settings["follow_target"]
+                            and paper_width != paper_height
+                            and (target.rgb.shape[1] > target.rgb.shape[0]) != (paper_width > paper_height)):
+                        raise BackendError(
+                            "Custom paper orientation must match every selected target; swap the explicit dimensions or select targets with matching orientation"
+                        )
+                    resolve_output_size(target.rgb.shape[1], target.rgb.shape[0],
+                                        paper_width, paper_height, dpi, fit_mode)
+            except BackendError:
+                self.job_slots.release()
+                raise
+            except (TypeError, ValueError) as exc:
+                self.job_slots.release()
+                raise BackendError(str(exc))
+        self.invalidate_comparisons(session)
         job = {"id": job_id, "status": "running", "completed": 0,
-               "total": len(candidates), "cancellation": cancellation,
+             "total": len(candidates), "stage": "comparing",
+             "cancellation": cancellation,
                "created_at": time.monotonic(), "result": None, "error": None,
-               "pool_generation": session.pool_generation, "sources": sources,
+               "pool_generation": session.pool_generation,
+               "comparison_generation": session.comparison_generation,
+               "sources": sources, "previews": {},
                "targets": targets, "pool_inventory": pool_inventory,
                "settings": {"width": width, "height": height, "tile_shape": tile_shape,
                             "blend": float(blend), "cell_limit": cell_limit,
+                            "fit_mode": fit_mode, "dpi": dpi,
+                            "paper": paper_settings,
                             "layout_settings": asdict(layout_settings),
                             "assignment_settings": asdict(assignment_settings)},
                "pool_source_ids": [source.source_id for source in sources]}
         session.jobs[job_id] = job
         thread = threading.Thread(target=self._run_comparison,
                                   args=(session, job, sources, items_by_id, candidates,
-                                        width, height, layout_settings, assignment_settings),
+                                        width, height, layout_settings, assignment_settings,
+                                        paper_settings),
                                   daemon=True)
         try:
             thread.start()
@@ -418,7 +571,8 @@ class LocalAppBackend:
         return {"job_id": job_id, "status": "running"}
 
     def _run_comparison(self, session, job, sources, items_by_id, candidates,
-                        width, height, layout_settings, assignment_settings) -> None:
+                        width, height, layout_settings, assignment_settings,
+                        paper_settings=None) -> None:
         results = []
         cancel = job["cancellation"]
         try:
@@ -426,18 +580,34 @@ class LocalAppBackend:
                 if cancel.is_set():
                     break
                 item = items_by_id[candidate_id]
+                job["current_target_id"] = candidate_id
                 target = source_from_pool_item(item)
+                candidate_width, candidate_height = width, height
+                if paper_settings is not None:
+                    paper_width = paper_settings["width"]
+                    paper_height = paper_settings["height"]
+                    if paper_settings["follow_target"] and (
+                            (target.rgb.shape[1] > target.rgb.shape[0]) !=
+                            (paper_width > paper_height)):
+                        paper_width, paper_height = paper_height, paper_width
+                    candidate_width, candidate_height = resolve_output_size(
+                        target.rgb.shape[1], target.rgb.shape[0],
+                        paper_width, paper_height,
+                        paper_settings["dpi"], paper_settings["fit_mode"],
+                    )
                 layout = build_layout(target.rgb,
                                       [(source.rgb.shape[1], source.rgb.shape[0]) for source in sources],
-                                      width, height, settings=layout_settings)
+                                      candidate_width, candidate_height, settings=layout_settings)
                 preview = build_preview_data(layout, target.source_id, target.rgb, sources,
                                              assignment_settings, cancel_event=cancel)
+                job["previews"][target.source_id] = replace(preview, cost_calculation=None)
                 assignment = preview.assignment
                 results.append({
                     "target_id": target.source_id,
                     "assignment_id": assignment.assignment_id,
                     "mean_assignment_error": assignment.total_cost / len(layout.cells),
                     "rmse": assignment.rmse,
+                    "rmse_warning": _rmse_warning_for(assignment.rmse),
                     "relative_match_score": assignment.relative_match_score,
                     "relaxed_rmse_diagnostic": assignment.relaxed_rmse,
                     "relaxed_score_diagnostic": assignment.relaxed_relative_match_score,
@@ -456,17 +626,20 @@ class LocalAppBackend:
                 "completed_candidates": len(results),
                 "pool_source_ids": [source.source_id for source in sources],
                 "results": results,
-                "rmse_warning_threshold": None,
-                "rmse_warning_state": "unconfigured",
+                "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
+                "rmse_warning_state": "provisional",
             }
             job["status"] = "cancelled" if cancel.is_set() else "complete"
+            job["stage"] = job["status"]
         except Exception as exc:
             if cancel.is_set():
                 job["error"] = {"type": "CancelledRenderError", "message": "Comparison cancelled"}
                 job["status"] = "cancelled"
+                job["stage"] = "cancelled"
             else:
                 job["error"] = {"type": type(exc).__name__, "message": str(exc)}
                 job["status"] = "failed"
+                job["stage"] = "failed"
         finally:
             self.job_slots.release()
 
@@ -476,36 +649,42 @@ class LocalAppBackend:
             if job is None:
                 raise BackendError("Job is unknown or stale")
             return {"job_id": "import", "status": job["status"], "completed": job.get("completed", 0),
-                    "total": job.get("total", 0), "result": None, "error": None}
+                    "total": job.get("total", 0), "stage": job.get("stage"),
+                    "result": job.get("result"), "error": job.get("error")}
         job = session.jobs.get(job_id)
         if job is None:
             raise BackendError("Job is unknown or stale")
         return {"job_id": job_id, "status": job["status"],
                 "completed": job["completed"], "total": job["total"],
-                "result": job["result"], "error": job["error"]}
+                "stage": job.get("stage"), "result": job["result"],
+                "error": job["error"]}
 
     def cancel(self, session: Session, job_id: str) -> dict:
         if job_id == "import":
             if session.import_job is None:
                 raise BackendError("Job is unknown or stale")
             session.import_cancellation.set()
-            session.import_job["status"] = "cancelled"
-            session.import_job["cancelled"] = True
-            return {"job_id": "import", "status": "cancelled", "cancelled": True}
+            thread = session.import_job.get("thread")
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=5)
+            return {"job_id": "import", "status": session.import_job["status"],
+                    "cancelled": session.import_job["status"] == "cancelled"}
         job = session.jobs.get(job_id)
         if job is None:
             raise BackendError("Job is unknown or stale")
         if job["status"] in ("complete", "failed"):
             return {"job_id": job_id, "status": job["status"], "cancelled": False}
         job["cancellation"].set()
-        process = job.get("process")
-        if process is not None and process.is_alive():
-            process.terminate()
         thread = job.get("thread")
         if thread is not None and thread.is_alive():
             thread.join(timeout=5)
-        job["status"] = "cancelled"
-        return {"job_id": job_id, "status": "cancelled", "cancelled": True}
+        process = job.get("process")
+        if thread is not None and thread.is_alive() and process is not None and process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+            thread.join(timeout=5)
+        return {"job_id": job_id, "status": job["status"],
+                "cancelled": job["status"] == "cancelled"}
 
     @staticmethod
     def _layout_summary(layout) -> dict:
@@ -515,57 +694,51 @@ class LocalAppBackend:
             "columns": layout.grid.columns,
             "rows": layout.grid.rows,
             "tile_shape": layout.shape.shape.value,
+            "fit_mode": layout.fit_mode,
             "actual_cell_aspect": layout.grid.average_cell_aspect,
             "relative_aspect_error": layout.grid.relative_aspect_error,
             "mismatch_requires_approval": layout.mismatch_requires_approval,
             "target_crop": asdict(layout.target_crop),
+            "target_retained_fraction": layout.target_crop.retained_fraction,
+            "output_warning_requires_resource_review": layout.output_warning_requires_resource_review,
         }
 
     def create_preview(self, session: Session, payload: dict) -> dict:
         job_id = payload.get("comparison_job_id")
         job = session.jobs.get(job_id)
-        if job is None or job["status"] != "complete" or job["result"] is None:
+        if job is None or job["status"] != "complete" or job.get("result") is None:
             raise BackendError("Comparison job is unknown, stale, or not complete")
-        if job.get("pool_generation") != session.pool_generation:
+        if (job.get("pool_generation") != session.pool_generation
+                or job.get("comparison_generation") != session.comparison_generation):
             raise BackendError("Comparison pool is stale; rerun the comparison")
         target_id = payload.get("target_id")
         target_result = next((item for item in job["result"]["results"] if item["target_id"] == target_id), None)
         if target_result is None:
             raise BackendError("Target is not an approved candidate from this comparison")
-        width = payload.get("width")
-        height = payload.get("height")
-        tile_shape = payload.get("tile_shape", "auto")
-        blend = float(payload.get("blend", 0.0))
-        cell_limit = payload.get("cell_limit")
         frozen = job["settings"]
-        if (width != frozen["width"] or height != frozen["height"]
-                or tile_shape != frozen["tile_shape"]
-                or blend != frozen["blend"]
-                or cell_limit != frozen["cell_limit"]):
+        if any(payload.get(key, frozen[key]) != frozen[key]
+               for key in ("width", "height", "tile_shape", "blend", "cell_limit")
+               if key in payload and key in frozen):
             raise BackendError("Preview settings differ from the comparison job")
-        layout_settings = LayoutSettings(tile_shape=tile_shape, cell_limit=cell_limit)
-        assignment_settings = AssignmentSettings(blend_strength=blend)
-        sources = job["sources"]
+        dpi = payload.get("dpi", frozen.get("dpi", 300))
+        if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi != frozen.get("dpi", 300):
+            raise BackendError("Preview DPI differs from the comparison job")
         try:
             for item in job["pool_inventory"]:
-                item.verify()
+                if item.record.success:
+                    item.verify()
         except Exception as exc:
             raise BackendError(f"Preview source verification failed: {exc}")
-        target = job["targets"][target_id]
-        layout = build_layout(target.rgb,
-                              [(source.rgb.shape[1], source.rgb.shape[0]) for source in sources],
-                              width, height, settings=layout_settings)
-        preview = build_preview_data(layout, target.source_id, target.rgb, sources, assignment_settings)
+        preview = job["previews"].get(target_id)
+        if preview is None:
+            raise BackendError("Exact comparison preview data is unavailable; rerun comparison")
+        layout = preview.layout
         if preview.assignment.assignment_id != target_result["assignment_id"]:
             raise BackendError("Preview identity changed; rerun the comparison")
         preview_dir = session.root / "previews"
         preview_dir.mkdir(mode=0o700, exist_ok=True)
         os.chmod(preview_dir, 0o700)
         preview_path = preview_dir / f"{secrets.token_hex(12)}.png"
-        dpi = payload.get("dpi", 300)
-        if isinstance(dpi, bool) or not isinstance(dpi, int):
-            raise BackendError("DPI must be an integer")
-        dpi = int(dpi)
         rendered = render_print(_small_preview(preview), job["pool_inventory"], preview_path,
                                 dpi=dpi, replace=False)
         preview_id = "preview-" + secrets.token_hex(12)
@@ -573,9 +746,9 @@ class LocalAppBackend:
                                        "preview": preview, "assignment_id": preview.assignment.assignment_id,
                                        "comparison_job_id": job_id,
                                        "pool_generation": job["pool_generation"],
+                                       "comparison_generation": job["comparison_generation"],
                                        "inventory": job["pool_inventory"], "dpi": dpi,
                                        "settings": frozen}
-        session.pool.release_full_resolution()
         retained = [cell.crop.retained_fraction for cell in preview.cell_assignments]
         return {
             "preview_id": preview_id,
@@ -585,8 +758,20 @@ class LocalAppBackend:
             "warnings": _preview_warnings(layout, preview),
             "crop_summary": {"mean_retained_fraction": sum(retained) / len(retained),
                              "worst_retained_fraction": min(retained)},
+            "dimensions": {"width": layout.output_width, "height": layout.output_height,
+                           "dpi": dpi,
+                           "physical_width_inches": layout.output_width / dpi,
+                           "physical_height_inches": layout.output_height / dpi},
+            "layout": self._layout_summary(layout),
+            "cells": [{"source_id": cell.source_id, "crop": asdict(cell.crop),
+                       "retained_fraction": cell.crop.retained_fraction}
+                      for cell in preview.cell_assignments],
+            "mean_assignment_error": preview.assignment.total_cost / len(layout.cells),
+            "rmse": preview.assignment.rmse,
+            "relative_match_score": preview.assignment.relative_match_score,
+            "blend_strength": preview.blend_strength,
             "resources": asdict(estimate_render_resources(preview,
-                                                          RenderSettings(dpi=int(payload.get("dpi", 300))))),
+                                                          RenderSettings(dpi=dpi))),
         }
 
     def create_render_job(self, session: Session, payload: dict) -> dict:
@@ -596,6 +781,8 @@ class LocalAppBackend:
         preview_record = session.results[preview_id]
         if preview_record["pool_generation"] != session.pool_generation:
             raise BackendError("Preview is stale because the pool changed")
+        if preview_record["comparison_generation"] != session.comparison_generation:
+            raise BackendError("Preview is stale because comparison inputs changed")
         if preview_record["kind"] != "preview":
             raise BackendError("Preview type is invalid")
         render_dpi = payload.get("dpi", 300)
@@ -606,7 +793,8 @@ class LocalAppBackend:
             raise BackendError("Render DPI differs from the preview; rerun the preview")
         try:
             for item in preview_record["inventory"]:
-                item.verify()
+                if item.record.success:
+                    item.verify()
         except Exception as exc:
             raise BackendError(f"Preview source verification failed: {exc}")
         if payload.get("replace") is True:
@@ -614,15 +802,27 @@ class LocalAppBackend:
         destination = payload.get("destination")
         if not isinstance(destination, str) or not destination.strip():
             raise BackendError("A destination path is required")
-        dest = Path(destination).expanduser().resolve(strict=False)
+        requested_destination = Path(destination).expanduser()
+        if not requested_destination.is_absolute():
+            raise BackendError("Destination path must be absolute")
+        dest = requested_destination.resolve(strict=False)
         if dest.exists():
             raise BackendError("Destination collision: existing files are never overwritten")
+        preview_warnings = _preview_warnings(preview_record["preview"].layout,
+                                             preview_record["preview"])
+        if preview_warnings and (payload.get("approved_preview_id") != preview_id
+                                 or payload.get("approve_warnings") is not True):
+            raise BackendError("Review and approve the warnings for this exact preview before rendering")
+        if (preview_record["preview"].layout.mismatch_requires_approval
+                and payload.get("approve_grid_mismatch") is not True):
+            raise BackendError("Grid aspect mismatch requires explicit approval")
         if not self.job_slots.acquire(blocking=False):
             raise BackendError("Another comparison or render job is already running")
         job_id = "render-" + secrets.token_hex(12)
         cancellation = multiprocessing.get_context("spawn").Event()
         job = {"id": job_id, "status": "running", "completed": 0, "total": 1,
-               "cancellation": cancellation, "result": None, "error": None,
+             "stage": "starting", "cancellation": cancellation,
+             "result": None, "error": None,
                "preview_record": preview_record, "destination": dest}
         session.jobs[job_id] = job
         thread = threading.Thread(target=self._run_render_process,
@@ -645,37 +845,47 @@ class LocalAppBackend:
         job["process"] = process
         try:
             process.start()
-            process.join(timeout=15)
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=5)
-                if process.is_alive():
-                    process.kill()
-                    process.join(timeout=5)
+            cancellation_started = None
+            worker_result = None
+            while process.is_alive():
+                process.join(timeout=0.1)
+                worker_result = self._read_render_messages(queue, job, return_result=True) or worker_result
+                if job["cancellation"].is_set():
+                    cancellation_started = cancellation_started or time.monotonic()
+                    if time.monotonic() - cancellation_started > 5:
+                        process.terminate()
+                        process.join(timeout=5)
+                        if process.is_alive():
+                            process.kill()
+                            process.join(timeout=5)
+                        break
+            worker_result = self._read_render_messages(queue, job, return_result=True) or worker_result
             if job["cancellation"].is_set():
                 job["status"] = "cancelled"
+                job["stage"] = "cancelled"
                 job["error"] = {"type": "CancelledRenderError", "message": "Print rendering cancelled"}
             elif process.exitcode != 0:
                 job["status"] = "failed"
+                job["stage"] = "failed"
                 job["error"] = {"type": "SubprocessError",
                                 "message": f"Render worker exited with code {process.exitcode}"}
             else:
-                try:
-                    worker_result = queue.get(timeout=5)
-                except Exception:
-                    worker_result = None
                 if not worker_result:
                     job["status"] = "failed"
+                    job["stage"] = "failed"
                     job["error"] = {"type": "SubprocessError", "message": "Render worker returned no result"}
                 elif worker_result["ok"]:
                     job["result"] = worker_result["result"]
                     job["status"] = "complete"
-                    job["completed"] = 1
+                    job["stage"] = "complete"
+                    job["completed"] = job["total"]
                 else:
                     job["status"] = "failed"
+                    job["stage"] = "failed"
                     job["error"] = worker_result["error"]
         except Exception as exc:
             job["status"] = "failed"
+            job["stage"] = "failed"
             job["error"] = {"type": type(exc).__name__, "message": str(exc)}
         finally:
             if job["cancellation"].is_set():
@@ -683,6 +893,23 @@ class LocalAppBackend:
             queue.close()
             queue.join_thread()
             self.job_slots.release()
+
+    @staticmethod
+    def _read_render_messages(queue, job: dict, return_result: bool = False):
+        result = None
+        while True:
+            try:
+                message = queue.get_nowait()
+            except queue_module.Empty:
+                break
+            if message.get("kind") == "progress":
+                progress = message["progress"]
+                job["completed"] = progress["completed"]
+                job["total"] = progress["total"]
+                job["stage"] = progress["stage"]
+            elif message.get("kind") == "result":
+                result = message
+        return result if return_result else None
 
     def _cleanup_worker_temps(self, session: Session, destination: Path) -> None:
         for directory in (session.root, destination.parent):
@@ -702,6 +929,15 @@ class LocalAppBackend:
             raise BackendError("Preview is unknown or stale")
         if record.get("pool_generation") != session.pool_generation:
             raise BackendError("Preview is stale because the pool changed")
+        if record.get("comparison_generation") != session.comparison_generation:
+            raise BackendError("Preview is stale because comparison inputs changed")
+        try:
+            for item in record["inventory"]:
+                if item.record.success:
+                    item.verify()
+        except Exception as exc:
+            self.invalidate_preview(session, preview_id)
+            raise BackendError(f"Preview source verification failed: {exc}")
         path = record["path"]
         if not path.is_file():
             raise BackendError("Preview file is unavailable")
@@ -711,12 +947,15 @@ class LocalAppBackend:
 def _render_worker(preview, inventory, destination, session_root, dpi,
                    cancellation, queue) -> None:
     try:
+        def progress(update):
+            queue.put({"kind": "progress", "progress": update})
         result = render_print(preview, inventory, destination, dpi=dpi,
                               replace=False, session_temp_dir=session_root,
-                              cancel_event=cancellation)
-        queue.put({"ok": True, "result": asdict(result)})
+                              cancel_event=cancellation, progress_callback=progress)
+        queue.put({"kind": "result", "ok": True, "result": asdict(result)})
     except Exception as exc:
-        queue.put({"ok": False, "error": {"type": type(exc).__name__, "message": str(exc)}})
+        queue.put({"kind": "result", "ok": False,
+                   "error": {"type": type(exc).__name__, "message": str(exc)}})
 
 
 class LocalAppHTTPServer(ThreadingHTTPServer):
@@ -740,8 +979,27 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
+
+    def _static(self, path: str) -> bool:
+        filename = STATIC_FILES.get(path)
+        if filename is None:
+            return False
+        content = (Path(__file__).with_name("static") / filename).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mimetypes.guess_type(filename)[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; "
+                         "script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(content)
+        return True
 
     def _read_json(self) -> dict:
         length_header = self.headers.get("Content-Length")
@@ -818,12 +1076,21 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 payload = self._read_json()
                 self._json(200, self.backend.authorize_folder(session, payload.get("folder"),
                                                               bool(payload.get("recursive", True))))
+            elif path == "/api/invalidate":
+                self._read_json()
+                self._json(200, self.backend.invalidate_comparisons(session))
+            elif path == "/api/invalidate-preview":
+                payload = self._read_json()
+                preview_id = payload.get("preview_id")
+                if not isinstance(preview_id, str) or not preview_id:
+                    raise BackendError("preview_id is required")
+                self._json(200, self.backend.invalidate_preview(session, preview_id))
             elif path == "/api/upload":
                 payload = self._read_json()
                 self._json(200, {"uploaded": self.backend.upload(session, payload.get("files", []))})
             elif path == "/api/import":
                 payload = self._read_json()
-                self._json(200, self.backend.import_pool(session, payload))
+                self._json(202, self.backend.import_pool(session, payload))
             elif path == "/api/compare":
                 payload = self._read_json()
                 self._json(202, self.backend.create_comparison_job(session, payload))
@@ -855,6 +1122,8 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 return
             parsed = urlsplit(self.path)
             path = parsed.path.rstrip("/") or "/"
+            if self._static(path):
+                return
             if path == "/health":
                 self._json(200, {"status": "ok", "loopback": True})
                 return

@@ -128,7 +128,7 @@ class PreviewData:
     cell_assignments: tuple[CellAssignment, ...]
     blend_strength: float
     assignment: AssignmentResult
-    cost_calculation: CostCalculation
+    cost_calculation: CostCalculation | None
     cost_version: int = COST_VERSION
     score_version: int = SCORE_VERSION
 
