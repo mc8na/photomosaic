@@ -144,10 +144,11 @@ cells and may not resemble a complex target at normal viewing distance.
 ## T1 image records
 
 `photomosaic.probe_image()` and `photomosaic.decode_image()` provide image-only
-probing and normalization for JPEG, PNG, TIFF, still WebP, P6 PPM, HEIC/HEIF,
+probing and normalization for JPEG, MPO, PNG, TIFF, still WebP, P6 PPM, HEIC/HEIF,
 and formats whose installed decoder support is verified. Decoding selects the
 first frame, applies EXIF/container image orientation exactly once, and records
-the policy. Tile fitting may then rotate the oriented pixels clockwise by 90
+the policy. For MPO, this is the primary image stored in the file; other images
+are ignored. Tile fitting may then rotate the oriented pixels clockwise by 90
 degrees to match a different landscape or portrait tile shape; the source file
 is never modified. Untagged images are explicitly assumed to be sRGB. ICC profiles are converted
 to sRGB; malformed or unsupported color metadata requires
@@ -214,12 +215,13 @@ reported, and edited versions are not used. If Photos cannot report an
 original's size or export it, that item is reported as a failure. Live Photo
 motion components are not imported.
 
-Albums must contain fewer than 500 items, including videos; the app refuses an
-oversized album before copying. The configurable backend constant
-`MAX_PHOTOS_ALBUM_ITEMS` sets this limit and cannot exceed `MAX_POOL_FILES`.
-The existing 100 MB per-file, 2 GiB session-storage, and cumulative 500 million
-analysis-pixel limits still apply, so even smaller albums can exceed resource
-limits. During an active Photos export, cancellation and session cleanup wait
+Albums must contain no more than 1,500 items, including videos; the app refuses an
+oversized album before copying. The configurable backend constants
+`MAX_PHOTOS_ALBUM_ITEMS` and `MAX_POOL_FILES` set the 1,500-item limit.
+The app uses a 100 MB per-file limit, an 8 GiB private session-storage limit,
+and a 20 billion-pixel cumulative analysis budget, plus a 250 million-pixel
+per-file decode limit. Oversized workloads are reported as resource-limit
+failures rather than silently imported. During an active Photos export, cancellation and session cleanup wait
 for the current item to finish. Session copies are removed when the session
 ends; an abrupt process or system termination may leave temporary files.
 
@@ -228,7 +230,8 @@ them onto the drop target, then choose **Upload and import**. Dropping folders
 is rejected; authorize a folder instead. Browsers unable to identify dropped
 folders must use the file picker. A new selection replaces the previous one.
 Uploads are copied to private session storage; folder imports read originals
-in place. Both routes limit imports to 500 files and 100 MB per file. Imports show progress and individual
+in place. Both routes limit imports to 1,500 files, 100 MB per file, and the
+configured 8 GiB private session-storage budget. Imports show progress and individual
 failures. Exact duplicates are excluded by default and can be included as
 separate tiles.
 

@@ -90,6 +90,23 @@ class T2PoolAndCacheTests(unittest.TestCase):
         finally:
             pool.cache.cleanup()
 
+    def test_mpo_import_creates_eligible_record_and_thumbnail(self):
+        source = self.root / "stereo.mpo"
+        primary = Image.new("RGB", (8, 6), (240, 10, 10))
+        secondary = Image.new("RGB", (8, 6), (10, 10, 240))
+        primary.save(source, format="MPO", save_all=True, append_images=[secondary])
+        pool = photomosaic.ImagePool()
+        try:
+            items = pool.import_files([source])
+            self.assertTrue(items[0].record.success, items[0].record.error)
+            self.assertEqual(items[0].record.format, "mpo")
+            self.assertEqual(len(pool.records), 1)
+            self.assertIsNotNone(items[0].thumbnail)
+            self.assertGreater(int(items[0].thumbnail[:, :, 0].min()), 200)
+            self.assertLess(int(items[0].thumbnail[:, :, 2].max()), 50)
+        finally:
+            pool.cache.cleanup()
+
     def test_private_permissions_and_cleanup(self):
         cache = photomosaic.PrivateAnalysisCache(session_dir=self.root / "private")
         source = self.save_image("private-image.png")

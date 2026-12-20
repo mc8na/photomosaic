@@ -231,7 +231,7 @@ class T8HTTPTests(unittest.TestCase):
         stored = self.backend.sessions[session["session_id"]]
         stored.photos_album = {"id": "album-id", "name": "Large", "token": "selected-token"}
         with patch("photomosaic.server.sys.platform", "darwin"), patch.object(
-                self.backend, "_photos_script", return_value="\n".join(str(item) for item in range(500))) as script:
+                self.backend, "_photos_script", return_value="\n".join(str(item) for item in range(1501))) as script:
             status, _ = self.request("POST", "/api/import-photos-album", {
                 "album_token": "selected-token", "copy_consent": True,
             }, token)
@@ -242,7 +242,7 @@ class T8HTTPTests(unittest.TestCase):
                     break
                 time.sleep(0.01)
             self.assertEqual(job["status"], "failed")
-            self.assertIn("limit is 499", job["error"]["message"])
+            self.assertIn("limit is 1500", job["error"]["message"])
             script.assert_called_once_with(server_module.PHOTOS_ALBUM_ITEMS, "album-id")
             self.assertFalse((Path(session["session_root"]) / "uploads").exists())
 

@@ -16,6 +16,50 @@ class T4AssignmentTests(unittest.TestCase):
             photomosaic.LayoutSettings(tile_shape="square"),
         )
 
+    def test_lazy_pool_items_match_canonical_exact_costs(self):
+        target = np.random.default_rng(20261220).integers(0, 256, (12, 8, 3), dtype=np.uint8)
+        rgb_sources = [
+            np.random.default_rng(100 + index).integers(0, 256, (10 + index, 7 + index, 3), dtype=np.uint8)
+            for index in range(4)
+        ]
+
+        class Item:
+            def __init__(self, index, rgb):
+                self.record = SimpleNamespace(success=True, rgb_srgb=rgb, path=f"/tmp/source-{index}.jpg")
+                self.content_hash = f"hash-{index}"
+                self.included = True
+
+            def release_full_resolution(self):
+                self.record.rgb_srgb = None
+
+        for tile_fit_mode in ("fill", "pad"):
+            for blend in (0.0, 0.25):
+                layout = photomosaic.build_layout(
+                    target,
+                    [(rgb.shape[1], rgb.shape[0]) for rgb in rgb_sources],
+                    16,
+                    16,
+                    photomosaic.LayoutSettings(tile_shape="square", tile_fit_mode=tile_fit_mode),
+                )
+                settings = photomosaic.AssignmentSettings(blend_strength=blend)
+                items = [Item(index, rgb.copy()) for index, rgb in enumerate(rgb_sources)]
+                ordered_items = sorted(items, key=photomosaic.source_item_id)
+                source_images = [
+                    photomosaic.SourceImage(
+                        photomosaic.source_item_id(item),
+                        item.record.rgb_srgb,
+                    )
+                    for item in ordered_items
+                ]
+                canonical = photomosaic.calculate_costs(layout, target, source_images, settings)
+                lazy = photomosaic.calculate_costs_from_items(layout, target, items, settings)
+
+                np.testing.assert_array_equal(lazy.costs, canonical.costs)
+                np.testing.assert_array_equal(lazy.crop_indices, canonical.crop_indices)
+                np.testing.assert_array_equal(lazy.target_descriptors, canonical.target_descriptors)
+                np.testing.assert_array_equal(lazy.target_cell_mean_linear, canonical.target_cell_mean_linear)
+                self.assertEqual(lazy.source_ids, canonical.source_ids)
+
     def test_perfect_solid_color_match_scores_one_hundred(self):
         target = np.full((8, 8, 3), (30, 120, 220), dtype=np.uint8)
         sources = [photomosaic.SourceImage(f"source-{index}", target.copy()) for index in range(4)]

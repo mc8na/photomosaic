@@ -627,8 +627,8 @@ async function startComparison() {
     blend: Number(byId("blend").value) / 100,
     cell_limit: byId("cellLimit").value ? Number(byId("cellLimit").value) : null,
   };
-  if (settings.cell_limit !== null && (!Number.isInteger(settings.cell_limit) || settings.cell_limit < 1 || settings.cell_limit > 500)) {
-    showNotice("Cell limit must be a whole number from 1 to 500.", "error");
+  if (settings.cell_limit !== null && (!Number.isInteger(settings.cell_limit) || settings.cell_limit < 1 || settings.cell_limit > 1500)) {
+    showNotice("Cell limit must be a whole number from 1 to 1,500.", "error");
     return;
   }
   try {
@@ -802,7 +802,7 @@ function bindEvents() {
   byId("scanFolder").addEventListener("click", scanAuthorizedFolder);
   function selectUploadFiles(files) {
     state.selectedFiles = files;
-    byId("uploadSelection").textContent = files.length ? `${files.length} file(s) selected; up to 500 files, 100 MB each.` : "Up to 500 files; 100 MB per file.";
+    byId("uploadSelection").textContent = files.length ? `${files.length} file(s) selected; up to 1,500 files, 100 MB each.` : "Up to 1,500 files; 100 MB per file; 8 GB private session storage.";
     byId("uploadAndImport").disabled = !state.session || state.uploading || !files.length;
   }
   byId("fileInput").addEventListener("change", () => {
@@ -850,8 +850,8 @@ function bindEvents() {
     event.preventDefault();
     const files = [...state.selectedFiles];
     if (!files.length) return;
-    if (files.length > 500) {
-      showNotice("Select no more than 500 files for one import.", "error");
+    if (files.length > 1500) {
+      showNotice("Select no more than 1,500 files for one import.", "error");
       return;
     }
     clearNotice();

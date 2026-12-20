@@ -39,6 +39,7 @@ def _pillow_custom_pixel_limit():
 
 FORMAT_ALIASES = {
     "JPEG": "jpeg",
+    "MPO": "mpo",
     "PNG": "png",
     "TIFF": "tiff",
     "WEBP": "webp",
@@ -269,7 +270,7 @@ def probe_image(path: str | Path, decoded_pixel_limit: int = DEFAULT_DECODED_PIX
                             pillow_format = image.format
                             if pillow_format == "PPM" and magic[:2] != b"P6":
                                 return _error_record(source, "unsupported_format", "Only P6 Netpbm PPM files are supported")
-                            if pillow_format not in ("JPEG", "PNG", "TIFF", "WEBP", "PPM"):
+                            if pillow_format not in ("JPEG", "MPO", "PNG", "TIFF", "WEBP", "PPM"):
                                 return _error_record(source, "unsupported_format", f"Unsupported image format: {pillow_format or 'unknown'}")
                             return _probe_result(source, pillow_format, image.size, getattr(image, "n_frames", 1), decoded_pixel_limit)
             except Image.DecompressionBombWarning as exc:

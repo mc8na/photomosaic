@@ -59,13 +59,13 @@ test("Photos album selection needs consent and imports only the selected token",
   const calls = [];
   app.context.globalPost = async (url, payload) => {
     calls.push({ url, payload });
-    if (url === "/api/choose-photos-album") return { album: { name: "Trip", token: "album-token" }, max_items: 499 };
+    if (url === "/api/choose-photos-album") return { album: { name: "Trip", token: "album-token" }, max_items: 1500 };
     if (url === "/api/import-photos-album") return { job_id: "import" };
     throw new Error("Unexpected request");
   };
   app.evaluate('pollJob = async () => ({result: {usable_count: 1, inventory: [{success: true}]}})');
   await app.element("browsePhotos").emit("click");
-  assert.match(app.element("photosSelection").textContent, /Trip.*499/);
+  assert.match(app.element("photosSelection").textContent, /Trip.*1500/);
   assert.equal(app.element("importPhotos").disabled, true);
   await app.element("photosForm").emit("submit");
   assert.equal(calls.length, 1);
@@ -150,15 +150,15 @@ test("dropped and selected files share limits, duplicate settings and per-file e
   assert.match(app.element("uploadSelection").textContent, /1 file\(s\) uploaded; 2 upload failure/);
   assert.match(app.evaluate("state.inventory[0].error.message"), /Upload failed/);
   assert.match(app.evaluate("state.inventory[1].error.message"), /100 MB/);
-  await app.element("dropTarget").emit("drop", { dataTransfer: { items: Array.from({ length: 501 }, () => item(good)) } });
+  await app.element("dropTarget").emit("drop", { dataTransfer: { items: Array.from({ length: 1501 }, () => item(good)) } });
   uploads = [];
   await app.element("uploadForm").emit("submit");
   assert.equal(uploads.length, 0);
-  assert.match(app.element("notice").textContent, /no more than 500/);
-  app.element("fileInput").files = Array.from({ length: 501 }, () => good);
+  assert.match(app.element("notice").textContent, /no more than 1,500/);
+  app.element("fileInput").files = Array.from({ length: 1501 }, () => good);
   await app.element("fileInput").emit("change");
   uploads = [];
   await app.element("uploadForm").emit("submit");
   assert.equal(uploads.length, 0);
-  assert.match(app.element("notice").textContent, /no more than 500/);
+  assert.match(app.element("notice").textContent, /no more than 1,500/);
 });

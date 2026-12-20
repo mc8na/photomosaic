@@ -21,7 +21,9 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from .assignment import AssignmentSettings, build_preview_data, source_from_pool_item, source_item_id
+from .assignment import (AssignmentSettings, build_preview_data,
+                         build_preview_data_from_items, source_from_pool_item,
+                         source_item_id)
 from .cli import (PROVISIONAL_RMSE_WARNING_THRESHOLD, _preview_warnings,
                   _rmse_warning_for, _small_preview)
 from .layout import LayoutSettings, build_layout, resolve_output_size
@@ -29,10 +31,10 @@ from .pool import ImagePool, NormalizationSettings, PoolLimits, PrivateAnalysisC
 from .renderer import RenderError, RenderSettings, estimate_render_resources, publish_png, render_print
 
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
-MAX_REQUEST_BYTES = 140 * 1024 * 1024
-MAX_POOL_FILES = 500
-MAX_PHOTOS_ALBUM_ITEMS = 499
-MAX_SESSION_BYTES = 2 * 1024 * 1024 * 1024
+MAX_REQUEST_BYTES = 8 * 1024 * 1024 * 1024
+MAX_POOL_FILES = 1500
+MAX_PHOTOS_ALBUM_ITEMS = 1500
+MAX_SESSION_BYTES = 8 * 1024 * 1024 * 1024
 MAX_FOLDER_DEPTH = 8
 STATIC_FILES = {"/": "index.html", "/app.css": "app.css", "/app.js": "app.js"}
 PHOTOS_ALBUM_CHOOSER = '''
@@ -45,10 +47,10 @@ set choices to {}
 repeat with albumIndex from 1 to count of albumIds
     set end of choices to ((albumIndex as text) & ". " & item albumIndex of albumNames)
 end repeat
-set selection to choose from list choices with prompt "Choose a Photos album"
-if selection is false then return ""
+set chosenAlbum to choose from list choices with prompt "Choose a Photos album"
+if chosenAlbum is false then return ""
 repeat with albumIndex from 1 to count of choices
-    if item albumIndex of choices is item 1 of selection then
+    if item albumIndex of choices is item 1 of chosenAlbum then
         return (item albumIndex of albumIds) & linefeed & (item albumIndex of albumNames)
     end if
 end repeat
@@ -481,7 +483,7 @@ class LocalAppBackend:
 
     def upload(self, session: Session, files: list[dict]) -> list[dict]:
         if not isinstance(files, list) or not 1 <= len(files) <= MAX_POOL_FILES:
-            raise BackendError("Uploads must contain one to 500 files")
+            raise BackendError("Uploads must contain one to 1,500 files")
         upload_dir = session.root / "uploads"
         upload_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(upload_dir, 0o700)
@@ -729,8 +731,8 @@ class LocalAppBackend:
         missing = [candidate for candidate in candidates if candidate not in items_by_id]
         if missing:
             raise BackendError("Every candidate must be an imported, included source")
-        sources = tuple(sorted((source_from_pool_item(item) for item in session.pool.usable),
-                               key=lambda source: source.source_id))
+        pool_items = tuple(sorted(session.pool.usable, key=source_item_id))
+        sources = pool_items
         try:
             session.pool.verify_sources()
         except Exception as exc:
@@ -767,14 +769,14 @@ class LocalAppBackend:
                "pool_generation": session.pool_generation,
                "comparison_generation": session.comparison_generation,
                "sources": sources, "previews": {},
-               "targets": targets, "pool_inventory": pool_inventory,
+               "pool_inventory": pool_inventory,
                "settings": {"width": width, "height": height, "tile_shape": tile_shape,
                             "blend": float(blend), "cell_limit": cell_limit,
                             "fit_mode": fit_mode, "tile_fit_mode": tile_fit_mode, "dpi": dpi,
                             "paper": paper_settings,
                             "layout_settings": asdict(layout_settings),
                             "assignment_settings": asdict(assignment_settings)},
-               "pool_source_ids": [source.source_id for source in sources]}
+               "pool_source_ids": [source_item_id(item) for item in sources]}
         session.jobs[job_id] = job
         thread = threading.Thread(target=self._run_comparison,
                                   args=(session, job, sources, items_by_id, candidates,
@@ -815,10 +817,10 @@ class LocalAppBackend:
                         paper_settings["dpi"], paper_settings["fit_mode"],
                     )
                 layout = build_layout(target.rgb,
-                                      [(source.rgb.shape[1], source.rgb.shape[0]) for source in sources],
+                                      [(item.record.size[0], item.record.size[1]) for item in sources],
                                       candidate_width, candidate_height, settings=layout_settings)
-                preview = build_preview_data(layout, target.source_id, target.rgb, sources,
-                                             assignment_settings, cancel_event=cancel)
+                preview = build_preview_data_from_items(layout, target.source_id, target.rgb, sources,
+                                                        assignment_settings, cancel_event=cancel)
                 job["previews"][target.source_id] = replace(preview, cost_calculation=None)
                 assignment = preview.assignment
                 results.append({
@@ -833,7 +835,7 @@ class LocalAppBackend:
                     "score_version": assignment.score_version,
                     "cost_version": assignment.cost_version,
                     "layout": self._layout_summary(layout),
-                    "eligible_source_ids": [source.source_id for source in sources],
+                    "eligible_source_ids": [source_item_id(item) for item in sources],
                 })
                 job["completed"] = len(results)
                 session.pool.release_full_resolution()
@@ -843,7 +845,7 @@ class LocalAppBackend:
                 "status": "complete" if complete else "cancelled",
                 "candidate_count": len(candidates),
                 "completed_candidates": len(results),
-                "pool_source_ids": [source.source_id for source in sources],
+                "pool_source_ids": [source_item_id(item) for item in sources],
                 "results": results,
                 "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
                 "rmse_warning_state": "provisional",

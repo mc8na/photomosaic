@@ -227,6 +227,33 @@ class T1ImageTests(unittest.TestCase):
         self.assertIn("first displayed frame", record.policy.first_frame_policy)
         np.testing.assert_array_equal(record.rgb_srgb[:, :, 0], np.full((2, 3), 255))
 
+    def test_mpo_uses_primary_image_with_orientation_and_pixel_limit(self):
+        path = self.root / "stereo.mpo"
+        first = Image.new("RGB", (3, 2), (240, 10, 10))
+        second = Image.new("RGB", (3, 2), (10, 10, 240))
+        exif = first.getexif()
+        exif[274] = 6
+        first.save(path, format="MPO", save_all=True, append_images=[second], exif=exif)
+        original = path.read_bytes()
+
+        probe = photomosaic.probe_image(path)
+        self.assertTrue(probe.success, probe.error)
+        self.assertEqual(probe.format, "mpo")
+        self.assertEqual(probe.metadata.frame_count, 2)
+
+        record = photomosaic.decode_image(path)
+        self.assertTrue(record.success, record.error)
+        self.assertEqual(record.metadata.selected_frame, 0)
+        self.assertEqual(record.size, (2, 3))
+        self.assertTrue(record.policy.orientation_applied)
+        self.assertGreater(int(record.rgb_srgb[:, :, 0].min()), 200)
+        self.assertLess(int(record.rgb_srgb[:, :, 2].max()), 50)
+        self.assertEqual(path.read_bytes(), original)
+
+        limited = photomosaic.decode_image(path, decoded_pixel_limit=5)
+        self.assertFalse(limited.success)
+        self.assertEqual(limited.error.code, "pixel_limit")
+
     def test_nclx_metadata_is_not_silently_misrepresented(self):
         srgb = photomosaic.images._nclx_policy({"nclx_profile": {
             "color_primaries": 1,

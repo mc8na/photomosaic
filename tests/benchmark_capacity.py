@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from photomosaic.server import LocalAppBackend
+
+
+class Timer:
+    def __init__(self, label: str, stages: dict) -> None:
+        self.label = label
+        self.stages = stages
+
+    def __enter__(self):
+        self.start = time.perf_counter()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stages[self.label] = time.perf_counter() - self.start
+
+
+def peak_rss_bytes() -> int:
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform != "darwin" else peak
+
+
+def disk_usage(path: Path) -> dict:
+    usage = __import__("shutil").disk_usage(path)
+    return {"total": usage.total, "used": usage.used, "free": usage.free}
+
+
+def generate_dataset(root: Path, count: int, width: int, height: int) -> list[Path]:
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    rng = np.random.default_rng(20261220)
+    paths = []
+    for index in range(count):
+        path = root / f"fixture-{index:04d}.jpg"
+        if path.exists():
+            paths.append(path)
+            continue
+        y = np.arange(height, dtype=np.float32)[:, None, None]
+        x = np.arange(width, dtype=np.float32)[None, :, None]
+        base = rng.integers(35, 220, size=(height, width, 3), dtype=np.uint16)
+        base = base.astype(np.float32)
+        x_pixels = x[0, :, 0]
+        y_pixels = y[:, 0, 0]
+        base[:, :, 0] += 18 * np.sin((x_pixels[None, :] / 83.0) + index * 0.011)
+        base[:, :, 1] += 12 * np.sin((y_pixels[:, None] / 61.0) + index * 0.017)
+        base[:, :, 2] += 9 * np.cos(((x_pixels[None, :] + y_pixels[:, None]) / 97.0) + index * 0.013)
+        rgb = np.clip(base, 0, 255).astype(np.uint8)
+        Image.fromarray(rgb, "RGB").save(path, format="JPEG", quality=82, optimize=False)
+        paths.append(path)
+    return paths
+
+
+def wait_job(backend: LocalAppBackend, session_id: str, token: str, job_id: str, timeout: float) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        _session_id, session = backend.get_session(token)
+        status = backend.status(session, job_id)
+        if status["status"] in ("complete", "failed", "cancelled"):
+            return status
+        time.sleep(0.25)
+    raise TimeoutError(f"job {job_id} did not finish within {timeout} seconds")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--count", type=int, default=500)
+    parser.add_argument("--candidate-count", type=int, choices=(1, 3), default=3)
+    parser.add_argument("--width", type=int, default=1024)
+    parser.add_argument("--height", type=int, default=768)
+    parser.add_argument("--timeout", type=float, default=3500)
+    parser.add_argument("--final", action="store_true")
+    parser.add_argument("--import-only", action="store_true")
+    parser.add_argument("--source-dir", type=Path)
+    args = parser.parse_args()
+
+    work = Path(tempfile.mkdtemp(prefix="photomosaic-benchmark-"))
+    os.chmod(work, 0o700)
+    dataset = work / "dataset"
+    stages = {"dataset_generation": 0.0}
+
+    with Timer("dataset_generation", stages):
+        if args.source_dir:
+            source_root = args.source_dir.resolve()
+            paths = [p.resolve() for p in sorted(source_root.iterdir()) if p.is_file()][:args.count]
+        else:
+            paths = generate_dataset(dataset, args.count, args.width, args.height)
+
+    report = {
+        "started_at_epoch": time.time(),
+        "trial_type": "cold_fresh_session",
+        "work_dir_private": str(work),
+        "machine": platform.platform(),
+        "cpu": platform.processor(),
+        "logical_cpus": os.cpu_count(),
+        "python": sys.version,
+        "numpy": np.__version__,
+        "count_requested": args.count,
+        "candidate_count_requested": args.candidate_count,
+        "dataset_format": "real JPEG files" if args.source_dir else "synthetic JPEG fixtures",
+        "dataset_dimensions": "source-native" if args.source_dir else f"{args.width}x{args.height}",
+        "dataset_bytes": sum(p.stat().st_size for p in paths),
+        "stages": stages,
+    }
+
+    started = time.perf_counter()
+    backend = LocalAppBackend(storage_root=work / "app")
+    session_id, session_data = backend.create_session()
+    token = session_data["token"]
+    _session_id, session = backend.get_session(token)
+
+    with Timer("import", stages):
+        if args.source_dir:
+            backend.authorize_folder(session, str(args.source_dir.resolve()), recursive=True)
+        else:
+            backend.authorize_folder(session, str(dataset.resolve()), recursive=True)
+        import_job = backend.import_pool(session, {"paths": [str(p) for p in paths]})
+        import_status = wait_job(backend, session_id, token, "import", args.timeout)
+
+    report["import_status"] = {
+        "status": import_status.get("status"),
+        "completed": import_status.get("completed", 0),
+        "total": import_status.get("total", 0),
+        "usable_count": (import_status.get("result") or {}).get("usable_count"),
+        "failed_count": max(
+            0,
+            len((import_status.get("result") or {}).get("inventory", []))
+            - len([item for item in (import_status.get("result") or {}).get("inventory", [])
+                   if item.get("success")]),
+        ),
+        "error": import_status.get("error"),
+    }
+    if import_status["status"] != "complete":
+        report["end_to_end_seconds"] = time.perf_counter() - started
+        report["peak_rss_bytes"] = peak_rss_bytes()
+        report["disk"] = disk_usage(work)
+        report_path = work / "report.json"
+        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(json.dumps(report, indent=2))
+        return 2
+
+    if args.import_only:
+        report["usable_count"] = len(session.pool.usable)
+        report["end_to_end_seconds"] = time.perf_counter() - started
+        report["peak_rss_bytes"] = peak_rss_bytes()
+        report["disk"] = disk_usage(work)
+        report_path = work / "report.json"
+        report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        print(json.dumps(report, indent=2, default=str))
+        backend.cleanup()
+        return 0
+
+    pool = session.pool
+    usable = pool.usable
+    if len(usable) < args.candidate_count:
+        raise RuntimeError("not enough eligible sources")
+
+    candidates = [pool_item for pool_item in usable[:args.candidate_count]]
+    candidate_ids = [__import__("photomosaic.assignment", fromlist=["source_item_id"]).source_item_id(item)
+                     for item in candidates]
+
+    with Timer("compare", stages):
+        comparison = backend.create_comparison_job(session, {
+            "candidate_ids": candidate_ids,
+            "paper_width_inches": 24,
+            "paper_height_inches": 36,
+            "dpi": 300,
+            "fit_mode": "fill_paper",
+            "tile_shape": "auto",
+            "tile_fit_mode": "fill",
+            "blend": 0.0,
+            "paper_follow_target": False,
+            "width": 1,
+            "height": 1,
+        })
+        compare_status = wait_job(backend, session_id, token, comparison["job_id"], args.timeout)
+
+    report["compare_status"] = compare_status
+    report["usable_count"] = len(usable)
+
+    if compare_status["status"] == "complete" and compare_status.get("result"):
+        report["grid_results"] = compare_status["result"]["results"]
+
+    if args.final and compare_status["status"] == "complete":
+        target_id = compare_status["result"]["results"][0]["target_id"]
+        with Timer("preview", stages):
+            preview = backend.create_preview(session, {
+                "comparison_job_id": comparison["job_id"],
+                "target_id": target_id,
+                "dpi": 300,
+            })
+        report["preview"] = {k: preview[k] for k in ("preview_id", "dimensions", "layout")}
+
+        destination = work / "24x36-300dpi.png"
+        with Timer("final_render", stages):
+            render = backend.create_render_job(session, {
+                "preview_id": preview["preview_id"],
+                "dpi": 300,
+                "destination": str(destination),
+                "replace": False,
+                "approved_preview_id": preview["preview_id"],
+                "approve_warnings": True,
+            })
+            render_status = wait_job(backend, session_id, token, render["job_id"], args.timeout)
+        report["render_status"] = {
+            "status": render_status.get("status"),
+            "result": render_status.get("result"),
+            "error": render_status.get("error"),
+        }
+        if render_status["status"] == "complete" and destination.is_file():
+            with Image.open(destination) as output:
+                dpi = output.info.get("dpi")
+                report["final_png"] = {
+                    "bytes": destination.stat().st_size,
+                    "width": output.width,
+                    "height": output.height,
+                    "dpi_info": dpi,
+                    "format": output.format,
+                }
+                if output.width != 7200 or output.height != 10800:
+                    raise AssertionError(f"unexpected PNG dimensions: {output.size}")
+                if dpi is not None and not all(abs(float(value) - 300.0) < 0.01 for value in dpi):
+                    raise AssertionError(f"unexpected PNG DPI: {dpi}")
+
+    report["end_to_end_seconds"] = time.perf_counter() - started
+    report["peak_rss_bytes"] = peak_rss_bytes()
+    report["disk"] = disk_usage(work)
+    report_path = work / "report.json"
+    report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    print(json.dumps(report, indent=2, default=str))
+    backend.cleanup()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

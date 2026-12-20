@@ -74,9 +74,9 @@
         <form id="uploadForm" class="intake-route">
           <div class="route-head"><span class="route-index">C</span><h3>Upload selected files</h3></div>
           <label for="fileInput">Photographs</label>
-          <input id="fileInput" name="files" type="file" accept="image/*,.heic,.heif,.ppm" multiple>
+          <input id="fileInput" name="files" type="file" accept="image/*,.heic,.heif,.mpo,.ppm" multiple>
           <button id="dropTarget" class="drop-target" type="button" aria-describedby="uploadSelection">Drop photo files here or choose files</button>
-          <p id="uploadSelection" class="field-note" role="status" aria-live="polite">Up to 500 files; 100 MB per file.</p>
+          <p id="uploadSelection" class="field-note" role="status" aria-live="polite">Up to 1,500 files; 100 MB per file; 8 GB private session storage.</p>
           <button id="uploadAndImport" class="button dark" type="submit" disabled>Upload and import</button>
         </form>
       </div>
@@ -155,7 +155,7 @@
             </div>
             <div class="setting">
               <label for="cellLimit">Cell limit <span class="optional">optional</span></label>
-              <input id="cellLimit" type="number" min="1" max="500" inputmode="numeric" placeholder="Use as many as practical">
+              <input id="cellLimit" type="number" min="1" max="1500" inputmode="numeric" placeholder="Use as many as practical">
             </div>
             <div class="setting wide blend-setting">
               <label for="blend">Color blending <span id="blendValue">Off</span></label>

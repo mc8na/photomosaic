@@ -554,6 +554,129 @@ def solve_assignment(layout: LayoutResult, target_id: str,
                             SCORE_VERSION, COST_VERSION)
 
 
+def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
+                              items: Sequence[object],
+                              settings: AssignmentSettings | None = None,
+                              *, cancel_event: object | None = None,
+                              progress_callback: object | None = None) -> CostCalculation:
+    """Build exact costs without retaining every pool item's full RGB array."""
+    if settings is None:
+        settings = AssignmentSettings()
+    if not isinstance(settings, AssignmentSettings):
+        raise LayoutError("settings must be an AssignmentSettings instance")
+    if cancel_event is not None and not callable(getattr(cancel_event, "is_set", None)):
+        raise LayoutError("cancel_event must provide is_set()")
+    if progress_callback is not None and not callable(progress_callback):
+        raise LayoutError("progress_callback must be callable")
+
+    def cancelled() -> bool:
+        return cancel_event is not None and bool(cancel_event.is_set())
+
+    target_pixels = _validate_rgb(target, "Target")
+    if target_pixels.shape[1] != layout.target_crop.source_width or target_pixels.shape[0] != layout.target_crop.source_height:
+        raise LayoutError("Target dimensions do not match layout target geometry")
+    if not layout.cells:
+        raise LayoutError("Cannot assign a layout with zero cells")
+    if len(items) < len(layout.cells):
+        raise LayoutError("Eligible source count must be at least the cell count")
+
+    ordered = tuple(sorted(items, key=source_item_id))
+    ids = tuple(source_item_id(item) for item in ordered)
+    if len(set(ids)) != len(ids):
+        raise LayoutError("Source IDs must be unique")
+    for item in ordered:
+        record = getattr(item, "record", item)
+        if not getattr(record, "success", True) or not getattr(item, "included", True):
+            raise LayoutError("Source item must be successful and included")
+    bounds = target_cell_bounds(layout, target_pixels)
+    if any(cell.width < 1 or cell.height < 1 for cell in bounds):
+        raise LayoutError("Target crop is too small for the layout: a target cell has zero pixels")
+    descriptor_transients = int(settings.descriptor_chunk_pixels) * 3 * 8 * 16
+    target_arrays = len(bounds) * (4 * 4 * 3 * 8 + 3 * 8) * 2
+    cost_assignment = len(bounds) * len(ordered) * (8 + 1 + 8 + 8)
+    metadata_allowance = len(bounds) * 256 + len(ordered) * 2048
+    working_bytes = cost_assignment + target_arrays + descriptor_transients + metadata_allowance
+    if working_bytes > settings.max_cost_matrix_bytes:
+        raise LayoutError(
+            f"Cost and assignment working set requires {working_bytes:,} bytes, exceeding the configured "
+            f"limit of {settings.max_cost_matrix_bytes:,} bytes"
+        )
+    target_descriptors = np.stack(tuple(
+        _descriptor_for_bounds(target_pixels, cell, None, 0.0,
+                               settings.descriptor_chunk_pixels)
+        for cell in bounds
+    ))
+    target_means = np.stack(tuple(
+        _mean_linear(target_pixels[cell.y0:cell.y1, cell.x0:cell.x1],
+                     settings.descriptor_chunk_pixels)
+        for cell in bounds
+    ))
+    costs = np.empty((len(bounds), len(ordered)), dtype=np.float64)
+    crop_indices = np.empty((len(bounds), len(ordered)), dtype=np.uint8)
+    crop_options = []
+    strength = float(settings.blend_strength)
+
+    for source_index, item in enumerate(ordered):
+        if cancelled():
+            raise LayoutError("Cost construction cancelled")
+        try:
+            rgb = source_from_pool_item(item).rgb
+            prepared = (pad_tile_rgb(rgb, layout.grid.nominal_aspect)
+                        if layout.tile_fit_mode == "pad"
+                        else rotate_tile_for_shape(rgb, layout.grid.nominal_aspect))
+            options = tuple(
+                (Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
+                      prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect, position)
+                 if layout.tile_fit_mode == "pad"
+                 else next(crop for crop in all_crop_positions(prepared.shape[1], prepared.shape[0],
+                                                                layout.grid.nominal_aspect)
+                           if crop.position == position))
+                for position in _CROP_TIE_ORDER
+            )
+            crop_options.append(options)
+            for cell_index, cell in enumerate(bounds):
+                if cancelled():
+                    raise LayoutError("Cost construction cancelled")
+                best_cost = math.inf
+                best_crop = 0
+                for crop_index, crop in enumerate(options):
+                    descriptor = _actual_crop_descriptor(
+                        rgb, crop, cell, target_means[cell_index] if strength else None,
+                        strength, settings.descriptor_chunk_pixels,
+                        layout.tile_fit_mode, layout.grid.nominal_aspect,
+                    )
+                    candidate = _cost(target_descriptors[cell_index], descriptor)
+                    if candidate < best_cost:
+                        best_cost, best_crop = candidate, crop_index
+                costs[cell_index, source_index] = best_cost
+                crop_indices[cell_index, source_index] = best_crop
+        finally:
+            release_full_resolution = getattr(item, "release_full_resolution", None)
+            if callable(release_full_resolution):
+                release_full_resolution()
+
+    crop_option_tuple = tuple(crop_options)
+    for array in (target_descriptors, target_means, costs, crop_indices):
+        array.setflags(write=False)
+    return CostCalculation(ids, bounds, target_descriptors, target_means, costs,
+                           crop_indices, crop_option_tuple, strength)
+
+
+def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: np.ndarray,
+                                  items: Sequence[object],
+                                  settings: AssignmentSettings | None = None,
+                                  *, cancel_event: object | None = None,
+                                  progress_callback: object | None = None) -> PreviewData:
+    calculation = calculate_costs_from_items(layout, target, items, settings,
+                                             cancel_event=cancel_event,
+                                             progress_callback=progress_callback)
+    assignment = solve_assignment(layout, target_id, calculation,
+                                  cancel_event=cancel_event)
+    return PreviewData(target_id, layout, layout.target_crop, calculation.source_ids,
+                       assignment.cell_assignments, calculation.blend_strength,
+                       assignment, calculation, COST_VERSION, SCORE_VERSION)
+
+
 def build_preview_data(layout: LayoutResult, target_id: str, target: np.ndarray,
                        sources: Sequence[SourceImage],
                        settings: AssignmentSettings | None = None,
@@ -576,5 +699,6 @@ __all__ = [
     "DEFAULT_DESCRIPTOR_CHUNK_PIXELS", "SourceImage", "AssignmentSettings",
     "CostCalculation", "CellAssignment", "AssignmentResult", "PreviewData",
     "source_item_id", "source_from_pool_item", "blend_rgb", "calculate_costs",
+    "calculate_costs_from_items", "build_preview_data_from_items",
     "solve_assignment", "build_preview_data",
 ]
