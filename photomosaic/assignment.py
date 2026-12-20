@@ -316,6 +316,14 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
     costs = np.empty((len(bounds), len(sorted_sources)), dtype=np.float64)
     crop_indices = np.empty((len(bounds), len(sorted_sources)), dtype=np.uint8)
     strength = float(settings.blend_strength)
+    zero_blend_descriptors = None
+    if strength == 0.0:
+        zero_blend_descriptors = tuple(
+            tuple(_blended_descriptor(source.rgb, crop, target_means[0], strength,
+                                      settings.descriptor_chunk_pixels)
+                  for crop in crop_options[source_index])
+            for source_index, source in enumerate(sorted_sources)
+        )
     for cell_start in range(0, len(bounds), settings.cell_chunk_size):
         cell_end = min(cell_start + settings.cell_chunk_size, len(bounds))
         for photo_start in range(0, len(sorted_sources), settings.photo_chunk_size):
@@ -325,10 +333,13 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
                     best_cost = math.inf
                     best_crop = 0
                     for crop_index, crop in enumerate(crop_options[source_index]):
-                        descriptor = _blended_descriptor(
-                            sorted_sources[source_index].rgb, crop, target_means[cell_index],
-                            strength, settings.descriptor_chunk_pixels,
-                        )
+                        if zero_blend_descriptors is not None:
+                            descriptor = zero_blend_descriptors[source_index][crop_index]
+                        else:
+                            descriptor = _blended_descriptor(
+                                sorted_sources[source_index].rgb, crop, target_means[cell_index],
+                                strength, settings.descriptor_chunk_pixels,
+                            )
                         candidate = _cost(target_descriptors[cell_index], descriptor)
                         if candidate < best_cost:
                             best_cost, best_crop = candidate, crop_index

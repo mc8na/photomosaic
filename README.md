@@ -1,9 +1,9 @@
 # Photomosaic
 
 Photomosaic is a local application for building print-resolution mosaics from a
-collection of photographs. T0 establishes the Python package and its test and
-dependency setup. Image processing and application functionality begin in later
-tasks.
+collection of photographs. A command-line engine supports import, single-target
+scoring, explicit candidate comparison, preview, and print rendering; the browser
+application is not yet built.
 
 ## Requirements
 
@@ -30,6 +30,52 @@ python -m unittest discover -s tests -v
 
 The foundation test uses a programmatically generated synthetic PNG fixture and
 does not require personal photographs or external fixtures.
+
+## T7 command-line workflow
+
+Run the commands from the activated environment. Select one to three targets
+with repeated `--candidate` options. All listed source paths form the frozen
+eligible tile pool for every fit, including every selected candidate. To replace
+a candidate, run `compare` again with the replacement selection. The pool and
+cache are private to each command and are not persisted.
+
+```sh
+python -m photomosaic import photos/*
+python -m photomosaic compare --candidate photos/target-a.jpg --candidate photos/target-b.jpg --width 2400 --height 3600 photos/*
+python -m photomosaic compare --candidate photos/target-a.jpg --candidate photos/target-b.jpg --target photos/target-a.jpg --width 2400 --height 3600 --dpi 200 --preview preview.png photos/*
+python -m photomosaic compare --candidate photos/target-a.jpg --candidate photos/target-b.jpg --target photos/target-a.jpg --width 2400 --height 3600 --dpi 200 --output print.png --expected-job-id "$JOB_ID" photos/*
+```
+
+Set `JOB_ID` to the `job_id` in the reviewed comparison/preview JSON. The CLI
+recalculates the selected candidates and refuses print publication if the ID
+does not match. The ID binds the chosen assignment, comparison candidates,
+layout, shared pool, blend and DPI; it is not a persistent saved job. A grid
+aspect mismatch above 2% also requires `--approve-grid-mismatch` for printing.
+Preview and print paths must be new; replacement is not offered. Original
+input paths are protected, including excluded duplicates and files that failed
+to import.
+
+Output is JSON on stdout; candidate progress and errors are JSON on stderr.
+Ctrl-C during comparison requests cancellation between candidates and returns
+`partial` results. Candidate results are ordered by exact mean assignment error
+and stable target ID; the relative match score is supplementary, not percent
+fidelity. RMSE is reported exactly and no advisory threshold is configured
+pending real-photo visual assessment. Individual import failures do not stop
+other files. Duplicates are excluded by default; `--include-duplicates`
+includes separate files with identical bytes. Color fallback requires
+`--approve-color-fallback`. See `python -m photomosaic compare --help` and
+`score --help` for tile shape, cell limit, blending and single-target scoring.
+
+Width and height are explicit output pixels; DPI determines physical size.
+The CLI uses the fixed output aspect and does not provide paper presets,
+centimeter conversion, or keep-target-shape controls. Preview scales the same
+assignment and crops to a smaller integer grid; rounding can change cell
+shapes slightly, so preview pixels need not exactly match the print. Scores
+are relative, not probabilities or promises of print quality. Blending changes
+tile colors. Review crop, upscaling, grid and output warnings before printing;
+the renderer's resource estimate is not a guarantee of available memory or
+disk space. PNG size varies with image content. A small pool produces few
+cells and may not resemble a complex target at normal viewing distance.
 
 ## T1 image records
 

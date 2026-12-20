@@ -1,9 +1,24 @@
 # Photomosaic implementation plan
 
-Status: ready for task-by-task implementation. This repository starts with the
-plan only; no task below should be assumed complete. Work one task at a time
-and stop at its checkpoint. The user approves each task and any substantive
-change in scope or design. Do not start a later task opportunistically.
+Status: tasks T0 through T7 have implementation in the repository; completion
+and checkpoint acceptance must be established separately, not inferred from
+that fact. Work one task at a time and stop at its checkpoint. The user
+approves each checkpoint and any substantive change in scope or design. Do not
+start a later task opportunistically.
+
+Approved workflow change (2026-12-19): users explicitly select one to three
+target candidates for comparison. Compare only those candidates against the
+same eligible tile pool and settings; do not automatically fit every pool
+photo as a target in the product workflow. Users may replace candidates and
+repeat comparisons until choosing a final target. The existing T5 exact
+top-K ranking engine and its tests remain intact, but whole-pool ranking is
+not the default user-facing workflow.
+
+Approved planning change (2026-12-19): add T7a, a performance and correctness
+checkpoint before the T7 real-photo calibration and before T8. This targeted
+exception to the original task ordering does not accept an earlier checkpoint.
+Preserve the exact, one-use matching contract unless the user separately
+approves a change. Proposed performance targets are goals, not guarantees.
 
 ## Product and constraints
 
@@ -12,8 +27,9 @@ target from that collection, and creates a single gap-free PNG resembling the
 target when seen at a distance. Each source photo may appear at most once in
 the mosaic. The target photo may also be used as one tile; include it by
 default, with an option to exclude it. Extra sources can be unused. A user can
-score a chosen target, request the five best targets, approve a preview, and
-save a print-resolution result.
+select up to three target candidates, compare their scores and assignment
+errors, approve a preview for the chosen target, and save a print-resolution
+result.
 
 This is a new, independent project, not an extension of ASCII-Art. Its existing
 local app may be consulted for security and workflow ideas, but must not be a
@@ -27,15 +43,26 @@ privileges or silently install native system packages.
 
 ## User experience and defaults
 
-1. Import a batch of files, see progress and individual errors, and review the
+1. Select an existing local photo folder or import a batch of files, see progress
+   and individual errors, and review the
    usable pool. Keep processing if an individual file is invalid. The collection
    can include HEIC/HEIF, JPEG, PNG, still WebP, TIFF, and P6 PPM where decoder
    support is verified. For multiple-frame or multiple-image inputs, use the
    first displayed image and report that choice; do not imply all frames were
    imported. Clearly report unsupported formats and metadata.
-2. Choose a target and score it, or request the five best candidates. Show a
-   preview and a relative match score; neither is a promise of print quality or
-   a probability. Allow the target itself to be included in the tile pool.
+2. Select one to three target candidates from the imported pool. Freeze one
+   shared eligible tile pool for the comparison, including every selected
+   target image, and use that exact pool and identical mosaic settings for
+   every candidate fit. Do not exclude a candidate image only from its own
+   fit. Show each candidate's
+   relative match score, RMSE, exact mean assignment error, and relevant layout
+   and crop details side by side; order candidates by exact mean assignment
+   error, with deterministic target-ID tie breaks. The score is a bounded
+   relative comparison metric, not a percent-fidelity estimate, probability,
+   or promise of print quality. Users may replace candidates and repeat the
+   comparison, then explicitly choose a final target. Reuse the same pool,
+   candidate inclusion, and settings for its preview and render. Do not offer a
+   per-candidate target-exclusion control that changes the comparison pool.
 3. Choose an automatic or explicit tile shape. Tiles are all the same nominal
    shape, not necessarily the same orientation as the original photographs.
    Portrait and landscape photos both work by cropping; never rotate a photo
@@ -91,6 +118,29 @@ was applied. Handle transparency consistently by compositing over white in
 linear light for both analysis and rendering. Output an RGB PNG tagged sRGB,
 with DPI metadata.
 
+For large local collections, support a user-selected folder of existing photos
+without uploading or copying the entire collection into the browser or session
+storage. The local process reads source files in place, read-only; "import"
+means inventorying and analyzing them, not relocating them. Support a folder
+path supplied explicitly to a local launcher or CLI; a browser cannot supply an
+arbitrary server path through its normal folder picker. Any later browser path
+entry or native folder chooser must be explicitly authorized, restricted to
+the selected session roots, and protected by the T8 security checks. Define
+whether traversal is recursive, bound traversal and file counts, do not follow
+symlinks outside authorized roots, and report unreadable files and permission
+failures individually. Do not treat arbitrary requests as authorization to
+read a local path. Keep file upload as a separate supported workflow.
+
+Hash source contents for duplicate identity and freeze a manifest for the job.
+Detect source replacement or modification when a source is consumed for
+analysis and render; do not rely only on a prior path or timestamp check. An
+open handle alone does not prevent in-place writes. Use private immutable
+snapshots or an equivalent verified-read strategy that guarantees the bytes
+decoded are the verified bytes, including concurrent path replacement or
+writes. If consistency cannot be established, fail safely, invalidate the
+comparison and require a new review. Never modify originals or clean files
+outside job-owned storage. Test changed, removed, replaced and symlinked files.
+
 Set a configurable per-image decoded-pixel limit, initially 250 million,
 and enforce it before full decode where the format allows. Decompression-bomb
 warnings, corrupt input, malformed metadata, unavailable codecs, and memory
@@ -99,6 +149,16 @@ pool-count, session-storage and analysis-resource limits during implementation;
 show limits and failures to the user. Do not promise 5,000-photo exact ranking
 before it is measured. Obtain disk-space checks using the destination and
 session filesystems separately when they differ.
+
+Separate the per-file decode safety limit from aggregate resident memory,
+scratch-disk, file-count and work limits. Process originals incrementally and
+release full-resolution pixels after producing private normalized analysis
+data; reopen and verify selected originals as needed for rendering. Do not
+reject a collection merely because the sum of all original decoded pixels
+exceeds a simultaneous-memory budget. The current 500-million aggregate-pixel
+limit and full-resolution retention must be revisited in T7a, not simply raised.
+Bound concurrent decodes, cache growth, descriptor arrays, worker RSS and
+render staging; report actionable failures and estimated resource needs.
 
 Use content hashes to identify exact byte-for-byte duplicates; show duplicates
 and let the user choose whether to include them. Separate uploads count as
@@ -109,6 +169,16 @@ metadata using a versioned cache key. Cache invalidation must reflect source
 content and all normalization settings. For target analysis, provide enough
 resolution for the grid and descriptor size rather than relying on a fixed
 256-pixel thumbnail when it is too small.
+
+Reuse valid private analysis data across repeated comparisons in a session.
+Keys must also cover analysis resolution, actual cell aspect or geometry,
+crop and descriptor versions, blend-related inputs where relevant, and other
+parameters that affect the result. Protect and clean the cache under the same
+session rules. Reduced-resolution analysis is not automatically equivalent to
+the full-resolution metric: characterize descriptor, cost, assignment and
+preview differences against full-resolution reference cases. Changing metric
+semantics, tolerances or score version requires user approval and corresponding
+updates to matching, bounds, tests and documentation.
 
 ### Grid and crops
 
@@ -141,6 +211,9 @@ pixel edges partition each axis with integer coordinates; distribute remainder
 pixels over rows and columns. Use each cell's actual pixel aspect when
 rendering and make the analysis crop consistent within pixel-rounding
 tolerance, including when remainder pixels produce different cell aspects.
+Do not score a nominal-aspect crop and then silently apply a material additional
+center crop during rendering. Verify scored and rendered crops, retained-area
+reports and preview against each actual cell aspect.
 Target cell boundaries must correspond to those same output pixel edges.
 At least one output pixel per row and column is required. Reject an empty
 eligible pool or a cell limit below one with a clear error.
@@ -180,12 +253,36 @@ score = 100 * max(0, 1 - rmse / 30)
 
 Here each cost is the mean weighted squared Lab difference above. The
 normalizing constant 30 is an initial calibration choice, not a scientific
-threshold. Show this as `Relative match score`, not percent accurate. It can
-collapse poor matches to zero, so use the underlying error to order tied
-scores and disclose that score differences across different grid/crop settings
-are imperfect comparisons. The target and assignment used by a preview and
-render must be identical to those scored. Do not use a separately weighted SSIM
-formula with a bound derived from a different cost.
+threshold. Show this as `Relative match score` on a 0-100 scale, not as percent
+fidelity or accuracy. It can collapse poor matches to zero, so use the
+underlying error to order tied scores and disclose that score differences
+across different grid/crop settings are imperfect comparisons. The target and
+assignment used by a preview and render must be identical to those scored. Do
+not use a separately weighted SSIM formula with a bound derived from a
+different cost.
+
+For user-facing candidate comparison, calculate exact metrics only for the
+one to three explicitly selected targets, using one frozen eligible tile pool
+that includes every selected target image for every fit. Show the candidates
+side by side and order them by exact mean assignment error;
+the relative match score is supplementary and must not be presented as a
+literal fidelity percentage. Let users replace candidates and recalculate
+until they select the final target. Do not automatically evaluate every pool
+photo as a target or label a selected-candidate comparison as a whole-pool top
+five. The T5 ranking engine's general exact top-K behavior remains a tested
+engine contract; this product workflow limits each comparison request to three
+candidate targets. Preserve the frozen tile pool, including all selected
+candidate images, through final target selection, preview, approval, and
+render; any change invalidates prior metrics and previews.
+
+An RMSE threshold may be used only as an advisory prompt to reconsider a weak
+target, never as an automatic rejection or target-selection decision. If a
+threshold is adopted, calibrate and record it during T7 against real-photo
+assessments for the same metric version and comparable cell/layout settings.
+Do not claim a universal quality cutoff or apply an uncalibrated threshold;
+always show the exact RMSE and assignment error so users can make their own
+judgment. Test warning behavior below, at, and above an approved threshold;
+otherwise report that no warning threshold is configured.
 
 For a selected target, also calculate the relaxed error that lets each cell
 independently pick its best photo, allowing repeats. This is a lower bound on
@@ -207,6 +304,27 @@ RSS before selecting supported pool sizes and concurrency. Report progress,
 offer cancellation, and apply an explicit resource limit. No performance claim
 is a release criterion without measurements on the target machine.
 
+For performance, compute each unblended source crop descriptor once per relevant
+actual geometry, cache it and construct costs with bounded vectorized batches;
+avoid re-describing every source pixel for every cell. Reuse descriptors across
+candidate targets only when their complete geometry and settings agree. Avoid
+allocating a cells-by-photos-by-samples tensor. A 1,000-by-1,000 float64 cost
+matrix alone is about 8 MB, but descriptors, scratch arrays, solver, image
+decoding and process overhead require separate accounting. Retain the winning
+crop and an exact assignment for the selected objective. Do not use the
+relaxed bound as the final one-use assignment.
+
+The blended descriptor depends on the target cell and the documented
+quantization; caching unblended descriptors alone does not establish exact
+equivalence. Investigate bounded vectorization or a tested simulation with a
+declared error tolerance. If it changes the metric or existing contract, obtain
+approval and version the change. Profile the assignment tie policy separately:
+replace repeated solver calls only with a tested deterministic policy that
+preserves the primary optimum and the approved reproducibility scope. Compare
+against exhaustive or reference solutions on small matrices, including ties
+and numerically close costs. Do not add a perturbation that can alter the
+primary optimum.
+
 ### Print rendering and publication
 
 Render the approved assignment with the same crop and color settings used for
@@ -226,6 +344,9 @@ protect against races rather than relying on a check followed by an overwriting
 rename. If replacement of the approved file cannot be done without risking a
 different file created or changed in the meantime, refuse and request a new
 destination or approval. Handle cross-volume destinations and disk-full errors.
+An ordinary snapshot check followed by an overwriting rename is not race-safe.
+Until a platform-specific atomic conditional replacement is proven, refuse
+replacement and request a new destination; keep no-replace publication.
 Clean only files created by the job after success, failure, and cancellation;
 never delete an existing destination as cleanup. Provide a download and/or an
 explicitly chosen local destination. The local interface must not assume a
@@ -248,7 +369,9 @@ chosen download or local destination workflow, including collision behavior.
    an agent begins only after the previous checkpoint is accepted. A task may
    extend interfaces introduced earlier, but must preserve prior accepted
    behavior and tests unless the user approves a change.
-4. At the calibration checkpoint, try real photographs and decide whether
+4. After the T7 engine implementation, complete and obtain acceptance of T7a
+   before T7 real-photo calibration or T8. This does not waive earlier
+   unaccepted checkpoints. At calibration, try real photographs and decide whether
    previews and ranking match human judgment. If not, revise the metric and
    its mathematically valid ranking bound together before implementing the UI.
 5. At final verification, distinguish automated checks from tests actually
@@ -370,48 +493,136 @@ machine. Do not claim the 400 MP limit was verified unless it was exercised.
 
 ### T7: End-to-end engine and calibration
 
-Add a minimal CLI for importing a pool, scoring one target, ranking, generating
-a preview, and rendering. Use explicit options and machine-readable output
-where useful. Test a complete synthetic workflow and unchanged input files.
-Then the user tries a representative real photo collection at a practical
-print size and compares preview, ranking, crops, blending, and output.
+Add a minimal CLI for importing a pool, scoring one target or comparing up to
+three explicitly selected target candidates, generating a preview for the
+chosen target, and rendering. Freeze one shared tile pool containing all
+selected target images and use it for every candidate fit and the final
+preview/render. Compare candidate metrics under identical mosaic settings; do
+not automatically fit every pool image as a target. Support replacing
+candidates and repeating the comparison before final target selection. Use
+explicit options and machine-readable output where useful. Test a complete
+synthetic multi-candidate workflow, shared-pool behavior, configured and
+unconfigured threshold warnings, and unchanged input files. After T7a is
+accepted, the user tries representative real photo collections at a practical
+print size and compares candidate metrics, preview, crops, blending, and output;
+calibrate any advisory RMSE threshold against that assessment without
+describing it as universal.
 
 Checkpoint: report automated tests, timing and memory measurements, and the
 user's visual assessment. Adjust the metric only with approval; if it changes,
 update score version, matching, pruning proof and tests together. Do not begin
 the UI until this checkpoint is accepted.
 
+Checkpoint status (2026-12-19): The user accepted the T7 engine
+implementation checkpoint. T7 real-photo calibration remains pending until
+T7a is accepted.
+
+### T7a: Performance and correctness before calibration
+
+Implement the bounded local-folder workflow, source verification, analysis
+cache and matching optimizations above. Fix the nominal-versus-actual crop
+mismatch and unsafe replacement path. Reuse approved assignments for preview
+and render without silently recomputing a different job. Preserve the shared
+candidate pool, one-use rule, exact assignment objective, and accepted tests;
+seek approval before changing numerical semantics or other prior contracts.
+
+Add automated checks for 1,000-plus inventory entries without retaining all
+full-resolution images, bounded resources, invalid files, source mutation and
+cache invalidation. Test scored versus rendered actual crops, including grid
+mismatch and remainder pixels, and preview/render blend consistency. Compare
+optimized costs, crop choices, objective, tie behavior and relaxed bounds with
+reference and brute-force small cases. Test cancellation during import,
+cost construction, assignment and rendering; if a solver cannot be interrupted
+in-process, isolate it in a cancellable worker or explicitly establish and
+report a bounded alternative. Verify no-replace races and that unsafe approved
+replacement is refused. Reproduce or correct the T5 and T6 benchmark records,
+including the T6 reported source/cell counts and peak RSS; do not infer a
+500-photo timing from the existing small synthetic ranking benchmark.
+
+Benchmark on the intended Mac with representative real phone photographs,
+including supported HEIC and JPEG where available. Record CPU, RAM, OS,
+software versions, collection size and dimensions, grid/cell counts, settings,
+cache state and failures. Measure at least 500, 1,000 and one larger feasible
+pool such as 1,500 photos, with roughly one cell per eligible photo where the
+grid permits. Separately time folder inventory/hash/normalization, per-candidate
+cost construction and solve, one- and three-target comparison, preview and a
+practical 24 x 36 inch print render; report total end-to-end times, process or
+worker peak RSS, scratch/destination disk use, output bytes and cancellation
+latency. Measure cold and warm runs, blending off and a representative nonzero
+blend; run multiple trials when feasible and report the range. If a run fails
+or exceeds a time or resource limit, record that fact rather than extrapolating
+a success. Avoid exposing personal photo content in published benchmark data.
+
+Initial goals, subject to the user's acceptance after measurement: a warm
+single-target preview for 500 photos within three minutes of the request, with
+inventory and valid analysis cache already available, and a complete cold
+1,000- and 1,500-photo, three-candidate comparison through preview in at most
+three hours on the named target Mac. Measure print separately and report its
+time; the three-hour goal does not include print. These are goals, not
+guarantees, and do not establish a bound for arbitrary image sizes, hardware or
+every larger pool. If a goal is missed, stop before T8 and propose measured
+changes or an explicitly labeled approximate mode for approval; do not call an
+approximate assignment exact or silently weaken one-use behavior. Report actual
+supported limits and whether the 1,500-photo case succeeded.
+
+Checkpoint: report commands, test counts and skips, independent review findings,
+performance measurements, resource use, unresolved risks and any required
+design decisions. The user reviews and accepts this checkpoint before the T7
+real-photo calibration; T8 additionally requires acceptance of T7 calibration.
+For visual calibration, compare mosaic and blurred or reduced target at the
+intended viewing distance, using multiple representative targets and collections
+with blending off and on. Record the user's assessment; do not infer visual
+quality from a score or synthetic test alone.
+
 ### T8: Local app backend
 
 Implement a loopback-only server with session token and Host/Origin checks,
-private per-session storage, pool import, background analysis/ranking,
-preview, render and publication endpoints. Serialize expensive jobs unless
-the user approves a measured alternative. A separate worker process is
+private per-session storage, authorized local-folder and file-upload workflows,
+pool import, background analysis of one to three
+user-selected target candidates against one shared tile pool containing every
+selected target image for every fit. Provide preview, render and publication
+endpoints, and return exact comparison metrics with the advisory RMSE warning
+state if a threshold has been calibrated and approved, or an explicit
+unconfigured state otherwise. Do not automatically calculate target fits for
+the entire pool. Serialize expensive jobs unless the user approves a measured
+alternative. A separate worker process is
 recommended for cancellation and resource isolation; use argument arrays,
 never shell commands assembled from user input. Validate paths, upload sizes,
 and settings; handle stale requests, session cleanup, and destination races.
 
 Checkpoint: automated HTTP tests cover authentication and origin failures,
-upload limits, import errors, stale or cancelled work, private files, path
-handling, collision safety, subprocess failures, and cleanup. Document and
-test the chosen browser download or local destination workflow without
+upload limits, import errors, stale or cancelled work, private files, authorized
+folder roots, traversal and symlink handling, changed sources, collision safety,
+subprocess failures, shared-pool candidate comparisons, exact metric and RMSE
+warning responses, and cleanup. Document
+and test the chosen browser download or local destination workflow without
 assuming browser access to arbitrary server-side paths. Report which security
 properties were tested and any platform limitations.
 
 ### T9: Local app interface
 
-Implement the complete workflow: pool import and progress, per-file failures
-and duplicates, target selection, individual score, exact top five and
-progress, preview, include-target option, tile shape and crop warnings,
-blending, paper/fit/DPI controls, actual dimensions and resource warnings,
+Implement the complete workflow: authorized local-folder selection or launcher
+handoff and file upload, pool import and progress, per-file failures
+and duplicates, selection and side-by-side comparison of up to three target
+candidates using one shared tile pool that includes all selected targets,
+individual score/error metrics and progress, advisory calibrated RMSE warning
+when configured, candidate replacement, explicit final target selection, preview, tile shape
+and crop warnings, blending, paper/fit/DPI controls, actual
+dimensions and resource warnings,
 download and/or destination selection, approval, render progress, cancel and
 errors. Invalidate old scores and previews when any relevant inputs or settings
 change, and ensure approval applies to the exact rendered job. Support desktop
 and mobile layouts and keyboard access.
 
-Checkpoint: automated workflow tests where practical; exercise selected
-target, top-five, blending, settings changes, error and cancellation paths in
-a real macOS browser. Record browser, viewport and any unverified behaviors.
+Checkpoint: automated workflow tests where practical; exercise one-, two-, and
+three-candidate comparisons, verify the identical shared tile pool contains
+all selected target images for every fit, exercise candidate replacement,
+final target selection, configured RMSE warning threshold boundaries or the
+unconfigured state, blending, settings changes, error and cancellation paths in
+a real macOS browser. Exercise the approved local-folder authorization workflow.
+Verify no more
+than three target fits are started per comparison request. Record browser,
+viewport and any unverified behaviors.
 
 ### T10: Release preparation
 
@@ -426,6 +637,33 @@ PNG export on macOS, with a large-output test sized to available resources.
 List any untested maximum-size or platform cases and stop for final review.
 
 ## Later possibilities
+
+The following are design alternatives for discussion, not approved changes to
+the one-use or exact-matching requirements:
+
+- Limit the number of cells: this reduces both the cost matrix and assignment
+   work, but reduces target detail and leaves more photos unused. It is already
+   an explicit setting; show its effect on the preview and cell count.
+- Prefer a single center crop, or filter by aspect ratio: this reduces crop
+   variants or cropping, but discards potentially useful alternatives or photos.
+   Similar dimensions alone do not eliminate aspect differences or the need to
+   crop. Test visual and runtime effects before changing the three-crop contract;
+   never silently exclude photos.
+- Allow bounded or unlimited photo reuse: independent per-cell choices eliminate
+   the one-to-one assignment for unlimited reuse and can improve match error,
+   but may visibly repeat images. A bounded-reuse mode needs its own assignment
+   algorithm, resource benchmarks and clear per-photo limits. Both would change
+   the product contract, score interpretation and diagnostic labeling; require
+   explicit approval, user-facing controls and tests before implementation.
+- Consider sparse nearest-candidate assignment or a time-limited approximate
+   solver for very large pools. These may reduce work but can miss the global
+   optimum or lack a feasible one-use assignment. Label approximation and
+   compare quality, error and runtime with exact results; do not silently use it
+   in an exact comparison or reuse existing pruning guarantees without proof.
+- Consider multiple analysis resolutions or a coarse-to-fine preview. Measure
+   real-photo quality and score differences, and keep final preview, score and
+   render tied to the same approved job. A coarse result must be labeled and
+   cannot substitute silently for the approved final assignment.
 
 Near-duplicate suggestions, subject-aware crops, neighbor-diversity
 optimization, mixed tile sizes, and richer comparison metrics are explicitly

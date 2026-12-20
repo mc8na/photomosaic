@@ -1,0 +1,347 @@
+"""T7 command-line workflow over the existing image and mosaic contracts."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, replace
+import hashlib
+import json
+import math
+from pathlib import Path
+import signal
+import sys
+import threading
+
+from .assignment import AssignmentSettings, build_preview_data, source_from_pool_item, source_item_id
+from .layout import LayoutSettings, PixelCell, build_layout, partition_axis
+from .pool import ImagePool, NormalizationSettings, PrivateAnalysisCache
+from .renderer import RenderSettings, estimate_render_resources, render_print
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="photomosaic")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("import", "score", "compare"):
+        command = commands.add_parser(name)
+        command.add_argument("--include-duplicates", action="store_true")
+        command.add_argument("--approve-color-fallback", action="store_true")
+        if name != "import":
+            command.add_argument("--width", type=int, required=True, help="output width in pixels")
+            command.add_argument("--height", type=int, required=True, help="output height in pixels")
+            command.add_argument("--tile-shape", choices=("auto", "square", "3:2", "2:3"), default="auto")
+            command.add_argument("--cell-limit", type=int)
+            command.add_argument("--blend", type=float, default=0.0, help="linear-light blend strength from 0 to 0.5")
+            if name == "score":
+                command.add_argument("--exclude-target", action="store_true")
+        if name == "score":
+            command.add_argument("--target", required=True, help="path to an included source")
+            command.add_argument("--preview", help="new preview PNG path")
+            command.add_argument("--output", help="new print PNG path")
+            command.add_argument("--dpi", type=int, default=300)
+            command.add_argument("--approve-grid-mismatch", action="store_true")
+            command.add_argument("--expected-job-id", help="job ID approved after reviewing the preview")
+        if name == "compare":
+            command.add_argument("--candidate", action="append", required=True,
+                                 help="explicit target candidate path; repeat once or twice")
+            command.add_argument("--target", help="candidate selected for preview or render")
+            command.add_argument("--preview", help="new preview PNG path")
+            command.add_argument("--output", help="new print PNG path")
+            command.add_argument("--dpi", type=int, default=300)
+            command.add_argument("--approve-grid-mismatch", action="store_true")
+            command.add_argument("--expected-job-id", help="job ID approved after reviewing the preview")
+        command.add_argument("files", nargs="+", help="source image paths")
+    return parser
+
+
+def _inventory(items):
+    result = []
+    for item in items:
+        record = item.record
+        result.append({
+            "path": record.path,
+            "id": source_item_id(item) if record.success else None,
+            "success": record.success,
+            "included": bool(record.success and item.included),
+            "duplicate": item.duplicate,
+            "content_hash": item.content_hash,
+            "size": record.size,
+            "format": record.format,
+            "frame_count": record.metadata.frame_count,
+            "selected_frame": record.metadata.selected_frame,
+            "policy": asdict(record.policy) if record.policy else None,
+            "error": asdict(record.error) if record.error else None,
+        })
+    return result
+
+
+def _layout_summary(layout):
+    return {
+        "width": layout.output_width, "height": layout.output_height,
+        "columns": layout.grid.columns, "rows": layout.grid.rows,
+        "tile_shape": layout.shape.shape.value,
+        "actual_cell_aspect": layout.grid.average_cell_aspect,
+        "relative_aspect_error": layout.grid.relative_aspect_error,
+        "mismatch_requires_approval": layout.mismatch_requires_approval,
+        "target_crop": asdict(layout.target_crop),
+        "target_retained_fraction": layout.target_crop.retained_fraction,
+        "output_warning_requires_resource_review": layout.output_warning_requires_resource_review,
+    }
+
+
+def _assignment_summary(assignment):
+    return {
+        "assignment_id": assignment.assignment_id,
+        "target_id": assignment.target_id,
+        "mean_assignment_error": assignment.total_cost / len(assignment.cell_assignments),
+        "relative_match_score": assignment.relative_match_score,
+        "rmse": assignment.rmse,
+        "relaxed_rmse_diagnostic": assignment.relaxed_rmse,
+        "relaxed_score_diagnostic": assignment.relaxed_relative_match_score,
+        "score_version": assignment.score_version,
+    }
+
+
+def _preview_warnings(layout, preview):
+    retained = [cell.crop.retained_fraction for cell in preview.cell_assignments]
+    warnings = []
+    if layout.mismatch_requires_approval:
+        warnings.append("grid_aspect_mismatch")
+    if layout.target_crop.retained_fraction < 0.75:
+        warnings.append("substantial_target_crop")
+    if min(retained) < 0.75:
+        warnings.append("substantial_source_crop")
+    if any(layout.cells[cell.cell_index].width > cell.crop.width or
+           layout.cells[cell.cell_index].height > cell.crop.height
+           for cell in preview.cell_assignments):
+        warnings.append("tile_upscaling")
+    if layout.output_warning_requires_resource_review:
+        warnings.append("output_resource_review")
+    return warnings
+
+
+def _small_preview(preview):
+    layout = preview.layout
+    width, height = layout.output_width, layout.output_height
+    scale = min(1.0, max(1024 / max(width, height), layout.grid.columns / width,
+                         layout.grid.rows / height))
+    preview_width = min(width, max(layout.grid.columns, math.ceil(width * scale)))
+    preview_height = min(height, max(layout.grid.rows, math.ceil(height * scale)))
+    edges_x = partition_axis(preview_width, layout.grid.columns)
+    edges_y = partition_axis(preview_height, layout.grid.rows)
+    cells = tuple(PixelCell(row, column, edges_x[column], edges_y[row],
+                            edges_x[column + 1], edges_y[row + 1])
+                  for row in range(layout.grid.rows) for column in range(layout.grid.columns))
+    grid = replace(layout.grid, output_width=preview_width, output_height=preview_height)
+    return replace(preview, layout=replace(layout, output_width=preview_width,
+                   output_height=preview_height, grid=grid, pixel_edges_x=edges_x,
+                   pixel_edges_y=edges_y, cells=cells))
+
+
+def _compare(args, pool, imported, inventory, layout_settings, assignment_settings):
+    if not 1 <= len(args.candidate) <= 3:
+        raise ValueError("Select between one and three target candidates")
+    candidate_paths = [Path(path).expanduser().resolve() for path in args.candidate]
+    if len(set(candidate_paths)) != len(candidate_paths):
+        raise ValueError("Each target candidate must be selected only once")
+    items_by_path = {
+        Path(item.path).expanduser().resolve(): item
+        for item in pool.usable
+    }
+    missing = [path for path in candidate_paths if path not in items_by_path]
+    if missing:
+        raise ValueError("Every candidate must be a successfully imported, included source")
+
+    candidate_items = [items_by_path[path] for path in candidate_paths]
+    candidate_ids = {source_item_id(item) for item in candidate_items}
+    sources = tuple(sorted((source_from_pool_item(item) for item in pool.usable),
+                           key=lambda source: source.source_id))
+    source_ids = tuple(source.source_id for source in sources)
+    chosen_item = None
+    chosen_id = None
+    if args.target:
+        chosen_path = Path(args.target).expanduser().resolve()
+        chosen_item = items_by_path.get(chosen_path)
+        if chosen_item is None or source_item_id(chosen_item) not in candidate_ids:
+            raise ValueError("The selected target must be one of the compared candidates")
+        chosen_id = source_item_id(chosen_item)
+    if (args.preview or args.output) and chosen_item is None:
+        raise ValueError("Select a compared candidate with --target before preview or render")
+
+    cancelled = threading.Event()
+    previous_handler = signal.signal(signal.SIGINT, lambda signum, frame: cancelled.set())
+    candidate_results = []
+    chosen_preview = None
+    try:
+        for item in sorted(candidate_items, key=source_item_id):
+            if cancelled.is_set():
+                break
+            target = source_from_pool_item(item)
+            layout = build_layout(
+                target.rgb,
+                [(source.rgb.shape[1], source.rgb.shape[0]) for source in sources],
+                args.width,
+                args.height,
+                settings=layout_settings,
+            )
+            preview = build_preview_data(
+                layout, target.source_id, target.rgb, sources, assignment_settings,
+            )
+            assignment = preview.assignment
+            candidate_results.append({
+                "target_id": target.source_id,
+                "target_path": item.path,
+                "assignment_id": assignment.assignment_id,
+                "mean_assignment_error": assignment.total_cost / len(layout.cells),
+                "rmse": assignment.rmse,
+                "relative_match_score": assignment.relative_match_score,
+                "relaxed_rmse_diagnostic": assignment.relaxed_rmse,
+                "score_version": assignment.score_version,
+                "layout": _layout_summary(layout),
+                "eligible_source_ids": list(source_ids),
+                "cells": [{
+                    "source_id": cell.source_id,
+                    "crop": asdict(cell.crop),
+                    "retained_fraction": cell.crop.retained_fraction,
+                } for cell in preview.cell_assignments],
+            })
+            if target.source_id == chosen_id:
+                chosen_preview = preview
+            del preview
+            print(json.dumps({
+                "completed_candidates": len(candidate_results),
+                "total_candidates": len(candidate_items),
+                "current_target_id": target.source_id,
+            }), file=sys.stderr, flush=True)
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+
+    candidate_results.sort(key=lambda result: (
+        result["mean_assignment_error"], result["target_id"],
+    ))
+    complete = len(candidate_results) == len(candidate_items)
+    result = {
+        "inventory": inventory,
+        "usable_count": len(pool.usable),
+        "status": "complete" if complete else "partial",
+        "candidate_count": len(candidate_items),
+        "completed_candidates": len(candidate_results),
+        "pool_source_ids": list(source_ids),
+        "results": candidate_results,
+        "rmse_warning_threshold": None,
+    }
+    if not complete or chosen_item is None:
+        return result
+
+    selected_result = next(item for item in candidate_results if item["target_id"] == chosen_id)
+    layout = chosen_preview.layout
+    render_settings = RenderSettings(dpi=args.dpi)
+    identity = {
+        "assignment_id": chosen_preview.assignment.assignment_id,
+        "candidate_ids": sorted(candidate_ids),
+        "target_id": chosen_id,
+        "pool_source_ids": source_ids,
+        "layout": asdict(layout),
+        "layout_settings": asdict(layout_settings),
+        "assignment_settings": asdict(assignment_settings),
+        "dpi": args.dpi,
+    }
+    job_id = "job-v1-" + hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+    result.update(chosen_target_id=chosen_id, assignment_id=chosen_preview.assignment.assignment_id,
+                  job_id=job_id, blend_strength=chosen_preview.blend_strength,
+                  physical_size_inches={"width": layout.output_width / args.dpi,
+                                        "height": layout.output_height / args.dpi},
+                  warnings=_preview_warnings(layout, chosen_preview),
+                  resources=asdict(estimate_render_resources(chosen_preview, render_settings)))
+    if args.output and args.expected_job_id != job_id:
+        raise ValueError("Print requires --expected-job-id matching the reviewed comparison and preview")
+    if args.output and layout.mismatch_requires_approval and not args.approve_grid_mismatch:
+        raise ValueError("Grid aspect deviation exceeds 2%; review the comparison and preview, then pass --approve-grid-mismatch")
+    result["chosen"] = selected_result
+    if args.preview:
+        rendered = render_print(_small_preview(chosen_preview), imported, args.preview, dpi=args.dpi)
+        result["preview"] = dict(asdict(rendered), assignment_id=chosen_preview.assignment.assignment_id)
+    if args.output:
+        rendered = render_print(chosen_preview, imported, args.output, dpi=args.dpi)
+        result["render"] = dict(asdict(rendered), assignment_id=chosen_preview.assignment.assignment_id)
+    return result
+
+
+def _run(args):
+    if args.command == "compare" and not 1 <= len(args.candidate) <= 3:
+        raise ValueError("Select between one and three target candidates")
+    resolved = [Path(path).expanduser().resolve() for path in args.files]
+    if len(set(resolved)) != len(resolved):
+        raise ValueError("Each input path must be listed only once")
+    destinations = [Path(value).expanduser().resolve() for value in
+                    (getattr(args, "preview", None), getattr(args, "output", None)) if value]
+    if any(destination in resolved for destination in destinations):
+        raise ValueError("Refusing to write over an input file")
+    if len(set(destinations)) != len(destinations):
+        raise ValueError("Preview and print destinations must be different")
+    with PrivateAnalysisCache() as cache:
+        pool = ImagePool(cache=cache, include_duplicates=args.include_duplicates,
+                         settings=NormalizationSettings(approved_color_fallback=args.approve_color_fallback))
+        imported = pool.import_files(args.files)
+        inventory = _inventory(imported)
+        result = {"inventory": inventory, "usable_count": len(pool.usable)}
+        if args.command == "import":
+            return result
+        layout_settings = LayoutSettings(tile_shape=args.tile_shape, cell_limit=args.cell_limit)
+        assignment_settings = AssignmentSettings(blend_strength=args.blend)
+        if args.command == "compare":
+            return _compare(args, pool, imported, inventory, layout_settings, assignment_settings)
+        target_path = Path(args.target).expanduser().resolve()
+        matches = [item for item in pool.usable if Path(item.path).expanduser().resolve() == target_path]
+        if not matches:
+            raise ValueError("Target must be a successfully imported, included source")
+        target = source_from_pool_item(matches[0])
+        eligible = [source_from_pool_item(item) for item in pool.usable
+                    if not args.exclude_target or source_item_id(item) != target.source_id]
+        layout = build_layout(target.rgb, [(source.rgb.shape[1], source.rgb.shape[0]) for source in eligible],
+                              args.width, args.height, settings=layout_settings)
+        preview = build_preview_data(layout, target.source_id, target.rgb, eligible, assignment_settings)
+        render_settings = RenderSettings(dpi=args.dpi)
+        result.update(_assignment_summary(preview.assignment))
+        result.update(layout=_layout_summary(layout), blend_strength=preview.blend_strength,
+                      cells=[{"source_id": cell.source_id, "crop": asdict(cell.crop),
+                              "retained_fraction": cell.crop.retained_fraction}
+                             for cell in preview.cell_assignments],
+                  physical_size_inches={"width": layout.output_width / args.dpi,
+                            "height": layout.output_height / args.dpi},
+                      resources=asdict(estimate_render_resources(preview, render_settings)))
+        identity = {"assignment": result["assignment_id"], "layout": asdict(layout),
+                    "blend": preview.blend_strength, "dpi": args.dpi,
+                    "sources": sorted(source.source_id for source in eligible),
+                    "score": result["relative_match_score"],
+                    "relaxed_rmse": result["relaxed_rmse_diagnostic"]}
+        result["job_id"] = "job-v1-" + hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
+        retained = [cell.crop.retained_fraction for cell in preview.cell_assignments]
+        result["crop_summary"] = {"mean_retained_fraction": sum(retained) / len(retained),
+                                  "worst_retained_fraction": min(retained)}
+        result["warnings"] = _preview_warnings(layout, preview)
+        if args.output and args.expected_job_id != result["job_id"]:
+            raise ValueError("Print requires --expected-job-id matching the reviewed score and preview")
+        if args.output and layout.mismatch_requires_approval and not args.approve_grid_mismatch:
+            raise ValueError("Grid aspect deviation exceeds 2%; review the score and preview, then pass --approve-grid-mismatch")
+        if args.preview:
+            rendered = render_print(_small_preview(preview), imported, args.preview, dpi=args.dpi)
+            result["preview"] = dict(asdict(rendered), assignment_id=preview.assignment.assignment_id)
+        if args.output:
+            rendered = render_print(preview, imported, args.output, dpi=args.dpi)
+            result["render"] = dict(asdict(rendered), assignment_id=preview.assignment.assignment_id)
+        return result
+
+
+def main(argv=None):
+    args = _parser().parse_args(argv)
+    try:
+        result = _run(args)
+        print(json.dumps(result, allow_nan=False))
+        return 0
+    except (ValueError, OSError, MemoryError) as exc:
+        print(json.dumps({"error": str(exc), "type": type(exc).__name__}), file=sys.stderr)
+        return 1

@@ -195,6 +195,47 @@ class T4AssignmentTests(unittest.TestCase):
                 photomosaic.AssignmentSettings(max_cost_matrix_bytes=1),
             )
 
+    def test_zero_blend_descriptor_cache_preserves_exact_costs_and_crops(self):
+        target = np.full((8, 16, 3), 90, dtype=np.uint8)
+        pixels = [np.full((8, 16, 3), value, dtype=np.uint8)
+                  for value in (10, 70, 150, 230)]
+        sources = [photomosaic.SourceImage(f"source-{index}", image)
+                   for index, image in enumerate(pixels)]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * len(sources), 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=2),
+        )
+        original_descriptor = photomosaic.assignment._blended_descriptor
+        calls = []
+
+        def count_descriptor(*arguments, **options):
+            calls.append(arguments[0])
+            return original_descriptor(*arguments, **options)
+
+        with patch("photomosaic.assignment._blended_descriptor", side_effect=count_descriptor):
+            calculation = photomosaic.calculate_costs(layout, target, sources)
+
+        expected_costs = np.empty_like(calculation.costs)
+        expected_crops = np.empty_like(calculation.crop_indices)
+        for cell_index in range(len(layout.cells)):
+            for source_index, source in enumerate(sorted(sources, key=lambda item: item.source_id)):
+                candidates = [
+                    photomosaic.assignment._cost(
+                        calculation.target_descriptors[cell_index],
+                        original_descriptor(source.rgb, crop,
+                                            calculation.target_cell_mean_linear[cell_index],
+                                            0.0, photomosaic.DEFAULT_DESCRIPTOR_CHUNK_PIXELS),
+                    )
+                    for crop in calculation.crop_options[source_index]
+                ]
+                expected_crops[cell_index, source_index] = int(np.argmin(candidates))
+                expected_costs[cell_index, source_index] = min(candidates)
+
+        self.assertEqual(len(layout.cells), 2)
+        self.assertEqual(len(calls), len(sources) * 3)
+        np.testing.assert_array_equal(calculation.costs, expected_costs)
+        np.testing.assert_array_equal(calculation.crop_indices, expected_crops)
+
     def test_empty_zero_extreme_and_invalid_inputs_fail_clearly(self):
         target = np.zeros((8, 8, 3), dtype=np.uint8)
         source = np.zeros_like(target)
