@@ -193,6 +193,31 @@ async function createSession() {
   setConnected(true, "Private session ready");
 }
 
+function sendHeartbeat() {
+  if (state.session) request("/api/heartbeat").catch(() => {});
+}
+
+window.addEventListener("pagehide", (event) => {
+  if (event.persisted || !state.session) return;
+  const body = new Blob([JSON.stringify({
+    session_id: state.session.session_id,
+    token: state.session.token,
+  })], { type: "application/json" });
+  if (!navigator.sendBeacon("/api/session/close", body)) {
+    fetch("/api/session/close", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+      keepalive: true,
+    }).catch(() => {});
+  }
+});
+
+setInterval(sendHeartbeat, 30000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) sendHeartbeat();
+});
+
 function clearPreview() {
   if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
   state.previewUrl = null;

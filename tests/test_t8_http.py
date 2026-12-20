@@ -1,10 +1,13 @@
 import base64
 import json
+import os
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from urllib.error import URLError
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
@@ -57,6 +60,158 @@ class T8HTTPTests(unittest.TestCase):
         self.assertEqual(status, 201)
         return payload
 
+    def test_tab_close_cleans_only_its_session_and_last_close_stops_server(self):
+        first = self.create_session()
+        second = self.create_session()
+        first_root = Path(first["session_root"])
+        leftover = first_root / "unexpected" / "nested" / "temporary.bin"
+        leftover.parent.mkdir(parents=True)
+        leftover.write_bytes(b"private")
+
+        status, _ = self.request("POST", "/api/session/close", {
+            "session_id": first["session_id"], "token": first["token"],
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(first_root.exists())
+        self.assertIn(second["session_id"], self.backend.sessions)
+        status, _ = self.request("GET", "/api/heartbeat", token=second["token"])
+        self.assertEqual(status, 200)
+
+        status, _ = self.request("POST", "/api/session/close", {
+            "session_id": second["session_id"], "token": second["token"],
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(Path(second["session_root"]).exists())
+        self.thread.join(timeout=3)
+        self.assertFalse(self.thread.is_alive(), "Server did not stop after the final tab closed")
+
+    def test_idle_cleanup_removes_stale_session_storage(self):
+        session = self.create_session()
+        root = Path(session["session_root"])
+        (root / "unexpected.tmp").write_bytes(b"private")
+        self.backend.sessions[session["session_id"]].last_activity = 0
+        self.backend.last_activity = 0
+
+        self.assertTrue(self.backend.cleanup_idle_sessions(1))
+        self.assertFalse(root.exists())
+
+    def test_cancellable_osascript_terminates_child_on_session_close(self):
+        cancellation = threading.Event()
+
+        class FakeProcess:
+            returncode = -15
+
+            def __init__(self):
+                self.terminated = False
+
+            def communicate(self, timeout=None):
+                if not self.terminated:
+                    cancellation.set()
+                    raise subprocess.TimeoutExpired("osascript", timeout)
+                return "", ""
+
+            def terminate(self):
+                self.terminated = True
+
+        process = FakeProcess()
+        with patch("photomosaic.server.subprocess.Popen", return_value=process):
+            with self.assertRaisesRegex(server_module.BackendError, "cancelled"):
+                self.backend._run_cancellable(["osascript"], cancellation)
+        self.assertTrue(process.terminated)
+
+    def test_photos_script_uses_cancellable_subprocess_runner(self):
+        cancellation = threading.Event()
+        with patch.object(self.backend, "_run_cancellable",
+                          return_value=subprocess.CompletedProcess([], 0, "OK\n", "")) as runner:
+            self.assertEqual(self.backend._photos_script("script", "argument",
+                                                         cancellation=cancellation), "OK")
+        self.assertEqual(runner.call_args.args[0], ["/usr/bin/osascript", "-e", "script", "argument"])
+        self.assertIs(runner.call_args.args[1], cancellation)
+
+    def test_launcher_stops_and_cleans_sessions_when_browser_exits(self):
+        project = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as directory:
+            mock_open = Path(directory) / "open"
+            arguments = Path(directory) / "arguments"
+            mock_open.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$OPEN_ARGUMENTS"\nread -r ignored\n')
+            mock_open.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update({
+                "PATH": directory + os.pathsep + environment.get("PATH", ""),
+                "OPEN_ARGUMENTS": str(arguments),
+                "PHOTOMOSAIC_PORT": "0",
+            })
+            process = subprocess.Popen([str(project / "launch-macos.command")],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, env=environment, text=True)
+            try:
+                for _ in range(200):
+                    if arguments.exists() or process.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(arguments.exists(), "Browser was not opened")
+                options = arguments.read_text().splitlines()
+                self.assertEqual(options[0], "-W")
+                request = Request(options[1] + "api/session", data=b"{}", method="POST")
+                with urlopen(request, timeout=5) as response:
+                    session = json.load(response)
+                session_root = Path(session["session_root"])
+                self.assertTrue(session_root.exists())
+                process.stdin.write("quit\n")
+                process.stdin.flush()
+                stdout, stderr = process.communicate(timeout=15)
+                self.assertEqual(process.returncode, 0, stdout + stderr)
+                self.assertFalse(session_root.exists())
+                self.assertFalse(session_root.parent.exists())
+                with self.assertRaises(URLError):
+                    urlopen(options[1] + "health", timeout=2)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=15)
+
+    def test_launcher_exits_when_last_tab_closes(self):
+        project = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as directory:
+            mock_open = Path(directory) / "open"
+            arguments = Path(directory) / "arguments"
+            mock_open.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$OPEN_ARGUMENTS"\nread -r ignored\n')
+            mock_open.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update({
+                "PATH": directory + os.pathsep + environment.get("PATH", ""),
+                "OPEN_ARGUMENTS": str(arguments),
+                "PHOTOMOSAIC_PORT": "0",
+            })
+            process = subprocess.Popen([str(project / "launch-macos.command")],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, env=environment, text=True)
+            try:
+                for _ in range(200):
+                    if arguments.exists() or process.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(arguments.exists(), "Browser was not opened")
+                options = arguments.read_text().splitlines()
+                request = Request(options[1] + "api/session", data=b"{}", method="POST")
+                with urlopen(request, timeout=5) as response:
+                    session = json.load(response)
+                session_root = Path(session["session_root"])
+                request = Request(options[1] + "api/session/close",
+                                  data=json.dumps({"session_id": session["session_id"],
+                                                   "token": session["token"]}).encode("utf-8"),
+                                  headers={"Content-Type": "application/json"}, method="POST")
+                with urlopen(request, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                stdout, stderr = process.communicate(timeout=15)
+                self.assertEqual(process.returncode, 0, stdout + stderr)
+                self.assertFalse(session_root.exists())
+                self.assertFalse(session_root.parent.exists())
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=15)
+
     def import_pool(self, token, payload):
         status, started = self.request("POST", "/api/import", payload, token)
         self.assertEqual(status, 202)
@@ -92,10 +247,14 @@ class T8HTTPTests(unittest.TestCase):
             nested = Path(directory) / "nested"
             nested.mkdir()
             Image.new("RGB", (4, 4), (80, 40, 20)).save(nested / "nested.png")
-            with patch("photomosaic.server.sys.platform", "darwin"), patch(
-                    "photomosaic.server.subprocess.run") as dialog:
-                dialog.return_value.returncode = 0
-                dialog.return_value.stdout = directory + "\n"
+            with patch("photomosaic.server.sys.platform", "darwin"), patch.object(
+                    self.backend, "_run_cancellable") as dialog:
+                dialog.side_effect = [
+                    subprocess.CompletedProcess([], 0, directory + "\n", ""),
+                    subprocess.CompletedProcess([], 0, "\n", ""),
+                    subprocess.CompletedProcess([], 1, "", ""),
+                    OSError("unavailable"),
+                ]
                 status, _ = self.request("POST", "/api/choose-folder", {})
                 self.assertEqual(status, 400)
                 status, _ = self.request("POST", "/api/choose-folder", {}, token,
@@ -121,14 +280,11 @@ class T8HTTPTests(unittest.TestCase):
                                  [str(source.resolve())])
                 self.assertEqual(source.read_bytes(), original_bytes)
                 self.assertFalse((Path(session["session_root"]) / "uploads").exists())
-                dialog.return_value.stdout = "\n"
                 status, result = self.request("POST", "/api/choose-folder", {}, token)
                 self.assertEqual((status, result["path"]), (200, None))
-                dialog.return_value.returncode = 1
                 status, result = self.request("POST", "/api/choose-folder", {}, token)
                 self.assertEqual(status, 400)
                 self.assertIn("manually", result["error"])
-                dialog.side_effect = OSError("unavailable")
                 status, result = self.request("POST", "/api/choose-folder", {}, token)
                 self.assertEqual(status, 400)
                 self.assertIn("unavailable", result["error"])
@@ -140,10 +296,14 @@ class T8HTTPTests(unittest.TestCase):
     def test_photos_album_chooser_requires_session_and_never_accepts_an_album_id(self):
         session = self.create_session()
         token = session["token"]
-        with patch("photomosaic.server.sys.platform", "darwin"), patch(
-                "photomosaic.server.subprocess.run") as dialog:
-            dialog.return_value.returncode = 0
-            dialog.return_value.stdout = "private-album-id\nHoliday\n"
+        with patch("photomosaic.server.sys.platform", "darwin"), patch.object(
+                self.backend, "_run_cancellable") as dialog:
+            dialog.side_effect = [
+                subprocess.CompletedProcess([], 0, "private-album-id\nHoliday\n", ""),
+                subprocess.CompletedProcess([], 0, "\n", ""),
+                subprocess.CompletedProcess([], 0, "NO_ALBUMS\n", ""),
+                subprocess.CompletedProcess([], 1, "", ""),
+            ]
             status, _ = self.request("POST", "/api/choose-photos-album", {})
             self.assertEqual(status, 400)
             status, _ = self.request("POST", "/api/choose-photos-album", {"id": "other"}, token)
@@ -156,15 +316,12 @@ class T8HTTPTests(unittest.TestCase):
             chosen = self.backend.sessions[session["session_id"]].photos_album
             self.assertEqual(chosen["id"], "private-album-id")
             self.assertEqual(chosen["token"], result["album"]["token"])
-            dialog.return_value.stdout = "\n"
             status, result = self.request("POST", "/api/choose-photos-album", {}, token)
             self.assertEqual((status, result["album"]), (200, None))
             self.assertEqual(chosen, self.backend.sessions[session["session_id"]].photos_album)
-            dialog.return_value.stdout = "NO_ALBUMS\n"
             status, result = self.request("POST", "/api/choose-photos-album", {}, token)
             self.assertEqual(status, 400)
             self.assertIn("No user-created", result["error"])
-            dialog.return_value.returncode = 1
             status, result = self.request("POST", "/api/choose-photos-album", {}, token)
             self.assertEqual(status, 400)
             self.assertIn("Privacy & Security", result["error"])
@@ -180,7 +337,8 @@ class T8HTTPTests(unittest.TestCase):
         stored = self.backend.sessions[session["session_id"]]
         stored.photos_album = {"id": "album-id", "name": "Trip", "token": "selected-token"}
 
-        def photos_script(script, *arguments):
+        def photos_script(script, *arguments, **kwargs):
+            self.assertIsNotNone(kwargs.get("cancellation"))
             if script == server_module.PHOTOS_ALBUM_ITEMS:
                 self.assertEqual(arguments, ("album-id",))
                 return "good\nbad"
@@ -243,7 +401,10 @@ class T8HTTPTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(job["status"], "failed")
             self.assertIn("limit is 1500", job["error"]["message"])
-            script.assert_called_once_with(server_module.PHOTOS_ALBUM_ITEMS, "album-id")
+            script.assert_called_once()
+            self.assertEqual(script.call_args.args,
+                             (server_module.PHOTOS_ALBUM_ITEMS, "album-id"))
+            self.assertIsNotNone(script.call_args.kwargs.get("cancellation"))
             self.assertFalse((Path(session["session_root"]) / "uploads").exists())
 
     def test_cancelled_photos_import_removes_partial_copies(self):
@@ -254,7 +415,7 @@ class T8HTTPTests(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def photos_script(script, *arguments):
+        def photos_script(script, *arguments, **kwargs):
             if script == server_module.PHOTOS_ALBUM_ITEMS:
                 return "good"
             started.set()
@@ -294,7 +455,10 @@ class T8HTTPTests(unittest.TestCase):
             stored.import_job["thread"].join(timeout=5)
             self.assertEqual(stored.import_job["status"], "failed")
             self.assertIn("storage", stored.import_job["error"]["message"])
-            script.assert_called_once_with(server_module.PHOTOS_ALBUM_ITEMS, "album-id")
+            script.assert_called_once()
+            self.assertEqual(script.call_args.args,
+                             (server_module.PHOTOS_ALBUM_ITEMS, "album-id"))
+            self.assertIsNotNone(script.call_args.kwargs.get("cancellation"))
 
     def test_upload_import_compare_preview_render_download_and_cleanup(self):
         session = self.create_session()

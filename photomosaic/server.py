@@ -15,6 +15,7 @@ from pathlib import Path
 import queue as queue_module
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,8 @@ MAX_POOL_FILES = 1500
 MAX_PHOTOS_ALBUM_ITEMS = 1500
 MAX_SESSION_BYTES = 8 * 1024 * 1024 * 1024
 MAX_FOLDER_DEPTH = 8
+IDLE_TIMEOUT_SECONDS = 300
+IDLE_CHECK_INTERVAL_SECONDS = 15
 STATIC_FILES = {"/": "index.html", "/app.css": "app.css", "/app.js": "app.js"}
 PHOTOS_ALBUM_CHOOSER = '''
 tell application "Photos"
@@ -114,6 +117,7 @@ class Session:
         self.import_job: dict | None = None
         self.lock = threading.RLock()
         self.closed = False
+        self.closed_event = threading.Event()
         self.created_at = time.monotonic()
         self.last_activity = time.monotonic()
 
@@ -123,13 +127,14 @@ class Session:
     def cleanup(self) -> None:
         with self.lock:
             self.closed = True
+            self.closed_event.set()
         if self.import_job is not None:
             cancellation = self.import_job.get("cancellation")
             if cancellation is not None:
                 cancellation.set()
             thread = self.import_job.get("thread")
             if thread is not None and thread.is_alive():
-                thread.join(timeout=None if self.import_job.get("photos") else 5)
+                thread.join(timeout=5)
         for job in self.jobs.values():
             cancellation = job.get("cancellation")
             if cancellation is not None:
@@ -145,29 +150,19 @@ class Session:
             if thread is not None and thread.is_alive():
                 thread.join(timeout=5)
         self.cache.cleanup()
-        shutil.rmtree(self.root / "cache", ignore_errors=True)
-        for path in (self.root / "uploads", self.root / "previews", self.root / "renders"):
-            if path.exists():
-                for item in path.rglob("*"):
-                    if item.is_file():
-                        item.unlink()
-                for item in sorted(path.rglob("*"), key=lambda value: len(value.parts), reverse=True):
-                    if item.is_dir():
-                        item.rmdir()
-        try:
-            self.root.rmdir()
-        except OSError:
-            pass
+        shutil.rmtree(self.root, ignore_errors=True)
 
 
 class LocalAppBackend:
     def __init__(self, storage_root: str | Path | None = None) -> None:
+        self.owns_storage_root = storage_root is None
         self.storage_root = Path(storage_root) if storage_root else Path(tempfile.mkdtemp(prefix="photomosaic-app-"))
         self.storage_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.storage_root, 0o700)
         self.sessions: dict[str, Session] = {}
         self.lock = threading.RLock()
         self.job_slots = threading.BoundedSemaphore(1)
+        self.last_activity = time.monotonic()
 
     def create_session(self) -> tuple[str, dict]:
         token = secrets.token_urlsafe(32)
@@ -178,6 +173,7 @@ class LocalAppBackend:
         session = Session(root, token)
         with self.lock:
             self.sessions[session_id] = session
+            self.last_activity = time.monotonic()
         return session_id, {
             "session_id": session_id,
             "token": token,
@@ -227,8 +223,32 @@ class LocalAppBackend:
             for session_id, session in self.sessions.items():
                 if secrets.compare_digest(session.token, request_token):
                     session.touch()
+                    self.last_activity = time.monotonic()
                     return session_id, session
         raise BackendError("Invalid or expired session token")
+
+    def delete_session(self, session_id: str, token: str) -> bool:
+        with self.lock:
+            session = self.sessions.get(session_id)
+            if session is None or not secrets.compare_digest(session.token, token):
+                raise BackendError("Session is unknown or stale")
+            del self.sessions[session_id]
+            self.last_activity = time.monotonic()
+            is_empty = not self.sessions
+        session.cleanup()
+        return is_empty
+
+    def cleanup_idle_sessions(self, idle_timeout: float) -> bool:
+        now = time.monotonic()
+        with self.lock:
+            expired = [session_id for session_id, session in self.sessions.items()
+                       if now - session.last_activity >= idle_timeout]
+            sessions = [self.sessions.pop(session_id) for session_id in expired]
+            no_sessions = not self.sessions
+            should_stop = no_sessions and now - self.last_activity >= idle_timeout
+        for session in sessions:
+            session.cleanup()
+        return should_stop
 
     def cleanup(self) -> None:
         with self.lock:
@@ -236,6 +256,8 @@ class LocalAppBackend:
             self.sessions.clear()
         for session in sessions:
             session.cleanup()
+        if self.owns_storage_root:
+            shutil.rmtree(self.storage_root, ignore_errors=True)
 
     def _pool(self, session: Session, include_duplicates: bool = False,
               approved_color_fallback: bool = False) -> ImagePool:
@@ -249,7 +271,38 @@ class LocalAppBackend:
         return ImagePool(limits=limits, cache=session.cache, settings=settings,
                          include_duplicates=include_duplicates)
 
-    def choose_folder(self) -> dict:
+    @staticmethod
+    def _run_cancellable(command: list[str], cancellation: threading.Event,
+                         timeout: float | None = None) -> subprocess.CompletedProcess:
+        if cancellation.is_set():
+            raise BackendError("Operation was cancelled")
+        process = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        while True:
+            wait_time = 0.25 if deadline is None else min(0.25, max(0.01, deadline - time.monotonic()))
+            try:
+                stdout, stderr = process.communicate(timeout=wait_time)
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                cancelled = cancellation.is_set()
+                timed_out = deadline is not None and time.monotonic() >= deadline
+                if not cancelled and not timed_out:
+                    continue
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+                try:
+                    stdout, stderr = process.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    stdout, stderr = process.communicate()
+                if cancelled:
+                    raise BackendError("Operation was cancelled")
+                raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr)
+
+    def choose_folder(self, session: Session) -> dict:
         if sys.platform != "darwin":
             raise BackendError("Native folder selection is available only on macOS; enter a path manually")
         script = ('try\nPOSIX path of (choose folder with prompt "Choose a photo folder")\n'
@@ -257,8 +310,8 @@ class LocalAppBackend:
                   'if errorNumber is -128 then return ""\n'
                   'error message number errorNumber\nend try')
         try:
-            result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True,
-                                    text=True, timeout=300, check=False)
+            result = self._run_cancellable(["/usr/bin/osascript", "-e", script],
+                                           session.closed_event, timeout=300)
         except (OSError, subprocess.TimeoutExpired):
             raise BackendError("Native folder dialog is unavailable; enter a path manually")
         if result.returncode:
@@ -270,8 +323,8 @@ class LocalAppBackend:
         if sys.platform != "darwin":
             raise BackendError("Photos albums are available only on macOS")
         try:
-            result = subprocess.run(["/usr/bin/osascript", "-e", PHOTOS_ALBUM_CHOOSER],
-                                    capture_output=True, text=True, timeout=300, check=False)
+            result = self._run_cancellable(["/usr/bin/osascript", "-e", PHOTOS_ALBUM_CHOOSER],
+                                           session.closed_event, timeout=300)
         except (OSError, subprocess.TimeoutExpired):
             raise BackendError("Photos album selection is unavailable")
         if result.returncode:
@@ -289,11 +342,14 @@ class LocalAppBackend:
         return {"album": {"token": token, "name": name},
                 "max_items": min(MAX_PHOTOS_ALBUM_ITEMS, MAX_POOL_FILES)}
 
-    @staticmethod
-    def _photos_script(script: str, *arguments: str) -> str:
+    def _photos_script(self, script: str, *arguments: str,
+                       cancellation: threading.Event | None = None) -> str:
+        command = ["/usr/bin/osascript", "-e", script, *arguments]
         try:
-            result = subprocess.run(["/usr/bin/osascript", "-e", script, *arguments],
-                                    capture_output=True, text=True, check=False)
+            if cancellation is None:
+                result = subprocess.run(command, capture_output=True, text=True, check=False)
+            else:
+                result = self._run_cancellable(command, cancellation)
         except OSError as exc:
             raise BackendError(f"Photos automation is unavailable: {exc}")
         if result.returncode:
@@ -336,7 +392,8 @@ class LocalAppBackend:
         batch = session.root / "uploads" / ("photos-" + secrets.token_hex(12))
         keep = False
         try:
-            output = self._photos_script(PHOTOS_ALBUM_ITEMS, album_id)
+            output = self._photos_script(PHOTOS_ALBUM_ITEMS, album_id,
+                                         cancellation=job["cancellation"])
             asset_ids = output.splitlines() if output else []
             limit = min(MAX_PHOTOS_ALBUM_ITEMS, MAX_POOL_FILES)
             if len(asset_ids) > limit:
@@ -366,7 +423,8 @@ class LocalAppBackend:
                 destination.mkdir(mode=0o700)
                 try:
                     result = self._photos_script(PHOTOS_EXPORT_ITEM, asset_id, str(destination),
-                                                 str(MAX_UPLOAD_BYTES))
+                                                 str(MAX_UPLOAD_BYTES),
+                                                 cancellation=job["cancellation"])
                     files = [item for item in destination.iterdir()
                              if item.is_file() and not item.is_symlink()
                              and item.suffix.lower() not in (".mov", ".mp4", ".m4v")]
@@ -1300,6 +1358,20 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             token = self.headers.get("X-Session-Token")
         return self.backend.get_session(token)
 
+    def _schedule_shutdown_if_empty(self) -> None:
+        server = self.server
+        backend = self.backend
+
+        def shutdown_if_empty() -> None:
+            with backend.lock:
+                if backend.sessions:
+                    return
+            server.shutdown()
+
+        timer = threading.Timer(1, shutdown_if_empty)
+        timer.daemon = True
+        timer.start()
+
     def do_POST(self) -> None:
         try:
             if not self._host_origin_ok():
@@ -1311,11 +1383,23 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 session_id, result = self.backend.create_session()
                 self._json(201, result)
                 return
+            if path == "/api/session/close":
+                payload = self._read_json()
+                session_id = payload.get("session_id")
+                token = payload.get("token")
+                if not isinstance(session_id, str) or not isinstance(token, str):
+                    raise BackendError("Session id and token are required")
+                if self.backend.delete_session(session_id, token):
+                    self._json(200, {"status": "deleted"})
+                    self._schedule_shutdown_if_empty()
+                else:
+                    self._json(200, {"status": "deleted"})
+                return
             session_id, session = self._session()
             if path == "/api/choose-folder":
                 if self._read_json():
                     raise BackendError("Folder dialog does not accept parameters")
-                self._json(200, self.backend.choose_folder())
+                self._json(200, self.backend.choose_folder(session))
             elif path == "/api/choose-photos-album":
                 if self._read_json():
                     raise BackendError("Photos album selection does not accept parameters")
@@ -1378,7 +1462,9 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 self._json(200, {"status": "ok", "loopback": True})
                 return
             session_id, session = self._session()
-            if path.startswith("/api/status/"):
+            if path == "/api/heartbeat":
+                self._json(200, {"status": "ok"})
+            elif path.startswith("/api/status/"):
                 job_id = path.rsplit("/", 1)[1]
                 self._json(200, self.backend.status(session, job_id))
             elif path.startswith("/api/thumbnail/"):
@@ -1423,12 +1509,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                     raise BackendError("Session is unknown or stale")
                 if session_id != session_id_for_request:
                     raise BackendError("Session token cannot delete another session")
-                stored = session
-                with self.backend.lock:
-                    stored = self.backend.sessions.pop(session_id, None)
-                if stored is None:
-                    raise BackendError("Session is unknown or stale")
-                stored.cleanup()
+                self.backend.delete_session(session_id, session.token)
                 self._json(200, {"status": "deleted"})
             else:
                 self._json(404, {"error": "Endpoint not found", "type": "NotFound"})
@@ -1450,11 +1531,33 @@ def create_server(host: str = "127.0.0.1", port: int = 0,
 def run_server(host: str = "127.0.0.1", port: int = 8765,
                storage_root: str | Path | None = None) -> None:
     server, backend = create_server(host, port, storage_root)
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
+
+    watcher_stop = threading.Event()
+    parent_pid = os.getppid()
+
+    def stop_when_idle() -> None:
+        while not watcher_stop.wait(IDLE_CHECK_INTERVAL_SECONDS):
+            if os.getppid() != parent_pid:
+                server.shutdown()
+                return
+            if backend.cleanup_idle_sessions(IDLE_TIMEOUT_SECONDS):
+                server.shutdown()
+                return
+
+    idle_watcher = threading.Thread(target=stop_when_idle, daemon=True)
+    idle_watcher.start()
     try:
         server.serve_forever()
     finally:
+        watcher_stop.set()
         server.server_close()
         backend.cleanup()
+        idle_watcher.join(timeout=1)
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 __all__ = [

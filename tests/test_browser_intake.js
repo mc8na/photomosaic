@@ -42,11 +42,15 @@ function setup() {
     timers.set(timerId, { callback, delay });
     return timerId;
   };
+  const windowHandlers = {};
   const document = { getElementById(id) {
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id);
-  } };
-  const context = vm.createContext({ document, Event: class { constructor(type) { this.type = type; } },
+  }, addEventListener(type, handler) { (this.handlers[type] ||= []).push(handler); },
+  handlers: {} };
+  const window = { addEventListener(type, handler) { (windowHandlers[type] ||= []).push(handler); } };
+  const context = vm.createContext({ document, window, navigator: { sendBeacon: () => true }, Blob,
+    setInterval: () => 0, Event: class { constructor(type) { this.type = type; } },
     Map, Set, Promise, Uint8Array, Number, String, Math, setTimeout: setTimer,
     clearTimeout: (timerId) => timers.delete(timerId),
     IntersectionObserver: class {
@@ -69,6 +73,7 @@ function setup() {
   `, context);
   context.globalPost = async () => ({});
   return { elements, context, element: (id) => document.getElementById(id),
+    windowHandlers,
     evaluate: (code) => vm.runInContext(code, context),
     timer: (timerId) => timers.get(timerId),
     fireTimer: (timerId) => {
@@ -77,6 +82,19 @@ function setup() {
       timer?.callback();
     } };
 }
+
+test("pagehide sends a close beacon for the current private session", () => {
+  const app = setup();
+  const calls = [];
+  app.evaluate('state.session = { session_id: "session-id", token: "session-token" }');
+  app.context.navigator.sendBeacon = (url, body) => { calls.push({ url, body }); return true; };
+  app.windowHandlers.pagehide[0]({ persisted: false });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/session/close");
+  return calls[0].body.text().then((text) => {
+    assert.deepEqual(JSON.parse(text), { session_id: "session-id", token: "session-token" });
+  });
+});
 
 function item(file, isFile = true) {
   return { kind: "file", webkitGetAsEntry: () => ({ isFile }), getAsFile: () => file };

@@ -52,16 +52,25 @@ terminal:
 ```
 
 The launcher starts the loopback-only browser app using `.venv`, opens the
-default browser at `http://127.0.0.1:8765/`, and keeps the server attached to
-its Terminal window. Close the Terminal window or press Ctrl-C there to stop
-the server. To use another port, set `PHOTOMOSAIC_PORT` before launching. The
-launcher chooses another available port if the requested one is already in use
-and prints the actual address in Terminal. Close older app tabs or servers if
-they report an unavailable endpoint. The launcher does not create an
 environment or install packages; complete Setup
-first. Alternatively, start the app directly with
+default browser at `http://127.0.0.1:8765/`. Closing an app tab ends its private
+session; closing the last app tab stops the server and removes its temporary
+data. If the browser misses the close notification, a five-minute inactivity
+timeout provides a fallback. Quitting the browser or pressing Ctrl-C in
+Terminal also stops the server. To use another port, set `PHOTOMOSAIC_PORT`
+before launching. The launcher chooses another available port if the requested
+one is already in use and prints the actual address in Terminal. Close older
+app tabs or servers if they report an unavailable endpoint. The launcher does
+not create an environment or install packages; complete Setup first.
+Alternatively, start the app directly with
 `python -m photomosaic serve --host 127.0.0.1 --port 8765` from the activated
 environment.
+
+The Desktop `Photo Mosaic.command` shortcut starts the launcher in the
+background and attempts to close its own single-tab Terminal window. macOS may
+ask for permission to control Terminal. Other Terminal windows and windows with
+multiple tabs are left alone. If startup fails, an alert gives the path to a
+temporary log file.
 
 ## Test
 
@@ -222,8 +231,10 @@ The app uses a 100 MB per-file limit, an 8 GiB private session-storage limit,
 and a 20 billion-pixel cumulative analysis budget, plus a 250 million-pixel
 per-file decode limit. Oversized workloads are reported as resource-limit
 failures rather than silently imported. During an active Photos export, cancellation and session cleanup wait
-for the current item to finish. Session copies are removed when the session
-ends; an abrupt process or system termination may leave temporary files.
+for the current item to finish or be cancelled. Session copies are removed when
+the session ends, including on tab close or after the five-minute idle timeout.
+Forced process or system termination can prevent cleanup and may leave
+temporary files.
 
 Alternatively, select individual files in the browser upload control or drop
 them onto the drop target, then choose **Upload and import**. Dropping folders

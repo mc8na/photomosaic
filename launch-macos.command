@@ -27,7 +27,18 @@ URL="http://127.0.0.1:${PORT}/"
 
 "$PYTHON" -m photomosaic serve --host 127.0.0.1 --port "$PORT" &
 SERVER_PID=$!
-trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT INT TERM
+OPEN_PID=
+cleanup() {
+    if [ -n "$OPEN_PID" ]; then
+        kill "$OPEN_PID" 2>/dev/null || true
+        wait "$OPEN_PID" 2>/dev/null || true
+    fi
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if ! curl --silent --show-error --output /dev/null --retry 30 \
     --retry-connrefused --retry-delay 0 --retry-max-time 10 "$URL" 2>/dev/null; then
@@ -41,5 +52,20 @@ if ! kill -0 "$SERVER_PID" 2>/dev/null; then
 fi
 
 printf 'Photomosaic is running at %s\n' "$URL"
-open "$URL"
-wait "$SERVER_PID"
+open -W "$URL" &
+OPEN_PID=$!
+while kill -0 "$SERVER_PID" 2>/dev/null && kill -0 "$OPEN_PID" 2>/dev/null; do
+    sleep 1
+done
+
+if kill -0 "$OPEN_PID" 2>/dev/null; then
+    kill "$OPEN_PID" 2>/dev/null || true
+    wait "$OPEN_PID" 2>/dev/null || true
+else
+    wait "$OPEN_PID" 2>/dev/null || true
+fi
+OPEN_PID=
+
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    wait "$SERVER_PID"
+fi
