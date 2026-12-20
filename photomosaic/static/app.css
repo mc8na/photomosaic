@@ -88,11 +88,11 @@ h1 em { color: var(--coral); font-weight: 400; }
 .stage-copy { max-width: 440px; justify-self: end; margin: 8px 0 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
 .intake-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .intake-route { min-width: 0; min-height: 218px; padding: 18px; border: 1px solid var(--line); background: rgba(255,255,255,.82); transition: border-color .15s ease, background-color .15s ease; }
-.intake-route.selected { border-color: var(--coral); background: var(--white); box-shadow: inset 0 0 0 1px var(--coral); }
+.intake-route.selected { border-color: var(--green); background: var(--white); box-shadow: inset 0 0 0 1px var(--green); }
 .route-head { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
 .route-head h3, .inventory-title h3, .subhead h3 { margin: 0; font: 600 16px/1.25 "Avenir Next", Avenir, sans-serif; letter-spacing: 0; }
 label { display: block; margin-bottom: 7px; font-size: 12px; font-weight: 700; }
-input[type="text"], input[type="number"], select, input[type="file"] {
+input[type="text"], input[type="search"], input[type="number"], select, input[type="file"] {
   width: 100%; min-height: 41px; padding: 9px 11px; border: 1px solid #aebcb5; border-radius: 2px; background: var(--white); color: var(--ink); font-size: 13px;
 }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
@@ -145,9 +145,17 @@ progress::-moz-progress-bar { background: var(--blue); }
 .subhead { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 .count { color: var(--coral); font: 18px Georgia, serif; }
 .small-copy { margin: 8px 0 14px; }
-.candidate-list { border-top: 1px solid var(--line); }
-.candidate-row { display: grid; grid-template-columns: 18px minmax(0,1fr) auto; gap: 10px; align-items: center; min-height: 48px; border-bottom: 1px solid #dfe5e1; font-size: 12px; }
+.candidate-search { margin: 12px 0; }
+.candidate-search input { margin-top: 6px; }
+.selected-candidates { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.selected-candidate { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; gap: 7px; padding: 5px 8px; border: 1px solid #a9c5b6; background: var(--soft-green); color: var(--green-dark); font-size: 11px; }
+.selected-candidate > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.candidate-remove { flex: 0 0 auto; padding: 2px 0; border: 0; background: transparent; color: var(--green-dark); font-size: 10px; font-weight: 700; text-decoration: underline; cursor: pointer; }
+.candidate-list { max-height: 720px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.candidate-row { display: grid; grid-template-columns: 18px 48px minmax(0,1fr) auto; gap: 9px; align-items: center; min-height: 64px; margin: 0; border-bottom: 1px solid #dfe5e1; font-size: 12px; }
 .candidate-row input { width: 16px; height: 16px; margin: 0; }
+.candidate-thumbnail { display: block; width: 48px; height: 48px; object-fit: cover; background: var(--soft-green); border: 1px solid var(--line); }
+.candidate-thumbnail.thumbnail-error { background: var(--soft-red); }
 .candidate-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }
 .candidate-dimensions { color: var(--muted); font-size: 10px; }
 .empty-state { padding: 14px 0; color: var(--muted); font-size: 12px; }

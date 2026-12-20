@@ -105,8 +105,12 @@
       <div class="compare-layout">
         <div class="candidate-picker">
           <div class="subhead"><h3>Target candidates</h3><span id="candidateCount" class="count">0 / 3</span></div>
-          <p class="small-copy">No targets are fitted automatically. Replace selections and compare again whenever you like.</p>
-          <div id="candidateList" class="candidate-list"><p class="empty-state">Import a pool to choose candidates.</p></div>
+          <label class="candidate-search" for="candidateSearch">
+            Search by filename
+            <input id="candidateSearch" type="search" autocomplete="off" placeholder="Filter tile pool">
+          </label>
+          <div id="selectedCandidateTray" class="selected-candidates" aria-live="polite" hidden></div>
+          <div id="candidateList" class="candidate-list" role="list" aria-label="Target candidate photos" tabindex="0"><p class="empty-state">Build a tile pool to choose target candidates.</p></div>
         </div>
 
         <fieldset class="settings-panel" id="settingsPanel" disabled>
@@ -187,6 +191,7 @@
         <button id="makePreview" class="button dark" type="button" disabled>Build private preview</button>
       </div>
       <p id="proofHint" class="field-note" role="status" aria-live="polite">Compare targets to choose a final target and build a preview.</p>
+      <p class="small-copy">The preview is reduced-resolution for review; the final PNG uses the same assignment at the selected print dimensions and DPI.</p>
       <div id="previewProgress" class="progress-block" hidden>
         <div class="progress-label"><strong>Building preview</strong><span id="previewProgressText">Validating sources and rendering a review image</span></div>
         <progress max="1" value="0.45">45%</progress>

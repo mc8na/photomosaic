@@ -10,6 +10,10 @@ const state = {
   uploadNames: new Map(),
   inventory: [],
   selectedCandidates: [],
+  thumbnailUrls: new Map(),
+  thumbnailRequests: new Map(),
+  thumbnailObserver: null,
+  thumbnailGeneration: 0,
   comparison: null,
   comparisonJobId: null,
   finalTargetId: "",
@@ -254,7 +258,66 @@ function recordById(id) {
   return state.inventory.find((item) => item.id === id);
 }
 
+function clearCandidateThumbnails() {
+  state.thumbnailGeneration += 1;
+  state.thumbnailObserver?.disconnect();
+  state.thumbnailObserver = null;
+  state.thumbnailRequests.clear();
+  state.thumbnailUrls.forEach((url) => URL.revokeObjectURL(url));
+  state.thumbnailUrls.clear();
+}
+
+function filterCandidates(candidates, query) {
+  const normalized = String(query || "").trim().toLocaleLowerCase();
+  return normalized
+    ? candidates.filter((item) => recordName(item).toLocaleLowerCase().includes(normalized))
+    : candidates;
+}
+
+function loadCandidateThumbnail(image, item) {
+  const cached = state.thumbnailUrls.get(item.id);
+  if (cached) {
+    image.src = cached;
+    return;
+  }
+  let pending = state.thumbnailRequests.get(item.id);
+  if (!pending) {
+    const generation = state.thumbnailGeneration;
+    pending = request(`/api/thumbnail/${encodeURIComponent(item.id)}`, { method: "GET" })
+      .then((blob) => {
+        if (generation !== state.thumbnailGeneration) return null;
+        const url = URL.createObjectURL(blob);
+        state.thumbnailUrls.set(item.id, url);
+        return url;
+      })
+      .catch(() => null)
+      .finally(() => state.thumbnailRequests.delete(item.id));
+    state.thumbnailRequests.set(item.id, pending);
+  }
+  pending.then((url) => {
+    if (image.isConnected === false) return;
+    if (url) image.src = url;
+    else {
+      image.classList.add("thumbnail-error");
+      image.alt = "Thumbnail unavailable";
+    }
+  });
+}
+
+function loadVisibleCandidateThumbnails() {
+  if (typeof IntersectionObserver !== "undefined") return;
+  const list = byId("candidateList");
+  const bounds = list.getBoundingClientRect();
+  list.querySelectorAll("img[data-source-id]:not([src])").forEach((image) => {
+    const imageBounds = image.getBoundingClientRect();
+    if (imageBounds.bottom < bounds.top - 80 || imageBounds.top > bounds.bottom + 80) return;
+    const item = recordById(image.dataset.sourceId);
+    if (item) loadCandidateThumbnail(image, item);
+  });
+}
+
 function renderInventory() {
+  clearCandidateThumbnails();
   const inventory = byId("inventory");
   inventory.replaceChildren();
   const summary = byId("poolSummary");
@@ -309,16 +372,65 @@ function renderInventory() {
 function renderCandidatePicker() {
   const list = byId("candidateList");
   list.replaceChildren();
+  state.thumbnailObserver?.disconnect();
+  state.thumbnailObserver = null;
   const eligible = state.inventory.filter((item) => item.success && item.included && item.id);
-  byId("candidateCount").textContent = `${state.selectedCandidates.length} / 3`;
+  const filtered = filterCandidates(eligible, byId("candidateSearch").value);
+  byId("candidateCount").textContent = `${state.selectedCandidates.length} / 3 selected`;
+  const tray = byId("selectedCandidateTray");
+  tray.replaceChildren();
+  state.selectedCandidates.forEach((id) => {
+    const item = recordById(id);
+    if (!item) return;
+    const selected = document.createElement("span");
+    selected.className = "selected-candidate";
+    const name = document.createElement("span");
+    name.textContent = recordName(item);
+    name.title = recordName(item);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "candidate-remove";
+    remove.textContent = "Remove";
+    remove.setAttribute("aria-label", `Remove ${recordName(item)} from target candidates`);
+    remove.addEventListener("click", () => {
+      state.selectedCandidates = state.selectedCandidates.filter((candidateId) => candidateId !== id);
+      invalidateLocalState("candidate selection changed");
+      renderCandidatePicker();
+      updateDimensionReadout();
+    });
+    selected.append(name, remove);
+    tray.append(selected);
+  });
+  tray.hidden = state.selectedCandidates.length === 0;
   if (!eligible.length) {
-    list.innerHTML = '<p class="empty-state">Import usable photographs to choose candidates.</p>';
+    list.innerHTML = '<p class="empty-state">Build a tile pool to choose target candidates.</p>';
+    byId("candidateSearch").disabled = true;
     setDisabled("runComparison", true, "Import usable photographs before comparing targets.");
     return;
   }
-  eligible.forEach((item) => {
+  byId("candidateSearch").disabled = false;
+  if (!filtered.length) {
+    list.innerHTML = '<p class="empty-state">No filenames match this search.</p>';
+    setDisabled("runComparison", state.selectedCandidates.length < 1,
+      "Select at least one target candidate to compare.");
+    return;
+  }
+  const eligibleById = new Map(eligible.map((item) => [item.id, item]));
+  if (typeof IntersectionObserver !== "undefined") {
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        observer.unobserve(entry.target);
+        const item = eligibleById.get(entry.target.dataset.sourceId);
+        if (item) loadCandidateThumbnail(entry.target, item);
+      });
+    }, { root: list, rootMargin: "80px 0px" });
+    state.thumbnailObserver = observer;
+  }
+  filtered.forEach((item, index) => {
     const label = document.createElement("label");
     label.className = "candidate-row";
+    label.setAttribute("role", "listitem");
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.value = item.id;
@@ -339,15 +451,26 @@ function renderCandidatePicker() {
         .find((candidate) => candidate.value === item.id)?.focus();
       updateDimensionReadout();
     });
+    const thumbnail = document.createElement("img");
+    thumbnail.className = "candidate-thumbnail";
+    thumbnail.alt = "";
+    thumbnail.width = 48;
+    thumbnail.height = 48;
+    thumbnail.loading = "lazy";
+    thumbnail.decoding = "async";
+    thumbnail.dataset.sourceId = item.id;
     const name = document.createElement("span");
     name.className = "candidate-name";
     name.textContent = recordName(item);
     const dimensions = document.createElement("span");
     dimensions.className = "candidate-dimensions";
     dimensions.textContent = item.size ? `${item.size[0]} x ${item.size[1]}` : "image";
-    label.append(checkbox, name, dimensions);
+    label.append(checkbox, thumbnail, name, dimensions);
     list.append(label);
+    if (state.thumbnailObserver) state.thumbnailObserver.observe(thumbnail);
+    else if (index < 12) loadCandidateThumbnail(thumbnail, item);
   });
+  if (!state.thumbnailObserver) loadVisibleCandidateThumbnails();
   setDisabled("runComparison", state.selectedCandidates.length < 1,
     "Select at least one target candidate to compare.");
 }
@@ -861,6 +984,8 @@ async function buildSelectedPool() {
 }
 
 function bindEvents() {
+  byId("candidateSearch").addEventListener("input", renderCandidatePicker);
+  byId("candidateList").addEventListener("scroll", loadVisibleCandidateThumbnails, { passive: true });
   byId("browsePhotos").addEventListener("click", async () => {
     const session = state.session;
     if (!session) return;

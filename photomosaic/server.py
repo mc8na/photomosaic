@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
 import hashlib
+from io import BytesIO
 import json
 import mimetypes
 import multiprocessing
@@ -20,6 +21,8 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
+
+from PIL import Image
 
 from .assignment import (AssignmentSettings, build_preview_data,
                          build_preview_data_from_items, source_from_pool_item,
@@ -880,6 +883,17 @@ class LocalAppBackend:
                 "stage": job.get("stage"), "result": job["result"],
                 "error": job["error"]}
 
+    def candidate_thumbnail(self, session: Session, source_id: str) -> bytes:
+        if session.pool is None:
+            raise BackendError("Import a tile pool before requesting thumbnails")
+        item = next((candidate for candidate in session.pool.usable
+                     if source_item_id(candidate) == source_id), None)
+        if item is None or item.thumbnail is None:
+            raise BackendError("Thumbnail is unavailable for this pool source")
+        output = BytesIO()
+        Image.fromarray(item.thumbnail).save(output, format="PNG")
+        return output.getvalue()
+
     def cancel(self, session: Session, job_id: str) -> dict:
         if job_id == "import":
             if session.import_job is None:
@@ -1367,6 +1381,16 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/status/"):
                 job_id = path.rsplit("/", 1)[1]
                 self._json(200, self.backend.status(session, job_id))
+            elif path.startswith("/api/thumbnail/"):
+                source_id = path.rsplit("/", 1)[1]
+                data = self.backend.candidate_thumbnail(session, source_id)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
             elif path.startswith("/api/download/"):
                 result_id = path.rsplit("/", 1)[1]
                 file_path, content_type = self.backend.publish_preview_download(session, result_id)

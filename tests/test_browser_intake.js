@@ -126,6 +126,15 @@ test("all source choices are visible and manual folder entry is removed", async 
   assert.doesNotMatch(html, /id="folderPath"|id="scanFolder"|id="importPhotos"|id="uploadAndImport"/);
 });
 
+test("candidate filename search is case-insensitive and matches substrings", () => {
+  const app = setup();
+  const matches = app.evaluate(`filterCandidates([
+    {display_name: "Beach-Day.JPG"},
+    {display_name: "city-night.png"},
+  ], "BEACH").map(recordName).join(",")`);
+  assert.equal(matches, "Beach-Day.JPG");
+});
+
 test("drop accepts individual files and rejects directories and unverifiable items", async () => {
   const app = setup();
   const file = { name: "one.jpg", size: 3 };

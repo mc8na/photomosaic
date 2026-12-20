@@ -498,6 +498,31 @@ class T8HTTPTests(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertIn("Symlinks", symlink_result["error"])
 
+    def test_candidate_thumbnail_requires_session_and_active_pool_member(self):
+        session = self.create_session()
+        token = session["token"]
+        with tempfile.TemporaryDirectory() as directory:
+            photo = Path(directory) / "photo.png"
+            Image.new("RGB", (32, 24), (40, 60, 80)).save(photo)
+            status, _ = self.request("POST", "/api/authorize-folder",
+                                     {"folder": directory}, token)
+            self.assertEqual(status, 200)
+            status, imported = self.import_pool(token, {"paths": [str(photo)]})
+            self.assertEqual(status, 200)
+            source_id = imported["result"]["inventory"][0]["id"]
+
+            status, unauthorized = self.request("GET", f"/api/thumbnail/{source_id}")
+            self.assertEqual(status, 400)
+            self.assertIn("Session token", unauthorized["error"])
+
+            status, thumbnail = self.request("GET", f"/api/thumbnail/{source_id}", token=token)
+            self.assertEqual(status, 200)
+            self.assertTrue(thumbnail.startswith(b"\x89PNG\r\n\x1a\n"))
+
+            status, missing = self.request("GET", "/api/thumbnail/not-in-this-pool", token=token)
+            self.assertEqual(status, 400)
+            self.assertIn("unavailable", missing["error"])
+
     def test_import_status_preserves_individual_file_errors(self):
         session = self.create_session()
         token = session["token"]
