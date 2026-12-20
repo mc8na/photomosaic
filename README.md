@@ -19,8 +19,46 @@ Create an isolated environment and install the declared dependencies:
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip setuptools
-python -m pip install -e .
+python -m pip install --only-binary=:all: -e .
 ```
+
+This setup does not require administrator privileges and does not run Homebrew,
+install operating-system packages, or modify system Python. The project pins
+Pillow, pillow-heif, NumPy, SciPy, and PyPNG. Package installation needs access
+to package indexes unless all wheels are already cached. The install command
+requires binary wheels for external dependencies; if a compatible wheel is
+unavailable, setup fails instead of source-building a dependency that may need
+native libraries.
+The supported release setup is Python 3.11 through 3.13 on macOS. Other local
+platforms may work but have not been release-verified.
+
+### HEIC and HEIF
+
+HEIC/HEIF decoding is provided by the pinned `pillow-heif` Python package and
+its available codec build. No separate system codec is installed by the
+launcher. Support depends on the wheel available for the machine and the
+specific container, image, and metadata features in a file; not every HEIF
+variant is guaranteed. If a file's decoder or color metadata is unsupported,
+the app reports an import error or asks for explicit color-fallback approval.
+It does not silently install codecs or reinterpret unsupported metadata.
+
+### macOS launch
+
+After setup, double-click `launch-macos.command` in Finder, or run it from a
+terminal:
+
+```sh
+./launch-macos.command
+```
+
+The launcher starts the loopback-only browser app using `.venv`, opens the
+default browser at `http://127.0.0.1:8765/`, and keeps the server attached to
+its Terminal window. Close the Terminal window or press Ctrl-C there to stop
+the server. To use another port, set `PHOTOMOSAIC_PORT` before launching. The
+launcher does not create an environment or install packages; complete Setup
+first. Alternatively, start the app directly with
+`python -m photomosaic serve --host 127.0.0.1 --port 8765` from the activated
+environment.
 
 ## Test
 
@@ -113,8 +151,7 @@ the requested DPI (DPI is recovered to nearest rendered pixels per meter).
 Rendering enforces the T3 40,000-pixel side and 400 MP limits, configurable
 strip-memory limits, destination disk space checks, source-file protection,
 cancellation cleanup, temporary validation, and collision-safe publication.
-An existing destination is never replaced unless `replace=True` and the caller
-supplies or rechecks an approved `DestinationSnapshot`.
+An existing destination is never replaced; `replace=True` is refused.
 
 Benchmark methodology and measured 12 MP results are in
 `docs/T6_BENCHMARK.md`. The 400 MP limit has not been exercised by a benchmark.
@@ -127,8 +164,8 @@ Start the loopback-only HTTP backend with:
 python -m photomosaic serve --host 127.0.0.1 --port 8765
 ```
 
-Open `http://127.0.0.1:8765/` in a browser on the same Mac. The app binds only
-to loopback; no launcher or macOS shortcut is included in this checkpoint.
+Open `http://127.0.0.1:8765/` in a browser on the same Mac when starting it
+directly. The app binds only to loopback and is not a remote service.
 
 The server requires an exact loopback `Host`, matching loopback `Origin`, and a
 per-session bearer token or `X-Session-Token`. The browser holds its token in
@@ -154,7 +191,51 @@ Imports, comparisons, previews, and renders expose status and cancellation.
 Changing pool, candidate, or comparison settings invalidates prior comparison
 and preview state. Session files and cache data are private; use **End private
 session** to delete them. `replace=True` is refused and existing output files
-are never overwritten.
+are never overwritten. The local process can read only a folder the user
+explicitly authorizes in the app, or files explicitly selected for upload; it
+does not transmit images to a remote service. Imported source files are read in
+place and are not modified. Private normalized data and job artifacts are
+stored in the local session and removed when the session is ended. Do not use a
+shared or untrusted machine for sensitive images.
+
+### Scores, output limits, and resources
+
+Candidates are compared only when explicitly selected (one to three), against
+the same eligible tile pool and settings. The 0-100 relative match score is a
+bounded comparison aid, not a percent-fidelity estimate, probability, or print
+quality guarantee. The exact mean assignment error and RMSE are the more direct
+metrics; candidates are ordered by exact mean assignment error. RMSE 20.0 is a
+provisional advisory warning boundary, inclusive at 20.0. It has not been
+calibrated against real-photo visual assessments and must not be presented as
+empirically calibrated. A warning does not reject a candidate.
+
+Output is limited to 40,000 pixels on either side and 400 million pixels in
+total. Outputs above 200 million pixels require resource review. These are
+enforced upper bounds, not evidence that the maximum will render on a given
+machine. The largest release smoke test is 12 MP; the 400 MP limit has not been
+exercised. Check free space on the output volume, allow for temporary PNG and
+validation data, and expect memory and runtime to vary with image dimensions,
+pool size, cell count, and native image libraries. Estimates are guidance, not
+guarantees. A large photo pool does not imply a large number of mosaic cells:
+each source can be used at most once, so a complex target may look coarse at
+normal viewing distance. Inspect the preview before rendering. PNG size depends
+on image content.
+
+### Troubleshooting
+
+- `No module named ...`: activate `.venv` and rerun
+  `python -m pip install --only-binary=:all: -e .`.
+- HEIC/HEIF import fails: confirm setup completed and check the reported codec
+	or metadata error. The launcher will not install a system codec; unsupported
+	variants need an explicitly approved conversion or color fallback.
+- Port 8765 is already in use: stop the other local server or set
+	`PHOTOMOSAIC_PORT` to an unused port before launching.
+- Output or resource check fails: choose a smaller output, reduce the cell
+	count, free disk space on the destination volume, or use a machine with more
+	available memory. Do not treat the configured maximum as a recommended size.
+- Comparison or rendering is cancelled: the partial comparison is not a
+	completed ranking, and cancelled output is not published. Start a new
+	comparison or render after reviewing the settings.
 
 ## T2 image pool and private cache
 
