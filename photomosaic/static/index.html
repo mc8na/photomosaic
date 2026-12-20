@@ -36,7 +36,10 @@
       <a href="#output"><span>04</span> Print</a>
     </nav>
 
-    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <div id="notice" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden>
+      <span id="noticeMessage" class="notice-message"></span>
+      <button id="dismissNotice" class="notice-dismiss" type="button" aria-label="Dismiss notification">Dismiss</button>
+    </div>
 
     <section id="collection" class="stage" aria-labelledby="collectionTitle">
       <div class="stage-heading">
@@ -107,7 +110,7 @@
           <div class="subhead"><h3>Target candidates</h3><span id="candidateCount" class="count">0 / 3</span></div>
           <label class="candidate-search" for="candidateSearch">
             Search by filename
-            <input id="candidateSearch" type="search" autocomplete="off" placeholder="Filter tile pool">
+            <input id="candidateSearch" type="search" autocomplete="off" placeholder="Filter tile pool" disabled>
           </label>
           <div id="selectedCandidateTray" class="selected-candidates" aria-live="polite" hidden></div>
           <div id="candidateList" class="candidate-list" role="list" aria-label="Target candidate photos" tabindex="0"><p class="empty-state">Build a tile pool to choose target candidates.</p></div>

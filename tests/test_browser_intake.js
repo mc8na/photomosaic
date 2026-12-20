@@ -9,6 +9,7 @@ const vm = require("node:vm");
 class Element {
   constructor() {
     this.handlers = {};
+    this.children = [];
     this.files = [];
     this.value = "";
     this.textContent = "";
@@ -20,6 +21,8 @@ class Element {
     this.classList = { add() {}, remove() {}, toggle() {} };
   }
   setAttribute(name, value) { this.attributes[name] = value; }
+  replaceChildren(...children) { this.children = children; }
+  append(...children) { this.children.push(...children); }
   addEventListener(type, handler) { (this.handlers[type] ||= []).push(handler); }
   async emit(type, extra = {}) {
     for (const handler of this.handlers[type] || []) {
@@ -32,12 +35,26 @@ class Element {
 
 function setup() {
   const elements = new Map();
+  const timers = new Map();
+  let nextTimerId = 1;
+  const setTimer = (callback, delay) => {
+    const timerId = nextTimerId++;
+    timers.set(timerId, { callback, delay });
+    return timerId;
+  };
   const document = { getElementById(id) {
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id);
   } };
   const context = vm.createContext({ document, Event: class { constructor(type) { this.type = type; } },
-    Map, Set, Promise, Uint8Array, Number, String, Math, setTimeout, clearTimeout });
+    Map, Set, Promise, Uint8Array, Number, String, Math, setTimeout: setTimer,
+    clearTimeout: (timerId) => timers.delete(timerId),
+    IntersectionObserver: class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } });
+  document.createElement = () => new Element();
   const source = fs.readFileSync(path.join(__dirname, "../photomosaic/static/app.js"), "utf8");
   vm.runInContext(source.split("\nbindEvents();")[0], context);
   vm.runInContext(`
@@ -52,7 +69,13 @@ function setup() {
   `, context);
   context.globalPost = async () => ({});
   return { elements, context, element: (id) => document.getElementById(id),
-    evaluate: (code) => vm.runInContext(code, context) };
+    evaluate: (code) => vm.runInContext(code, context),
+    timer: (timerId) => timers.get(timerId),
+    fireTimer: (timerId) => {
+      const timer = timers.get(timerId);
+      timers.delete(timerId);
+      timer?.callback();
+    } };
 }
 
 function item(file, isFile = true) {
@@ -82,7 +105,7 @@ test("Photos album selection needs consent and imports only the selected token",
   assert.equal(calls[1].url, "/api/import-photos-album");
   assert.equal(calls[1].payload.album_token, "album-token");
   assert.equal(calls[1].payload.copy_consent, true);
-  assert.match(app.element("notice").textContent, /1 usable/);
+  assert.match(app.element("noticeMessage").textContent, /1 usable/);
   app.context.globalPost = async () => ({ album: null });
   await app.element("browsePhotos").emit("click");
   assert.equal(app.evaluate("state.photosAlbum.name"), "Trip");
@@ -112,7 +135,7 @@ test("one Build action imports the folder selected through the picker", async ()
   assert.equal(app.context.importPayload.include_duplicates, true);
   app.context.globalPost = async () => { throw new Error("Dialog unavailable"); };
   await app.element("browseFolder").emit("click");
-  assert.match(app.element("notice").textContent, /Dialog unavailable/);
+  assert.match(app.element("noticeMessage").textContent, /Dialog unavailable/);
 });
 
 test("all source choices are visible and manual folder entry is removed", async () => {
@@ -135,6 +158,18 @@ test("candidate filename search is case-insensitive and matches substrings", () 
   assert.equal(matches, "Beach-Day.JPG");
 });
 
+test("candidate search stays disabled until the pool has eligible photos", () => {
+  const app = setup();
+  const html = fs.readFileSync(path.join(__dirname, "../photomosaic/static/index.html"), "utf8");
+  assert.match(html, /id="candidateSearch"[^>]*disabled/);
+  app.evaluate("renderCandidatePicker()");
+  assert.equal(app.element("candidateSearch").disabled, true);
+  app.evaluate(`state.inventory = [{
+    id: "photo-1", display_name: "photo.png", success: true, included: true, size: [32, 24]
+  }]; renderCandidatePicker()`);
+  assert.equal(app.element("candidateSearch").disabled, false);
+});
+
 test("drop accepts individual files and rejects directories and unverifiable items", async () => {
   const app = setup();
   const file = { name: "one.jpg", size: 3 };
@@ -144,12 +179,12 @@ test("drop accepts individual files and rejects directories and unverifiable ite
   assert.match(app.element("uploadSelection").textContent, /Drop or choose to replace/);
   assert.equal(app.element("buildPool").disabled, false);
   await drop([item(file), item(null, false)]);
-  assert.match(app.element("notice").textContent, /Folders cannot/);
+  assert.match(app.element("noticeMessage").textContent, /Folders cannot/);
   assert.equal(app.evaluate("state.selectedFiles[0].name"), "one.jpg");
   await drop([{ kind: "file" }]);
-  assert.match(app.element("notice").textContent, /Cannot verify/);
+  assert.match(app.element("noticeMessage").textContent, /Cannot verify/);
   await drop([item(null)]);
-  assert.match(app.element("notice").textContent, /Could not read/);
+  assert.match(app.element("noticeMessage").textContent, /Could not read/);
   await app.element("dropTarget").emit("click");
   assert.equal(app.element("fileInput").clicked, true);
 });
@@ -179,11 +214,32 @@ test("dropped and selected files share limits, duplicate settings and per-file e
   uploads = [];
   await app.element("buildPool").emit("click");
   assert.equal(uploads.length, 0);
-  assert.match(app.element("notice").textContent, /no more than 1,500/);
+  assert.match(app.element("noticeMessage").textContent, /no more than 1,500/);
   app.element("fileInput").files = Array.from({ length: 1501 }, () => good);
   await app.element("fileInput").emit("change");
   uploads = [];
   await app.element("buildPool").emit("click");
   assert.equal(uploads.length, 0);
-  assert.match(app.element("notice").textContent, /no more than 1,500/);
+  assert.match(app.element("noticeMessage").textContent, /no more than 1,500/);
+});
+
+test("notices auto-dismiss by type and can be dismissed early", async () => {
+  const app = setup();
+  app.evaluate('showNotice("Imported", "success")');
+  let timerId = app.evaluate("state.noticeTimer");
+  assert.equal(app.timer(timerId).delay, 4500);
+  app.fireTimer(timerId);
+  assert.equal(app.element("notice").hidden, true);
+
+  app.evaluate('showNotice("Check this setting")');
+  timerId = app.evaluate("state.noticeTimer");
+  assert.equal(app.timer(timerId).delay, 4500);
+  app.evaluate('showNotice("Upload failed", "error")');
+  const errorTimerId = app.evaluate("state.noticeTimer");
+  assert.equal(app.timer(timerId), undefined);
+  assert.equal(app.timer(errorTimerId).delay, 10000);
+  assert.equal(app.element("notice").attributes.role, "alert");
+  await app.element("dismissNotice").emit("click");
+  assert.equal(app.element("notice").hidden, true);
+  assert.equal(app.timer(errorTimerId), undefined);
 });

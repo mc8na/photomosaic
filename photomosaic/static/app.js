@@ -23,6 +23,7 @@ const state = {
   generation: 0,
   invalidateTimer: null,
   invalidatePromise: Promise.resolve(),
+  noticeTimer: null,
 };
 
 const byId = (id) => document.getElementById(id);
@@ -31,14 +32,30 @@ const outputLimits = { side: 40000, pixels: 400000000, warnPixels: 200000000 };
 
 function showNotice(message, type = "") {
   const notice = byId("notice");
-  notice.textContent = message;
+  if (state.noticeTimer !== null) clearTimeout(state.noticeTimer);
+  byId("noticeMessage").textContent = message;
   notice.className = `notice ${type}`.trim();
+  notice.setAttribute("role", type === "error" ? "alert" : "status");
+  notice.setAttribute("aria-live", type === "error" ? "assertive" : "polite");
   notice.hidden = false;
+  const duration = type === "error" ? 10000 : 4500;
+  const timer = setTimeout(() => {
+    if (state.noticeTimer !== timer) return;
+    state.noticeTimer = null;
+    notice.hidden = true;
+  }, duration);
+  state.noticeTimer = timer;
+}
+
+function dismissNotice() {
+  if (state.noticeTimer !== null) clearTimeout(state.noticeTimer);
+  state.noticeTimer = null;
+  byId("notice").hidden = true;
 }
 
 function clearNotice() {
-  byId("notice").hidden = true;
-  byId("notice").textContent = "";
+  dismissNotice();
+  byId("noticeMessage").textContent = "";
 }
 
 function formatBytes(bytes) {
@@ -984,6 +1001,7 @@ async function buildSelectedPool() {
 }
 
 function bindEvents() {
+  byId("dismissNotice").addEventListener("click", dismissNotice);
   byId("candidateSearch").addEventListener("input", renderCandidatePicker);
   byId("candidateList").addEventListener("scroll", loadVisibleCandidateThumbnails, { passive: true });
   byId("browsePhotos").addEventListener("click", async () => {
