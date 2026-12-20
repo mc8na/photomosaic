@@ -23,6 +23,10 @@ from .renderer import RenderError, RenderSettings, estimate_render_resources, re
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="photomosaic")
     commands = parser.add_subparsers(dest="command", required=True)
+    serve = commands.add_parser("serve")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--storage-root")
     for name in ("import", "score", "compare"):
         command = commands.add_parser(name)
         command.add_argument("--include-duplicates", action="store_true")
@@ -363,6 +367,10 @@ def _run(args):
 
 def main(argv=None):
     args = _parser().parse_args(argv)
+    if args.command == "serve":
+        from .server import run_server
+        run_server(args.host, args.port, args.storage_root)
+        return 0
     try:
         result = _run(args)
         print(json.dumps(result, allow_nan=False))

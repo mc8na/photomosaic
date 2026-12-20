@@ -94,6 +94,13 @@ from .ranking import (
     RankingResult,
     rank_targets,
 )
+from .server import (
+    BackendError,
+    LocalAppBackend,
+    LocalAppHTTPServer,
+    create_server,
+    run_server,
+)
 from .renderer import (
     RENDERER_VERSION,
     DEFAULT_STRIP_HEIGHT,
@@ -230,4 +237,9 @@ __all__ = [
     "publish_png",
     "render_print",
     "render_png",
+    "BackendError",
+    "LocalAppBackend",
+    "LocalAppHTTPServer",
+    "create_server",
+    "run_server",
 ]

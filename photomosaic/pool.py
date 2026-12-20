@@ -273,7 +273,16 @@ class PrivateAnalysisCache:
                 {"cache_key": key, "record": _serializable_record(record, content_hash)},
                 sort_keys=True,
             ).encode("utf-8")
-            if len(thumbnail_bytes) + len(metadata_bytes) + self._directory_size() > self.storage_limit:
+            session_bytes = 0
+            if not self._owns_root:
+                session_root = self.root.parent
+                for path in session_root.rglob("*"):
+                    if path.is_file():
+                        try:
+                            session_bytes += path.stat().st_size
+                        except OSError:
+                            pass
+            if len(thumbnail_bytes) + len(metadata_bytes) + session_bytes > self.storage_limit:
                 shutil.rmtree(entry, ignore_errors=True)
                 return None, record, "session_storage_limit"
 

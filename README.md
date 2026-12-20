@@ -117,6 +117,28 @@ supplies or rechecks an approved `DestinationSnapshot`.
 Benchmark methodology and measured 12 MP results are in
 `docs/T6_BENCHMARK.md`. The 400 MP limit has not been exercised by a benchmark.
 
+## T8 local app backend
+
+Start the loopback-only HTTP backend with:
+
+```sh
+python -m photomosaic serve --host 127.0.0.1 --port 8765
+```
+
+The server binds only to loopback and requires an exact loopback `Host`, matching
+loopback `Origin`, and per-session bearer token or `X-Session-Token`. Create a
+session with `POST /api/session`, then authorize a folder with
+`POST /api/authorize-folder`, or upload base64 files with `POST /api/upload`.
+Pool import and comparison use `POST /api/import` and `POST /api/compare`.
+Preview, status, cancellation, render, and private preview download use
+`POST /api/preview`, `GET /api/status/{job_id}`, `POST /api/cancel/{job_id}`,
+`POST /api/render`, and `GET /api/download/{preview_id}`.
+
+Browser folder upload and private downloads are separate workflows; a browser
+is not given arbitrary server filesystem access. Replacing a destination with
+`replace=True` is always refused, and existing destinations are never
+overwritten. Session files and cache data are private and removed on deletion.
+
 ## T2 image pool and private cache
 
 `ImagePool` inventories T1 image records, hashes source bytes to identify exact
