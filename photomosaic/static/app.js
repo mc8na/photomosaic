@@ -3,6 +3,8 @@
 const state = {
   session: null,
   root: null,
+  selectedFiles: [],
+  uploading: false,
   uploadNames: new Map(),
   inventory: [],
   selectedCandidates: [],
@@ -59,8 +61,11 @@ function setConnected(connected, message) {
   indicator.textContent = message;
   indicator.className = `connection ${connected ? "online" : "offline"}`;
   byId("authorizeFolder").disabled = !connected;
+  byId("browseFolder").disabled = !connected;
   byId("scanFolder").disabled = !connected || !state.root;
-  byId("uploadAndImport").disabled = !connected || !byId("fileInput").files.length;
+  byId("uploadAndImport").disabled = !connected || state.uploading || !state.selectedFiles.length;
+  byId("dropTarget").disabled = !connected || state.uploading;
+  byId("fileInput").disabled = !connected || state.uploading;
   byId("endSession").disabled = false;
   byId("footerSession").textContent = connected ? "Token held in memory only" : "No active session";
 }
@@ -686,6 +691,23 @@ async function renderPrint() {
 }
 
 function bindEvents() {
+  byId("browseFolder").addEventListener("click", async () => {
+    const session = state.session;
+    if (!session) return;
+    byId("browseFolder").disabled = true;
+    try {
+      const result = await post("/api/choose-folder", {});
+      if (state.session !== session) return;
+      if (result.path !== null) {
+        byId("folderPath").value = result.path;
+        byId("folderPath").dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    } catch (error) {
+      if (state.session === session) showNotice(error.message, "error");
+    } finally {
+      byId("browseFolder").disabled = !state.session;
+    }
+  });
   byId("folderForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     const folder = byId("folderPath").value.trim();
@@ -718,10 +740,45 @@ function bindEvents() {
   });
 
   byId("scanFolder").addEventListener("click", scanAuthorizedFolder);
-  byId("fileInput").addEventListener("change", () => {
-    const files = byId("fileInput").files;
+  function selectUploadFiles(files) {
+    state.selectedFiles = files;
     byId("uploadSelection").textContent = files.length ? `${files.length} file(s) selected; up to 500 files, 100 MB each.` : "Up to 500 files; 100 MB per file.";
-    byId("uploadAndImport").disabled = !state.session || !files.length;
+    byId("uploadAndImport").disabled = !state.session || state.uploading || !files.length;
+  }
+  byId("fileInput").addEventListener("change", () => {
+    selectUploadFiles([...byId("fileInput").files]);
+  });
+  const dropTarget = byId("dropTarget");
+  dropTarget.addEventListener("click", () => byId("fileInput").click());
+  dropTarget.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    if (!state.session || state.uploading) return;
+    event.dataTransfer.dropEffect = "copy";
+    dropTarget.classList.add("drag-active");
+  });
+  dropTarget.addEventListener("dragleave", () => dropTarget.classList.remove("drag-active"));
+  dropTarget.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dropTarget.classList.remove("drag-active");
+    if (!state.session || state.uploading) return;
+    const items = [...event.dataTransfer.items];
+    if (!items.length || items.some((item) => item.kind !== "file" || typeof item.webkitGetAsEntry !== "function")) {
+      showNotice("Cannot verify dropped items in this browser. Use the file picker for individual photos.", "error");
+      return;
+    }
+    const entries = items.map((item) => item.webkitGetAsEntry());
+    if (entries.some((entry) => !entry || !entry.isFile)) {
+      showNotice("Folders cannot be uploaded by dropping. Drop individual photo files or authorize a folder instead.", "error");
+      return;
+    }
+    const files = items.map((item) => item.getAsFile());
+    if (files.some((file) => !file)) {
+      showNotice("Could not read the dropped files. Try the file picker.", "error");
+      return;
+    }
+    byId("fileInput").value = "";
+    selectUploadFiles(files);
+    clearNotice();
   });
   byId("includeDuplicates").addEventListener("change", () => {
     if (state.inventory.length) {
@@ -731,7 +788,7 @@ function bindEvents() {
 
   byId("uploadForm").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const files = [...byId("fileInput").files];
+    const files = [...state.selectedFiles];
     if (!files.length) return;
     if (files.length > 500) {
       showNotice("Select no more than 500 files for one import.", "error");
@@ -739,7 +796,10 @@ function bindEvents() {
     }
     clearNotice();
     invalidateLocalState("uploaded pool changed");
+    state.uploading = true;
     byId("uploadAndImport").disabled = true;
+    byId("dropTarget").disabled = true;
+    byId("fileInput").disabled = true;
     try {
       await state.invalidatePromise;
       const { uploaded, failures } = await uploadSelectedFiles(files);
@@ -757,7 +817,10 @@ function bindEvents() {
       byId("importProgress").hidden = true;
       showNotice(error.message, "error");
     } finally {
-      byId("uploadAndImport").disabled = !byId("fileInput").files.length;
+      state.uploading = false;
+      byId("uploadAndImport").disabled = !state.session || !state.selectedFiles.length;
+      byId("dropTarget").disabled = !state.session;
+      byId("fileInput").disabled = !state.session;
     }
   });
 
@@ -815,6 +878,8 @@ function bindEvents() {
       await request(`/api/session/${encodeURIComponent(state.session.session_id)}`, { method: "DELETE" });
       state.session = null;
       state.root = null;
+      selectUploadFiles([]);
+      byId("fileInput").value = "";
       state.uploadNames.clear();
       state.inventory = [];
       state.selectedCandidates = [];

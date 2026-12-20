@@ -66,6 +66,12 @@ environment.
 python -m unittest discover -s tests -v
 ```
 
+The focused browser intake tests also use Node.js 18 or newer:
+
+```sh
+node --test tests/test_browser_intake.js
+```
+
 The foundation test uses a programmatically generated synthetic PNG fixture and
 does not require personal photographs or external fixtures.
 
@@ -170,8 +176,20 @@ directly. The app binds only to loopback and is not a remote service.
 The server requires an exact loopback `Host`, matching loopback `Origin`, and a
 per-session bearer token or `X-Session-Token`. The browser holds its token in
 memory and does not receive arbitrary server filesystem access. To import a
-local folder, enter its absolute path and explicitly authorize it; alternatively,
-select files in the browser upload control. Imports show progress and individual
+local folder, enter its absolute path or use **Browse**, then explicitly
+authorize it and choose whether to include subfolders. Browse uses macOS
+`/usr/bin/osascript` and a native folder dialog on the machine running the
+server; it requires an interactive macOS desktop session and may be blocked by
+system permissions. Cancellation leaves the path unchanged. On other platforms,
+or if the dialog is unavailable, enter the path manually. Browser folder
+pickers do not provide the absolute path needed for in-place imports.
+
+Alternatively, select individual files in the browser upload control or drop
+them onto the drop target, then choose **Upload and import**. Dropping folders
+is rejected; authorize a folder instead. Browsers unable to identify dropped
+folders must use the file picker. A new selection replaces the previous one.
+Uploads are copied to private session storage; folder imports read originals
+in place. Both routes limit imports to 500 files and 100 MB per file. Imports show progress and individual
 failures. Exact duplicates are excluded by default and can be included as
 separate tiles.
 

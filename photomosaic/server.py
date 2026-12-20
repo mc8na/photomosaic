@@ -14,6 +14,8 @@ from pathlib import Path
 import queue as queue_module
 import secrets
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -189,6 +191,23 @@ class LocalAppBackend:
         settings = NormalizationSettings(approved_color_fallback=approved_color_fallback)
         return ImagePool(limits=limits, cache=session.cache, settings=settings,
                          include_duplicates=include_duplicates)
+
+    def choose_folder(self) -> dict:
+        if sys.platform != "darwin":
+            raise BackendError("Native folder selection is available only on macOS; enter a path manually")
+        script = ('try\nPOSIX path of (choose folder with prompt "Choose a photo folder")\n'
+                  'on error message number errorNumber\n'
+                  'if errorNumber is -128 then return ""\n'
+                  'error message number errorNumber\nend try')
+        try:
+            result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True,
+                                    text=True, timeout=300, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise BackendError("Native folder dialog is unavailable; enter a path manually")
+        if result.returncode:
+            raise BackendError("Native folder dialog failed; enter a path manually")
+        selected = result.stdout.removesuffix("\n")
+        return {"path": selected or None}
 
     def authorize_folder(self, session: Session, requested: str, recursive: bool = True) -> dict:
         if not isinstance(requested, str) or not requested.strip():
@@ -1072,7 +1091,11 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 self._json(201, result)
                 return
             session_id, session = self._session()
-            if path == "/api/authorize-folder":
+            if path == "/api/choose-folder":
+                if self._read_json():
+                    raise BackendError("Folder dialog does not accept parameters")
+                self._json(200, self.backend.choose_folder())
+            elif path == "/api/authorize-folder":
                 payload = self._read_json()
                 self._json(200, self.backend.authorize_folder(session, payload.get("folder"),
                                                               bool(payload.get("recursive", True))))

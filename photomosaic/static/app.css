@@ -96,7 +96,10 @@ input[type="text"], input[type="number"], select, input[type="file"] {
   width: 100%; min-height: 41px; padding: 9px 11px; border: 1px solid #aebcb5; border-radius: 2px; background: var(--white); color: var(--ink); font-size: 13px;
 }
 input::placeholder { color: #8b9691; }
-.inline-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.inline-field { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; }
+.drop-target { width: 100%; min-height: 66px; margin-top: 10px; padding: 12px; border: 1px dashed #829b8e; background: var(--soft-green); color: var(--green-dark); font-size: 12px; font-weight: 700; cursor: pointer; }
+.drop-target.drag-active { border: 2px solid var(--blue); background: var(--soft-blue); }
+.drop-target:disabled { opacity: .5; cursor: not-allowed; }
 .checkline { display: flex; align-items: start; gap: 9px; margin: 14px 0; color: #43524c; font-size: 12px; font-weight: 500; line-height: 1.5; }
 .checkline input, .approval-line input { flex: 0 0 auto; width: 16px; height: 16px; margin: 0; }
 .field-note, .small-copy { color: var(--muted); font-size: 11px; line-height: 1.5; }
@@ -228,6 +231,8 @@ footer { min-height: 46px; display: flex; justify-content: space-between; gap: 1
   .stage-copy { grid-column: 2; justify-self: start; margin: 0; font-size: 12px; }
   .intake-grid { grid-template-columns: 1fr; gap: 12px; }
   .intake-route { padding: 16px; }
+  .inline-field { grid-template-columns: 1fr 1fr; }
+  .inline-field input { grid-column: 1 / -1; }
   .inventory-title { display: block; }
   .inventory-title p { margin-top: 5px; }
   .inventory-row { grid-template-columns: minmax(0,1fr) auto; gap: 4px 8px; padding: 9px 6px; }

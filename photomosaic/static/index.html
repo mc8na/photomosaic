@@ -54,6 +54,7 @@
           <label for="folderPath">Absolute folder path</label>
           <div class="inline-field">
             <input id="folderPath" name="folder" type="text" autocomplete="off" placeholder="/Users/you/Pictures/Collection" required>
+            <button id="browseFolder" class="button secondary" type="button" disabled>Browse</button>
             <button id="authorizeFolder" class="button secondary" type="submit" disabled>Authorize</button>
           </div>
           <label class="checkline"><input id="recursiveFolder" type="checkbox" checked> Include subfolders</label>
@@ -65,8 +66,9 @@
           <div class="route-head"><span class="route-index">B</span><h3>Upload selected files</h3></div>
           <label for="fileInput">Photographs</label>
           <input id="fileInput" name="files" type="file" accept="image/*,.heic,.heif,.ppm" multiple>
+          <button id="dropTarget" class="drop-target" type="button" aria-describedby="uploadSelection">Drop photo files here or choose files</button>
           <label class="checkline"><input id="includeDuplicates" type="checkbox"> Include exact duplicate files as separate tiles</label>
-          <p id="uploadSelection" class="field-note">Up to 500 files; 100 MB per file.</p>
+          <p id="uploadSelection" class="field-note" role="status" aria-live="polite">Up to 500 files; 100 MB per file.</p>
           <button id="uploadAndImport" class="button dark" type="submit" disabled>Upload and import</button>
         </form>
       </div>

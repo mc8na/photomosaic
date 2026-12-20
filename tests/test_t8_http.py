@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -79,6 +80,61 @@ class T8HTTPTests(unittest.TestCase):
         status, payload = self.request("GET", "/api/status/missing", token=session["token"])
         self.assertEqual(status, 400)
         self.assertIn("stale", payload["error"])
+
+    def test_native_folder_selection_requires_session_and_explicit_authorization(self):
+        session = self.create_session()
+        token = session["token"]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "original.png"
+            Image.new("RGB", (4, 4), (20, 40, 80)).save(source)
+            original_bytes = source.read_bytes()
+            nested = Path(directory) / "nested"
+            nested.mkdir()
+            Image.new("RGB", (4, 4), (80, 40, 20)).save(nested / "nested.png")
+            with patch("photomosaic.server.sys.platform", "darwin"), patch(
+                    "photomosaic.server.subprocess.run") as dialog:
+                dialog.return_value.returncode = 0
+                dialog.return_value.stdout = directory + "\n"
+                status, _ = self.request("POST", "/api/choose-folder", {})
+                self.assertEqual(status, 400)
+                status, _ = self.request("POST", "/api/choose-folder", {}, token,
+                                         origin="https://evil.example")
+                self.assertEqual(status, 403)
+                dialog.assert_not_called()
+                status, _ = self.request("POST", "/api/choose-folder", {"path": directory}, token)
+                self.assertEqual(status, 400)
+                dialog.assert_not_called()
+                status, result = self.request("POST", "/api/choose-folder", {}, token)
+                self.assertEqual((status, result["path"]), (200, directory))
+                status, _ = self.request("POST", "/api/import", {"paths": [directory]}, token)
+                self.assertEqual(status, 400)
+                status, root = self.request("POST", "/api/authorize-folder", {
+                    "folder": directory, "recursive": False,
+                }, token)
+                self.assertEqual(status, 200)
+                self.assertFalse(root["recursive"])
+                status, imported = self.import_pool(token, {"paths": [directory]})
+                self.assertEqual(status, 200)
+                self.assertEqual(imported["status"], "complete")
+                self.assertEqual([item["path"] for item in imported["result"]["inventory"]],
+                                 [str(source.resolve())])
+                self.assertEqual(source.read_bytes(), original_bytes)
+                self.assertFalse((Path(session["session_root"]) / "uploads").exists())
+                dialog.return_value.stdout = "\n"
+                status, result = self.request("POST", "/api/choose-folder", {}, token)
+                self.assertEqual((status, result["path"]), (200, None))
+                dialog.return_value.returncode = 1
+                status, result = self.request("POST", "/api/choose-folder", {}, token)
+                self.assertEqual(status, 400)
+                self.assertIn("manually", result["error"])
+                dialog.side_effect = OSError("unavailable")
+                status, result = self.request("POST", "/api/choose-folder", {}, token)
+                self.assertEqual(status, 400)
+                self.assertIn("unavailable", result["error"])
+        with patch("photomosaic.server.sys.platform", "other"):
+            status, result = self.request("POST", "/api/choose-folder", {}, token)
+            self.assertEqual(status, 400)
+            self.assertIn("macOS", result["error"])
 
     def test_upload_import_compare_preview_render_download_and_cleanup(self):
         session = self.create_session()
