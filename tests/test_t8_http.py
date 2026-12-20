@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from photomosaic import server as server_module
 from photomosaic.server import create_server
 
 
@@ -135,6 +136,165 @@ class T8HTTPTests(unittest.TestCase):
             status, result = self.request("POST", "/api/choose-folder", {}, token)
             self.assertEqual(status, 400)
             self.assertIn("macOS", result["error"])
+
+    def test_photos_album_chooser_requires_session_and_never_accepts_an_album_id(self):
+        session = self.create_session()
+        token = session["token"]
+        with patch("photomosaic.server.sys.platform", "darwin"), patch(
+                "photomosaic.server.subprocess.run") as dialog:
+            dialog.return_value.returncode = 0
+            dialog.return_value.stdout = "private-album-id\nHoliday\n"
+            status, _ = self.request("POST", "/api/choose-photos-album", {})
+            self.assertEqual(status, 400)
+            status, _ = self.request("POST", "/api/choose-photos-album", {"id": "other"}, token)
+            self.assertEqual(status, 400)
+            dialog.assert_not_called()
+            status, result = self.request("POST", "/api/choose-photos-album", {}, token)
+            self.assertEqual(status, 200)
+            self.assertEqual(result["album"]["name"], "Holiday")
+            self.assertNotIn("private-album-id", json.dumps(result))
+            chosen = self.backend.sessions[session["session_id"]].photos_album
+            self.assertEqual(chosen["id"], "private-album-id")
+            self.assertEqual(chosen["token"], result["album"]["token"])
+            dialog.return_value.stdout = "\n"
+            status, result = self.request("POST", "/api/choose-photos-album", {}, token)
+            self.assertEqual((status, result["album"]), (200, None))
+            self.assertEqual(chosen, self.backend.sessions[session["session_id"]].photos_album)
+            dialog.return_value.stdout = "NO_ALBUMS\n"
+            status, result = self.request("POST", "/api/choose-photos-album", {}, token)
+            self.assertEqual(status, 400)
+            self.assertIn("No user-created", result["error"])
+            dialog.return_value.returncode = 1
+            status, result = self.request("POST", "/api/choose-photos-album", {}, token)
+            self.assertEqual(status, 400)
+            self.assertIn("Privacy & Security", result["error"])
+        with patch("photomosaic.server.sys.platform", "other"):
+            status, result = self.request("POST", "/api/choose-photos-album", {}, token)
+            self.assertEqual(status, 400)
+            self.assertIn("macOS", result["error"])
+
+    def test_photos_import_requires_selected_session_and_consent_and_cleans_up(self):
+        session = self.create_session()
+        other = self.create_session()
+        token = session["token"]
+        stored = self.backend.sessions[session["session_id"]]
+        stored.photos_album = {"id": "album-id", "name": "Trip", "token": "selected-token"}
+
+        def photos_script(script, *arguments):
+            if script == server_module.PHOTOS_ALBUM_ITEMS:
+                self.assertEqual(arguments, ("album-id",))
+                return "good\nbad"
+            self.assertEqual(script, server_module.PHOTOS_EXPORT_ITEM)
+            if arguments[0] == "bad":
+                return "TOO_LARGE"
+            Image.new("RGB", (5, 5), (10, 20, 30)).save(Path(arguments[1]) / "original.png")
+            return "OK"
+
+        with patch("photomosaic.server.sys.platform", "darwin"), patch.object(
+                self.backend, "_photos_script", side_effect=photos_script):
+            status, _ = self.request("POST", "/api/import-photos-album", {
+                "album_token": "selected-token", "copy_consent": True,
+            }, other["token"])
+            self.assertEqual(status, 400)
+            status, _ = self.request("POST", "/api/import-photos-album", {
+                "album_token": "selected-token", "copy_consent": False,
+            }, token)
+            self.assertEqual(status, 400)
+            status, _ = self.request("POST", "/api/import-photos-album", {
+                "album_token": "different", "copy_consent": True,
+            }, token)
+            self.assertEqual(status, 400)
+            status, started = self.request("POST", "/api/import-photos-album", {
+                "album_token": "selected-token", "copy_consent": True,
+                "include_duplicates": True,
+            }, token)
+            self.assertEqual((status, started["job_id"]), (202, "import"))
+            for _ in range(200):
+                _, job = self.request("GET", "/api/status/import", token=token)
+                if job["status"] != "running":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(job["status"], "complete", job)
+            self.assertEqual(job["result"]["usable_count"], 1)
+            self.assertEqual(len(job["result"]["inventory"]), 2)
+            self.assertIn("100 MB", job["result"]["inventory"][1]["error"]["message"])
+            original = Path(job["result"]["inventory"][0]["path"])
+            self.assertTrue(original.is_file())
+            self.assertTrue(original.is_relative_to(Path(session["session_root"]).resolve()))
+            status, _ = self.request("DELETE", f"/api/session/{session['session_id']}", token=token)
+            self.assertEqual(status, 200)
+            self.assertFalse(original.exists())
+
+    def test_photos_album_limit_is_checked_before_copying(self):
+        session = self.create_session()
+        token = session["token"]
+        stored = self.backend.sessions[session["session_id"]]
+        stored.photos_album = {"id": "album-id", "name": "Large", "token": "selected-token"}
+        with patch("photomosaic.server.sys.platform", "darwin"), patch.object(
+                self.backend, "_photos_script", return_value="\n".join(str(item) for item in range(500))) as script:
+            status, _ = self.request("POST", "/api/import-photos-album", {
+                "album_token": "selected-token", "copy_consent": True,
+            }, token)
+            self.assertEqual(status, 202)
+            for _ in range(200):
+                _, job = self.request("GET", "/api/status/import", token=token)
+                if job["status"] != "running":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(job["status"], "failed")
+            self.assertIn("limit is 499", job["error"]["message"])
+            script.assert_called_once_with(server_module.PHOTOS_ALBUM_ITEMS, "album-id")
+            self.assertFalse((Path(session["session_root"]) / "uploads").exists())
+
+    def test_cancelled_photos_import_removes_partial_copies(self):
+        session = self.create_session()
+        token = session["token"]
+        stored = self.backend.sessions[session["session_id"]]
+        stored.photos_album = {"id": "album-id", "name": "Trip", "token": "selected-token"}
+        started = threading.Event()
+        release = threading.Event()
+
+        def photos_script(script, *arguments):
+            if script == server_module.PHOTOS_ALBUM_ITEMS:
+                return "good"
+            started.set()
+            self.assertTrue(release.wait(5))
+            Image.new("RGB", (5, 5), (10, 20, 30)).save(Path(arguments[1]) / "original.png")
+            return "OK"
+
+        with patch("photomosaic.server.sys.platform", "darwin"), patch.object(
+                self.backend, "_photos_script", side_effect=photos_script):
+            try:
+                status, _ = self.request("POST", "/api/import-photos-album", {
+                    "album_token": "selected-token", "copy_consent": True,
+                }, token)
+                self.assertEqual(status, 202)
+                self.assertTrue(started.wait(5))
+                stored.import_cancellation.set()
+                release.set()
+                stored.import_job["thread"].join(timeout=5)
+                self.assertEqual(stored.import_job["status"], "cancelled")
+                self.assertEqual(list((stored.root / "uploads").rglob("*.png")), [])
+                self.assertEqual(stored.upload_original_names, {})
+            finally:
+                release.set()
+
+    def test_photos_import_stops_before_export_when_session_storage_is_full(self):
+        session = self.create_session()
+        token = session["token"]
+        stored = self.backend.sessions[session["session_id"]]
+        stored.photos_album = {"id": "album-id", "name": "Trip", "token": "selected-token"}
+        with patch("photomosaic.server.sys.platform", "darwin"), patch(
+                "photomosaic.server.MAX_SESSION_BYTES", 1), patch.object(
+                self.backend, "_photos_script", return_value="good") as script:
+            status, _ = self.request("POST", "/api/import-photos-album", {
+                "album_token": "selected-token", "copy_consent": True,
+            }, token)
+            self.assertEqual(status, 202)
+            stored.import_job["thread"].join(timeout=5)
+            self.assertEqual(stored.import_job["status"], "failed")
+            self.assertIn("storage", stored.import_job["error"]["message"])
+            script.assert_called_once_with(server_module.PHOTOS_ALBUM_ITEMS, "album-id")
 
     def test_upload_import_compare_preview_render_download_and_cleanup(self):
         session = self.create_session()

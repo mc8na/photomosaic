@@ -54,6 +54,34 @@ function item(file, isFile = true) {
   return { kind: "file", webkitGetAsEntry: () => ({ isFile }), getAsFile: () => file };
 }
 
+test("Photos album selection needs consent and imports only the selected token", async () => {
+  const app = setup();
+  const calls = [];
+  app.context.globalPost = async (url, payload) => {
+    calls.push({ url, payload });
+    if (url === "/api/choose-photos-album") return { album: { name: "Trip", token: "album-token" }, max_items: 499 };
+    if (url === "/api/import-photos-album") return { job_id: "import" };
+    throw new Error("Unexpected request");
+  };
+  app.evaluate('pollJob = async () => ({result: {usable_count: 1, inventory: [{success: true}]}})');
+  await app.element("browsePhotos").emit("click");
+  assert.match(app.element("photosSelection").textContent, /Trip.*499/);
+  assert.equal(app.element("importPhotos").disabled, true);
+  await app.element("photosForm").emit("submit");
+  assert.equal(calls.length, 1);
+  app.element("photosConsent").checked = true;
+  await app.element("photosConsent").emit("change");
+  assert.equal(app.element("importPhotos").disabled, false);
+  await app.element("photosForm").emit("submit");
+  assert.equal(calls[1].url, "/api/import-photos-album");
+  assert.equal(calls[1].payload.album_token, "album-token");
+  assert.equal(calls[1].payload.copy_consent, true);
+  assert.match(app.element("notice").textContent, /1 usable/);
+  app.context.globalPost = async () => ({ album: null });
+  await app.element("browsePhotos").emit("click");
+  assert.equal(app.evaluate("state.photosAlbum.name"), "Trip");
+});
+
 test("browse fills the path without authorizing; cancellation and errors preserve it", async () => {
   const app = setup();
   app.evaluate('state.root = {path: "/old"}');

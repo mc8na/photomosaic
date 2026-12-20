@@ -3,6 +3,7 @@
 const state = {
   session: null,
   root: null,
+  photosAlbum: null,
   selectedFiles: [],
   uploading: false,
   uploadNames: new Map(),
@@ -62,6 +63,8 @@ function setConnected(connected, message) {
   indicator.className = `connection ${connected ? "online" : "offline"}`;
   byId("authorizeFolder").disabled = !connected;
   byId("browseFolder").disabled = !connected;
+  byId("browsePhotos").disabled = !connected;
+  byId("importPhotos").disabled = !connected || !state.photosAlbum || !byId("photosConsent").checked;
   byId("scanFolder").disabled = !connected || !state.root;
   byId("uploadAndImport").disabled = !connected || state.uploading || !state.selectedFiles.length;
   byId("dropTarget").disabled = !connected || state.uploading;
@@ -77,7 +80,10 @@ async function request(path, options = {}) {
   const response = await fetch(path, { ...options, headers, cache: "no-store", credentials: "same-origin" });
   const contentType = response.headers.get("Content-Type") || "";
   const value = contentType.includes("application/json") ? await response.json() : await response.blob();
-  if (!response.ok) throw new Error(value?.error || `Request failed (${response.status})`);
+  if (!response.ok) {
+    if (response.status === 404 && path.startsWith("/api/")) throw new Error("This app server is out of date. Close the old server and relaunch Photo Mosaic.");
+    throw new Error(value?.error || `Request failed (${response.status})`);
+  }
   return value;
 }
 
@@ -691,6 +697,59 @@ async function renderPrint() {
 }
 
 function bindEvents() {
+  byId("browsePhotos").addEventListener("click", async () => {
+    const session = state.session;
+    if (!session) return;
+    byId("browsePhotos").disabled = true;
+    try {
+      const result = await post("/api/choose-photos-album", {});
+      if (state.session !== session || !result.album) return;
+      state.photosAlbum = result.album;
+      byId("photosConsent").checked = false;
+      byId("importPhotos").disabled = true;
+      byId("photosSelection").textContent = `Selected: ${result.album.name}. Limit: ${result.max_items} album items.`;
+      clearNotice();
+    } catch (error) {
+      if (state.session === session) showNotice(error.message, "error");
+    } finally {
+      byId("browsePhotos").disabled = !state.session;
+    }
+  });
+  byId("photosConsent").addEventListener("change", () => {
+    byId("importPhotos").disabled = !state.session || !state.photosAlbum || !byId("photosConsent").checked;
+  });
+  byId("photosForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!state.session || !state.photosAlbum || !byId("photosConsent").checked) return;
+    clearNotice();
+    invalidateLocalState("Photos album import started");
+    byId("importPhotos").disabled = true;
+    try {
+      await state.invalidatePromise;
+      const generation = state.generation;
+      const started = await post("/api/import-photos-album", {
+        album_token: state.photosAlbum.token, copy_consent: true,
+        include_duplicates: byId("includeDuplicates").checked,
+      });
+      state.inventory = [];
+      state.selectedCandidates = [];
+      renderInventory();
+      state.importJobId = started.job_id;
+      const job = await pollJob(started.job_id, "import", generation);
+      state.importJobId = null;
+      if (!job) return;
+      state.inventory = job.result.inventory;
+      state.selectedCandidates = [];
+      renderInventory();
+      showNotice(`${job.result.usable_count} usable photographs imported; ${state.inventory.length - job.result.usable_count} file(s) need review.`, "success");
+    } catch (error) {
+      byId("importProgress").hidden = true;
+      showNotice(error.message, "error");
+    } finally {
+      state.importJobId = null;
+      byId("importPhotos").disabled = !state.session || !state.photosAlbum || !byId("photosConsent").checked;
+    }
+  });
   byId("browseFolder").addEventListener("click", async () => {
     const session = state.session;
     if (!session) return;
@@ -878,6 +937,9 @@ function bindEvents() {
       await request(`/api/session/${encodeURIComponent(state.session.session_id)}`, { method: "DELETE" });
       state.session = null;
       state.root = null;
+      state.photosAlbum = null;
+      byId("photosConsent").checked = false;
+      byId("photosSelection").textContent = "No Photos album selected.";
       selectUploadFiles([]);
       byId("fileInput").value = "";
       state.uploadNames.clear();

@@ -11,6 +11,18 @@ if [ ! -x "$PYTHON" ]; then
 fi
 
 PORT=${PHOTOMOSAIC_PORT:-8765}
+PORT=$("$PYTHON" -c '
+import socket
+import sys
+
+requested = int(sys.argv[1])
+with socket.socket() as listener:
+    try:
+        listener.bind(("127.0.0.1", requested))
+    except OSError:
+        listener.bind(("127.0.0.1", 0))
+    print(listener.getsockname()[1])
+' "$PORT")
 URL="http://127.0.0.1:${PORT}/"
 
 "$PYTHON" -m photomosaic serve --host 127.0.0.1 --port "$PORT" &
@@ -23,5 +35,11 @@ if ! curl --silent --show-error --output /dev/null --retry 30 \
     exit 1
 fi
 
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    printf '%s\n' "Photomosaic did not start. Check the Terminal output for details." >&2
+    exit 1
+fi
+
+printf 'Photomosaic is running at %s\n' "$URL"
 open "$URL"
 wait "$SERVER_PID"

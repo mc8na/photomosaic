@@ -31,9 +31,57 @@ from .renderer import RenderError, RenderSettings, estimate_render_resources, pu
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_REQUEST_BYTES = 140 * 1024 * 1024
 MAX_POOL_FILES = 500
+MAX_PHOTOS_ALBUM_ITEMS = 499
 MAX_SESSION_BYTES = 2 * 1024 * 1024 * 1024
 MAX_FOLDER_DEPTH = 8
 STATIC_FILES = {"/": "index.html", "/app.css": "app.css", "/app.js": "app.js"}
+PHOTOS_ALBUM_CHOOSER = '''
+tell application "Photos"
+    set albumIds to id of every album
+    set albumNames to name of every album
+end tell
+if (count of albumIds) is 0 then return "NO_ALBUMS"
+set choices to {}
+repeat with albumIndex from 1 to count of albumIds
+    set end of choices to ((albumIndex as text) & ". " & item albumIndex of albumNames)
+end repeat
+set selection to choose from list choices with prompt "Choose a Photos album"
+if selection is false then return ""
+repeat with albumIndex from 1 to count of choices
+    if item albumIndex of choices is item 1 of selection then
+        return (item albumIndex of albumIds) & linefeed & (item albumIndex of albumNames)
+    end if
+end repeat
+return ""
+'''
+PHOTOS_ALBUM_ITEMS = '''
+on run arguments
+    tell application "Photos"
+        set assetIds to id of every media item of album id (item 1 of arguments)
+    end tell
+    set AppleScript's text item delimiters to linefeed
+    return assetIds as text
+end run
+'''
+PHOTOS_EXPORT_ITEM = '''
+on run arguments
+    set assetId to item 1 of arguments
+    set outputFolder to item 2 of arguments
+    set maxBytes to (item 3 of arguments) as integer
+    tell application "Photos"
+        set asset to media item id assetId
+        set assetName to filename of asset
+        if assetName ends with ".mov" or assetName ends with ".mp4" or assetName ends with ".m4v" then return "VIDEO"
+        set assetSize to size of asset
+        if assetSize is missing value or assetSize is less than 1 then return "UNKNOWN_SIZE"
+        if assetSize is greater than maxBytes then return "TOO_LARGE"
+        with timeout of 86400 seconds
+            export {asset} to (POSIX file outputFolder as alias) with using originals
+        end timeout
+    end tell
+    return "OK"
+end run
+'''
 
 
 class BackendError(ValueError):
@@ -49,6 +97,7 @@ class Session:
         self.cache = PrivateAnalysisCache(session_dir=root / "cache", storage_limit=MAX_SESSION_BYTES)
         self.pool = None
         self.authorized_roots: dict[str, Path] = {}
+        self.photos_album: dict | None = None
         self.jobs: dict[str, dict] = {}
         self.results: dict[str, dict] = {}
         self.uploaded_bytes = 0
@@ -59,6 +108,7 @@ class Session:
         self.import_cancellation = threading.Event()
         self.import_job: dict | None = None
         self.lock = threading.RLock()
+        self.closed = False
         self.created_at = time.monotonic()
         self.last_activity = time.monotonic()
 
@@ -66,13 +116,15 @@ class Session:
         self.last_activity = time.monotonic()
 
     def cleanup(self) -> None:
+        with self.lock:
+            self.closed = True
         if self.import_job is not None:
             cancellation = self.import_job.get("cancellation")
             if cancellation is not None:
                 cancellation.set()
             thread = self.import_job.get("thread")
             if thread is not None and thread.is_alive():
-                thread.join(timeout=5)
+                thread.join(timeout=None if self.import_job.get("photos") else 5)
         for job in self.jobs.values():
             cancellation = job.get("cancellation")
             if cancellation is not None:
@@ -208,6 +260,144 @@ class LocalAppBackend:
             raise BackendError("Native folder dialog failed; enter a path manually")
         selected = result.stdout.removesuffix("\n")
         return {"path": selected or None}
+
+    def choose_photos_album(self, session: Session) -> dict:
+        if sys.platform != "darwin":
+            raise BackendError("Photos albums are available only on macOS")
+        try:
+            result = subprocess.run(["/usr/bin/osascript", "-e", PHOTOS_ALBUM_CHOOSER],
+                                    capture_output=True, text=True, timeout=300, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise BackendError("Photos album selection is unavailable")
+        if result.returncode:
+            raise BackendError("Could not access Photos albums. Allow Photos automation in macOS Privacy & Security settings and try again")
+        output = result.stdout.removesuffix("\n")
+        if not output:
+            return {"album": None}
+        if output == "NO_ALBUMS":
+            raise BackendError("No user-created Photos albums are available")
+        album_id, separator, name = output.partition("\n")
+        if not separator or not album_id or not name:
+            raise BackendError("Photos returned an invalid album selection")
+        token = secrets.token_urlsafe(24)
+        session.photos_album = {"id": album_id, "name": name, "token": token}
+        return {"album": {"token": token, "name": name},
+                "max_items": min(MAX_PHOTOS_ALBUM_ITEMS, MAX_POOL_FILES)}
+
+    @staticmethod
+    def _photos_script(script: str, *arguments: str) -> str:
+        try:
+            result = subprocess.run(["/usr/bin/osascript", "-e", script, *arguments],
+                                    capture_output=True, text=True, check=False)
+        except OSError as exc:
+            raise BackendError(f"Photos automation is unavailable: {exc}")
+        if result.returncode:
+            raise BackendError("Photos could not complete the request. Check Photos automation permission and iCloud availability")
+        return result.stdout.removesuffix("\n")
+
+    def import_photos_album(self, session: Session, payload: dict) -> dict:
+        if sys.platform != "darwin":
+            raise BackendError("Photos albums are available only on macOS")
+        selected = session.photos_album
+        if not selected or payload.get("album_token") != selected["token"]:
+            raise BackendError("Choose a Photos album for this session first")
+        if payload.get("copy_consent") is not True:
+            raise BackendError("Confirm temporary copies before importing a Photos album")
+        with session.lock:
+            if session.closed:
+                raise BackendError("Session has ended")
+            if session.import_job is not None and session.import_job.get("status") == "running":
+                raise BackendError("A pool import is already running")
+            cancellation = threading.Event()
+            job = {"status": "running", "cancellation": cancellation, "photos": True,
+                   "completed": 0, "total": 0, "stage": "checking album",
+                   "result": None, "error": None}
+            session.import_cancellation = cancellation
+            session.import_job = job
+            thread = threading.Thread(target=self._run_photos_import,
+                                      args=(session, job, selected["id"],
+                                            bool(payload.get("include_duplicates", False))),
+                                      daemon=True)
+            job["thread"] = thread
+            try:
+                thread.start()
+            except Exception as exc:
+                job.update(status="failed", stage="failed", error={"type": type(exc).__name__, "message": str(exc)})
+                raise BackendError(f"Could not start Photos import: {exc}")
+        return {"job_id": "import", "status": "running"}
+
+    def _run_photos_import(self, session: Session, job: dict, album_id: str,
+                           include_duplicates: bool) -> None:
+        batch = session.root / "uploads" / ("photos-" + secrets.token_hex(12))
+        keep = False
+        try:
+            output = self._photos_script(PHOTOS_ALBUM_ITEMS, album_id)
+            asset_ids = output.splitlines() if output else []
+            limit = min(MAX_PHOTOS_ALBUM_ITEMS, MAX_POOL_FILES)
+            if len(asset_ids) > limit:
+                raise BackendError(f"Photos album has {len(asset_ids)} items; the limit is {limit}. No photos were copied")
+            if not asset_ids:
+                raise BackendError("The selected Photos album is empty")
+            if job["cancellation"].is_set():
+                job.update(status="cancelled", stage="cancelled")
+                return
+            self.invalidate_comparisons(session)
+            session.pool_generation += 1
+            session.pool = None
+            session.folder_errors = {}
+            batch.mkdir(mode=0o700, parents=True)
+            os.chmod(batch.parent, 0o700)
+            paths = []
+            failures = []
+            job.update(total=len(asset_ids), stage="copying Photos originals")
+            for index, asset_id in enumerate(asset_ids, 1):
+                if job["cancellation"].is_set():
+                    job.update(status="cancelled", stage="cancelled")
+                    return
+                if (self._session_storage_bytes(session) + MAX_UPLOAD_BYTES > MAX_SESSION_BYTES
+                        or shutil.disk_usage(session.root).free < MAX_UPLOAD_BYTES * 2):
+                    raise BackendError("Not enough private session storage or free disk space for another photo")
+                destination = batch / str(index)
+                destination.mkdir(mode=0o700)
+                try:
+                    result = self._photos_script(PHOTOS_EXPORT_ITEM, asset_id, str(destination),
+                                                 str(MAX_UPLOAD_BYTES))
+                    files = [item for item in destination.iterdir()
+                             if item.is_file() and not item.is_symlink()
+                             and item.suffix.lower() not in (".mov", ".mp4", ".m4v")]
+                    if result != "OK" or len(files) != 1:
+                        reason = {"VIDEO": "Videos are not photographs", "UNKNOWN_SIZE": "Photos did not report the original file size", "TOO_LARGE": "Photo exceeds the 100 MB per-file limit"}.get(result, "Photos did not export one original photo")
+                        raise BackendError(reason)
+                    if (files[0].stat().st_size > MAX_UPLOAD_BYTES
+                            or self._session_storage_bytes(session) > MAX_SESSION_BYTES):
+                        raise BackendError("Photo exceeds the private storage limit")
+                    for extra in destination.iterdir():
+                        if extra != files[0] and extra.is_file():
+                            extra.unlink()
+                    source = files[0].resolve()
+                    session.upload_original_names[str(source)] = source.name
+                    paths.append(source)
+                except (BackendError, OSError) as exc:
+                    shutil.rmtree(destination, ignore_errors=True)
+                    failures.append({"path": f"Photos item {index}", "display_name": f"Photos item {index}",
+                                     "success": False, "included": False,
+                                     "error": {"code": "photos_export", "message": str(exc)}})
+                job["completed"] = index
+            if not paths:
+                raise BackendError(f"No photos could be copied from this album. {failures[0]['error']['message']}")
+            keep = True
+            self._run_import(session, job, paths, include_duplicates, False, failures)
+            keep = job["status"] == "complete"
+        except Exception as exc:
+            job.update(status="cancelled" if job["cancellation"].is_set() else "failed",
+                       error={"type": type(exc).__name__, "message": str(exc)})
+            job["stage"] = job["status"]
+        finally:
+            if not keep:
+                shutil.rmtree(batch, ignore_errors=True)
+                for name in list(session.upload_original_names):
+                    if Path(name).is_relative_to(batch.resolve(strict=False)):
+                        session.upload_original_names.pop(name, None)
 
     def authorize_folder(self, session: Session, requested: str, recursive: bool = True) -> dict:
         if not isinstance(requested, str) or not requested.strip():
@@ -353,6 +543,12 @@ class LocalAppBackend:
         return total
 
     def import_pool(self, session: Session, payload: dict) -> dict:
+        with session.lock:
+            if session.closed:
+                raise BackendError("Session has ended")
+            return self._start_import_pool(session, payload)
+
+    def _start_import_pool(self, session: Session, payload: dict) -> dict:
         if session.import_job is not None and session.import_job.get("status") == "running":
             raise BackendError("A pool import is already running")
         paths_payload = payload.get("paths", [])
@@ -422,7 +618,8 @@ class LocalAppBackend:
         return {"job_id": "import", "status": "running", "total": len(paths)}
 
     def _run_import(self, session: Session, job: dict, paths: list[Path],
-                    include_duplicates: bool, approved_fallback: bool) -> None:
+                    include_duplicates: bool, approved_fallback: bool,
+                    failures: list[dict] | None = None) -> None:
         pool = self._pool(session, include_duplicates, approved_fallback)
         def progress(update: dict) -> None:
             job.update({"completed": update.get("completed", job["completed"]),
@@ -465,6 +662,7 @@ class LocalAppBackend:
                     "error": ({"code": "permission_denied", "message": traversal_error}
                               if traversal_error else error),
                 })
+            inventory.extend(failures or [])
             session.pool = pool
             session.pool_generation += 1
             job["result"] = {"status": "complete", "usable_count": len(pool.usable),
@@ -1095,6 +1293,12 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 if self._read_json():
                     raise BackendError("Folder dialog does not accept parameters")
                 self._json(200, self.backend.choose_folder())
+            elif path == "/api/choose-photos-album":
+                if self._read_json():
+                    raise BackendError("Photos album selection does not accept parameters")
+                self._json(200, self.backend.choose_photos_album(session))
+            elif path == "/api/import-photos-album":
+                self._json(202, self.backend.import_photos_album(session, self._read_json()))
             elif path == "/api/authorize-folder":
                 payload = self._read_json()
                 self._json(200, self.backend.authorize_folder(session, payload.get("folder"),

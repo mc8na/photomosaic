@@ -55,7 +55,10 @@ The launcher starts the loopback-only browser app using `.venv`, opens the
 default browser at `http://127.0.0.1:8765/`, and keeps the server attached to
 its Terminal window. Close the Terminal window or press Ctrl-C there to stop
 the server. To use another port, set `PHOTOMOSAIC_PORT` before launching. The
-launcher does not create an environment or install packages; complete Setup
+launcher chooses another available port if the requested one is already in use
+and prints the actual address in Terminal. Close older app tabs or servers if
+they report an unavailable endpoint. The launcher does not create an
+environment or install packages; complete Setup
 first. Alternatively, start the app directly with
 `python -m photomosaic serve --host 127.0.0.1 --port 8765` from the activated
 environment.
@@ -183,6 +186,25 @@ server; it requires an interactive macOS desktop session and may be blocked by
 system permissions. Cancellation leaves the path unchanged. On other platforms,
 or if the dialog is unavailable, enter the path manually. Browser folder
 pickers do not provide the absolute path needed for in-place imports.
+
+On macOS, **Browse Photos albums** selects a user-created album from the Photos
+library currently open in Photos. macOS may ask permission for Terminal or
+Python to automate Photos; allow it in Privacy & Security if prompted. Confirm
+the temporary-copy checkbox and choose **Import Photos album** to export
+unmodified originals into private session storage. Originals in Photos are not
+modified. Photos may need to download iCloud originals; videos are skipped and
+reported, and edited versions are not used. If Photos cannot report an
+original's size or export it, that item is reported as a failure. Live Photo
+motion components are not imported.
+
+Albums must contain fewer than 500 items, including videos; the app refuses an
+oversized album before copying. The configurable backend constant
+`MAX_PHOTOS_ALBUM_ITEMS` sets this limit and cannot exceed `MAX_POOL_FILES`.
+The existing 100 MB per-file, 2 GiB session-storage, and cumulative 500 million
+analysis-pixel limits still apply, so even smaller albums can exceed resource
+limits. During an active Photos export, cancellation and session cleanup wait
+for the current item to finish. Session copies are removed when the session
+ends; an abrupt process or system termination may leave temporary files.
 
 Alternatively, select individual files in the browser upload control or drop
 them onto the drop target, then choose **Upload and import**. Dropping folders
