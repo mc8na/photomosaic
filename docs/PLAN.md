@@ -20,6 +20,11 @@ exception to the original task ordering does not accept an earlier checkpoint.
 Preserve the exact, one-use matching contract unless the user separately
 approves a change. Proposed performance targets are goals, not guarantees.
 
+T7a checkpoint accepted (2026-12-19): no-replace-only publication is approved;
+`replace=True` is refused. The 500-, 1,000-, and 1,500-photo benchmarks are
+deferred to a later benchmark stage. T7 real-photo calibration remains pending,
+and T8 additionally requires acceptance of that calibration.
+
 ## Product and constraints
 
 Build a local application that accepts a collection of photographs, chooses a
@@ -542,28 +547,17 @@ including the T6 reported source/cell counts and peak RSS; do not infer a
 Benchmark on the intended Mac with representative real phone photographs,
 including supported HEIC and JPEG where available. Record CPU, RAM, OS,
 software versions, collection size and dimensions, grid/cell counts, settings,
-cache state and failures. Measure at least 500, 1,000 and one larger feasible
-pool such as 1,500 photos, with roughly one cell per eligible photo where the
-grid permits. Separately time folder inventory/hash/normalization, per-candidate
-cost construction and solve, one- and three-target comparison, preview and a
-practical 24 x 36 inch print render; report total end-to-end times, process or
-worker peak RSS, scratch/destination disk use, output bytes and cancellation
-latency. Measure cold and warm runs, blending off and a representative nonzero
-blend; run multiple trials when feasible and report the range. If a run fails
-or exceeds a time or resource limit, record that fact rather than extrapolating
-a success. Avoid exposing personal photo content in published benchmark data.
+cache state and failures. Run a practical available-collection preview and print
+smoke measurement, but do not require 500-, 1,000-, or 1,500-photo benchmarks
+at this checkpoint. Those pool-scaling measurements are deferred to the
+later large-pool benchmark stage below. Avoid exposing personal photo content
+in published benchmark data.
 
-Initial goals, subject to the user's acceptance after measurement: a warm
-single-target preview for 500 photos within three minutes of the request, with
-inventory and valid analysis cache already available, and a complete cold
-1,000- and 1,500-photo, three-candidate comparison through preview in at most
-three hours on the named target Mac. Measure print separately and report its
-time; the three-hour goal does not include print. These are goals, not
-guarantees, and do not establish a bound for arbitrary image sizes, hardware or
-every larger pool. If a goal is missed, stop before T8 and propose measured
-changes or an explicitly labeled approximate mode for approval; do not call an
-approximate assignment exact or silently weaken one-use behavior. Report actual
-supported limits and whether the 1,500-photo case succeeded.
+Initial T7a goals are limited to the available target Mac and collection:
+complete focused correctness checks, report measured preview/print behavior,
+and document resource failures rather than extrapolating larger-pool success.
+A missed large-pool goal does not apply at T7a because that measurement is
+not scheduled until the deferred stage.
 
 Checkpoint: report commands, test counts and skips, independent review findings,
 performance measurements, resource use, unresolved risks and any required
@@ -596,7 +590,9 @@ folder roots, traversal and symlink handling, changed sources, collision safety,
 subprocess failures, shared-pool candidate comparisons, exact metric and RMSE
 warning responses, and cleanup. Document
 and test the chosen browser download or local destination workflow without
-assuming browser access to arbitrary server-side paths. Report which security
+assuming browser access to arbitrary server-side paths. Publication is
+collision-safe no-replace only: `replace=True` is refused and existing files are
+never overwritten. Report which security
 properties were tested and any platform limitations.
 
 ### T9: Local app interface
@@ -635,6 +631,19 @@ Checkpoint: run focused tests and the complete suite; report counts and skips.
 Verify a fresh setup, launcher, real-photo ranking, preview, cancellation, and
 PNG export on macOS, with a large-output test sized to available resources.
 List any untested maximum-size or platform cases and stop for final review.
+
+### Deferred large-pool benchmark stage
+
+After T10 or another later explicitly approved stage, benchmark 500-, 1,000-,
+and 1,500-photo real-phone collections on the intended Mac. Measure cold/warm
+inventory and normalization, per-candidate cost and solve, one- and
+three-candidate comparisons, preview, practical print, process/worker peak RSS,
+scratch/disk use, output bytes, cache state, blend settings, failures, and
+cancellation latency. Run repeated trials when feasible and report ranges.
+The warm 500-photo preview goal of three minutes and the cold 1,000/1,500
+three-candidate comparison goal of three hours are goals for this later stage,
+not current T7a gates. A missed goal requires a measured proposal or an explicit
+approximation approval; it must not silently weaken exactness or one-use rules.
 
 ## Later possibilities
 

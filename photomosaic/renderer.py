@@ -53,7 +53,15 @@ class ReplacementRaceError(RenderError):
     pass
 
 
+class ReplacementDisabledError(RenderError):
+    pass
+
+
 class CancelledRenderError(RenderError):
+    pass
+
+
+class SourceChangedError(RenderError):
     pass
 
 
@@ -188,13 +196,18 @@ def _source_paths(sources: Iterable[object]) -> tuple[Path, ...]:
     return tuple(paths)
 
 
-def _source_map(sources: Iterable[object]) -> dict[str, np.ndarray]:
+def _source_map(sources: Iterable[object], required_source_ids: set[str] | None = None) -> dict[str, np.ndarray]:
     result = {}
     for item in sources:
         if isinstance(item, SourceImage):
-            result[item.source_id] = item.rgb
+            if required_source_ids is None or item.source_id in required_source_ids:
+                result[item.source_id] = item.rgb
             continue
         record = getattr(item, "record", item)
+        if not getattr(record, "success", True):
+            continue
+        if not getattr(item, "included", True):
+            continue
         source_id = getattr(item, "source_id", None)
         if not source_id:
             source_id = getattr(record, "source_id", None)
@@ -205,9 +218,26 @@ def _source_map(sources: Iterable[object]) -> dict[str, np.ndarray]:
                 source_id = source_item_id(item)
             except Exception:
                 continue
+        if required_source_ids is not None and source_id not in required_source_ids:
+            continue
+        verify = getattr(item, "verify", None)
+        if callable(verify):
+            try:
+                verify()
+            except Exception as exc:
+                raise SourceChangedError(str(exc)) from exc
+        load_full_resolution = getattr(item, "load_full_resolution", None)
+        if callable(load_full_resolution):
+            try:
+                load_full_resolution()
+            except Exception as exc:
+                raise SourceChangedError(str(exc)) from exc
         rgb = getattr(record, "rgb_srgb", getattr(item, "rgb", None))
         if isinstance(rgb, np.ndarray):
             result[source_id] = rgb
+            release_full_resolution = getattr(item, "release_full_resolution", None)
+            if callable(release_full_resolution):
+                release_full_resolution()
     return result
 
 
@@ -353,6 +383,11 @@ def publish_png(temp: os.PathLike[str] | str,
     if dest in source_realpaths:
         raise DestinationSourceError("Refusing to publish over an original source file")
 
+    if replace:
+        raise ReplacementDisabledError(
+            "Replacement publication is disabled; choose a new destination instead"
+        )
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not replace:
         _publish_no_replace(temp_path, dest)
@@ -391,10 +426,16 @@ def render_print(preview: PreviewData,
                                   max_render_memory_bytes=settings.max_render_memory_bytes,
                                   compression_level=settings.compression_level)
 
+    if replace:
+        raise ReplacementDisabledError(
+            "Replacement publication is disabled; choose a new destination instead"
+        )
+
     estimate = validate_render_settings(preview, settings)
     width, height = estimate.width, estimate.height
     source_items = tuple(sources)
-    source_map = _source_map(source_items)
+    required_source_ids = {item.source_id for item in preview.cell_assignments}
+    source_map = _source_map(source_items, required_source_ids)
     warnings = _warnings(preview, source_map)
 
     dest = Path(destination).expanduser()
@@ -512,7 +553,7 @@ __all__ = [
     "RENDERER_VERSION", "DEFAULT_STRIP_HEIGHT", "DEFAULT_MAX_RENDER_MEMORY_BYTES",
     "DEFAULT_DPI", "RenderError", "ResourceLimitError", "DiskFullError",
     "DestinationCollisionError", "DestinationSourceError", "ReplacementRaceError",
-    "CancelledRenderError", "RenderSettings", "RenderWarning",
+    "ReplacementDisabledError", "CancelledRenderError", "RenderSettings", "RenderWarning",
     "RenderResourceEstimate", "DestinationSnapshot", "RenderResult",
     "validate_render_settings", "estimate_render_resources", "snapshot_destination",
     "publish_png", "render_print", "render_png",

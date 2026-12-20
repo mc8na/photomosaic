@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, replace
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -13,9 +14,10 @@ import sys
 import threading
 
 from .assignment import AssignmentSettings, build_preview_data, source_from_pool_item, source_item_id
+from .images import ImageError
 from .layout import LayoutSettings, PixelCell, build_layout, partition_axis
 from .pool import ImagePool, NormalizationSettings, PrivateAnalysisCache
-from .renderer import RenderSettings, estimate_render_resources, render_print
+from .renderer import RenderError, RenderSettings, estimate_render_resources, render_print
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -183,8 +185,15 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
                 args.height,
                 settings=layout_settings,
             )
+            preview_kwargs = {}
+            try:
+                if "cancel_event" in inspect.signature(build_preview_data).parameters:
+                    preview_kwargs["cancel_event"] = cancelled
+            except (TypeError, ValueError):
+                pass
             preview = build_preview_data(
                 layout, target.source_id, target.rgb, sources, assignment_settings,
+                **preview_kwargs,
             )
             assignment = preview.assignment
             candidate_results.append({
@@ -206,6 +215,7 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
             })
             if target.source_id == chosen_id:
                 chosen_preview = preview
+            pool.release_full_resolution()
             del preview
             print(json.dumps({
                 "completed_candidates": len(candidate_results),
@@ -268,10 +278,22 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
     return result
 
 
+def _expand_local_paths(files):
+    expanded = []
+    for value in files:
+        path = Path(value).expanduser()
+        if path.is_dir():
+            expanded.extend(sorted((item for item in path.iterdir() if item.is_file()),
+                                   key=lambda item: str(item.resolve())))
+        else:
+            expanded.append(path)
+    return expanded
+
+
 def _run(args):
     if args.command == "compare" and not 1 <= len(args.candidate) <= 3:
         raise ValueError("Select between one and three target candidates")
-    resolved = [Path(path).expanduser().resolve() for path in args.files]
+    resolved = [Path(path).expanduser().resolve() for path in _expand_local_paths(args.files)]
     if len(set(resolved)) != len(resolved):
         raise ValueError("Each input path must be listed only once")
     destinations = [Path(value).expanduser().resolve() for value in
@@ -283,7 +305,8 @@ def _run(args):
     with PrivateAnalysisCache() as cache:
         pool = ImagePool(cache=cache, include_duplicates=args.include_duplicates,
                          settings=NormalizationSettings(approved_color_fallback=args.approve_color_fallback))
-        imported = pool.import_files(args.files)
+        imported = pool.import_files(_expand_local_paths(args.files))
+        pool.verify_sources()
         inventory = _inventory(imported)
         result = {"inventory": inventory, "usable_count": len(pool.usable)}
         if args.command == "import":
@@ -301,7 +324,9 @@ def _run(args):
                     if not args.exclude_target or source_item_id(item) != target.source_id]
         layout = build_layout(target.rgb, [(source.rgb.shape[1], source.rgb.shape[0]) for source in eligible],
                               args.width, args.height, settings=layout_settings)
-        preview = build_preview_data(layout, target.source_id, target.rgb, eligible, assignment_settings)
+        preview = build_preview_data(layout, target.source_id, target.rgb, eligible,
+                                     assignment_settings)
+        pool.release_full_resolution()
         render_settings = RenderSettings(dpi=args.dpi)
         result.update(_assignment_summary(preview.assignment))
         result.update(layout=_layout_summary(layout), blend_strength=preview.blend_strength,
@@ -342,6 +367,6 @@ def main(argv=None):
         result = _run(args)
         print(json.dumps(result, allow_nan=False))
         return 0
-    except (ValueError, OSError, MemoryError) as exc:
+    except (ValueError, OSError, MemoryError, RenderError, ImageError) as exc:
         print(json.dumps({"error": str(exc), "type": type(exc).__name__}), file=sys.stderr)
         return 1

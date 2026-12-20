@@ -4,8 +4,9 @@
 
 Measured on a MacBookPro12,1 (`x86_64`, Darwin 21.6.0), Python 3.11.9,
 NumPy 2.3.2, and SciPy 1.16.1. Each pool used deterministic random 64 x 64
-RGB `uint8` images. The target candidates were the full pool, output size was
-8 x 8, tile shape was square, cell limit was four, and ranking used the
+RGB `uint8` images. The target candidates were the full pool: 4, 8, or 12 synthetic source photos.
+The benchmark grid had exactly 4 target cells (8 x 8 output, square tile shape,
+cell limit 4). Ranking used the
 default T4 assignment settings with pruning enabled and K=5. Pool creation
 was outside the timed interval. Ranking elapsed time used `time.perf_counter`;
 peak process RSS was measured separately for each fresh Python process with
@@ -13,11 +14,11 @@ macOS `/usr/bin/time -l` (includes interpreter and library imports).
 
 ## Results
 
-| Pool photos | Ranking time | Exact targets | Pruned targets | Peak process RSS |
-| ---: | ---: | ---: | ---: | ---: |
-| 4 | 4.14 s | 4 | 0 | 60,145,664 bytes |
-| 8 | 19.43 s | 7 | 1 | 60,375,040 bytes |
-| 12 | 28.61 s | 7 | 5 | 60,448,768 bytes |
+| Pool photos | Target cells | Source images per exact candidate | Ranking time | Exact targets | Pruned targets | Peak process RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 4 | 4 | 4.14 s | 4 | 0 | 60,145,664 bytes |
+| 8 | 4 | 8 | 19.43 s | 7 | 1 | 60,375,040 bytes |
+| 12 | 4 | 12 | 28.61 s | 7 | 5 | 60,448,768 bytes |
 
 The measured workload is a small-grid synthetic benchmark, not a representative
 photo-resolution or full-size-grid guarantee. RSS is dominated by the Python,

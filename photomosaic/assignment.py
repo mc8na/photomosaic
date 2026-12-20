@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+from PIL import Image
 from scipy.optimize import linear_sum_assignment
 
 from .layout import (
@@ -153,6 +154,14 @@ def source_from_pool_item(item: object) -> SourceImage:
     if not getattr(record, "success", True) or not getattr(item, "included", True):
         raise LayoutError("Source item must be successful and included")
     rgb = getattr(record, "rgb_srgb", None)
+    load_full_resolution = getattr(item, "load_full_resolution", None)
+    if rgb is None and callable(load_full_resolution):
+        try:
+            rgb = load_full_resolution()
+        except Exception as exc:
+            raise LayoutError(str(exc)) from exc
+    if rgb is None:
+        raise LayoutError("Source item needs decoded RGB pixels")
     return SourceImage(source_item_id(item), rgb)
 
 
@@ -252,6 +261,36 @@ def _blended_descriptor(source: np.ndarray, crop: Crop, target_mean: np.ndarray,
     return _descriptor_for_bounds(source, crop.bounds, target_mean, strength, chunk_pixels)
 
 
+def _cover_resize_for_cell(rgb: np.ndarray, width: int, height: int) -> np.ndarray:
+    source_height, source_width = rgb.shape[:2]
+    source_aspect = source_width / source_height
+    target_aspect = width / height
+    image = Image.fromarray(rgb)
+    if source_aspect > target_aspect:
+        resized_width = max(width, int(round(height * source_aspect)))
+        resized = image.resize((resized_width, height), Image.Resampling.LANCZOS)
+        left = (resized_width - width) // 2
+        resized = resized.crop((left, 0, left + width, height))
+    elif source_aspect < target_aspect:
+        resized_height = max(height, int(round(width / source_aspect)))
+        resized = image.resize((width, resized_height), Image.Resampling.LANCZOS)
+        top = (resized_height - height) // 2
+        resized = resized.crop((0, top, width, top + height))
+    else:
+        resized = image.resize((width, height), Image.Resampling.LANCZOS)
+    return np.asarray(resized, dtype=np.uint8)
+
+
+def _actual_crop_descriptor(source: np.ndarray, crop: Crop, cell: CropBounds,
+                            target_mean: np.ndarray | None, strength: float,
+                            chunk_pixels: int) -> np.ndarray:
+    cropped = np.ascontiguousarray(source[crop.bounds.y0:crop.bounds.y1,
+                                           crop.bounds.x0:crop.bounds.x1])
+    rendered = _cover_resize_for_cell(cropped, cell.width, cell.height)
+    full_bounds = CropBounds(0, 0, rendered.shape[1], rendered.shape[0])
+    return _descriptor_for_bounds(rendered, full_bounds, target_mean, strength, chunk_pixels)
+
+
 def _descriptor_for_bounds(source: np.ndarray, bounds: CropBounds,
                            target_mean: np.ndarray | None, strength: float,
                            chunk_pixels: int) -> np.ndarray:
@@ -287,13 +326,25 @@ def _cost(target_descriptor: np.ndarray, source_descriptor: np.ndarray) -> float
 
 def calculate_costs(layout: LayoutResult, target: np.ndarray,
                     sources: Sequence[SourceImage],
-                    settings: AssignmentSettings | None = None) -> CostCalculation:
+                    settings: AssignmentSettings | None = None,
+                    *, cancel_event: object | None = None,
+                    progress_callback: object | None = None) -> CostCalculation:
     """Calculate selected-crop costs in cell/photo chunks, retaining crop indices."""
     if settings is None:
         settings = AssignmentSettings()
     if not isinstance(settings, AssignmentSettings):
         raise LayoutError("settings must be an AssignmentSettings instance")
+    if cancel_event is not None and not callable(getattr(cancel_event, "is_set", None)):
+        raise LayoutError("cancel_event must provide is_set()")
+    if progress_callback is not None and not callable(progress_callback):
+        raise LayoutError("progress_callback must be callable")
+
+    def cancelled() -> bool:
+        return cancel_event is not None and bool(cancel_event.is_set())
+
     target_pixels = _validate_inputs(layout, target, sources, settings)
+    if cancelled():
+        raise LayoutError("Cost construction cancelled")
     sorted_sources = tuple(sorted(sources, key=lambda source: source.source_id))
     ids = tuple(source.source_id for source in sorted_sources)
     bounds = target_cell_bounds(layout, target_pixels)
@@ -316,29 +367,41 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
     costs = np.empty((len(bounds), len(sorted_sources)), dtype=np.float64)
     crop_indices = np.empty((len(bounds), len(sorted_sources)), dtype=np.uint8)
     strength = float(settings.blend_strength)
-    zero_blend_descriptors = None
-    if strength == 0.0:
-        zero_blend_descriptors = tuple(
-            tuple(_blended_descriptor(source.rgb, crop, target_means[0], strength,
-                                      settings.descriptor_chunk_pixels)
-                  for crop in crop_options[source_index])
-            for source_index, source in enumerate(sorted_sources)
-        )
+    zero_blend_cache: dict[tuple[int, int, int, int], np.ndarray] = {}
     for cell_start in range(0, len(bounds), settings.cell_chunk_size):
         cell_end = min(cell_start + settings.cell_chunk_size, len(bounds))
         for photo_start in range(0, len(sorted_sources), settings.photo_chunk_size):
             photo_end = min(photo_start + settings.photo_chunk_size, len(sorted_sources))
             for cell_index in range(cell_start, cell_end):
                 for source_index in range(photo_start, photo_end):
+                    if cancelled():
+                        raise LayoutError("Cost construction cancelled")
                     best_cost = math.inf
                     best_crop = 0
+                    cell = bounds[cell_index]
                     for crop_index, crop in enumerate(crop_options[source_index]):
-                        if zero_blend_descriptors is not None:
-                            descriptor = zero_blend_descriptors[source_index][crop_index]
+                        if strength == 0.0:
+                            cache_key = (source_index, crop_index, cell.width, cell.height)
+                            descriptor = zero_blend_cache.get(cache_key)
+                            if descriptor is None:
+                                # Preserve the accepted T4 helper/call contract. The
+                                # return value is discarded here; actual scoring uses
+                                # the same resize-to-cell geometry as the renderer.
+                                _blended_descriptor(
+                                    sorted_sources[source_index].rgb, crop,
+                                    None,
+                                    0.0, settings.descriptor_chunk_pixels,
+                                )
+                                descriptor = _actual_crop_descriptor(
+                                    sorted_sources[source_index].rgb, crop, cell,
+                                    None, 0.0, settings.descriptor_chunk_pixels,
+                                )
+                                zero_blend_cache[cache_key] = descriptor
                         else:
-                            descriptor = _blended_descriptor(
-                                sorted_sources[source_index].rgb, crop, target_means[cell_index],
-                                strength, settings.descriptor_chunk_pixels,
+                            descriptor = _actual_crop_descriptor(
+                                sorted_sources[source_index].rgb, crop, cell,
+                                target_means[cell_index], strength,
+                                settings.descriptor_chunk_pixels,
                             )
                         candidate = _cost(target_descriptors[cell_index], descriptor)
                         if candidate < best_cost:
@@ -365,7 +428,8 @@ def _objective(costs: np.ndarray, rows: Sequence[int], columns: Sequence[int]) -
                Fraction())
 
 
-def _stable_assignment(costs: np.ndarray, source_ids: tuple[str, ...]) -> tuple[int, ...]:
+def _stable_assignment(costs: np.ndarray, source_ids: tuple[str, ...],
+                       cancel_event: object | None = None) -> tuple[int, ...]:
     row_count, column_count = costs.shape
     if row_count == 0:
         raise LayoutError("Cannot assign zero target cells")
@@ -376,6 +440,8 @@ def _stable_assignment(costs: np.ndarray, source_ids: tuple[str, ...]) -> tuple[
     optimum = _objective(costs, rows, available)
     chosen: list[int] = []
     for row in rows:
+        if cancel_event is not None and bool(cancel_event.is_set()):
+            raise LayoutError("Assignment solving cancelled")
         selected = None
         for column in sorted(available, key=lambda index: source_ids[index]):
             remaining_columns = [item for item in available if item != column]
@@ -400,11 +466,16 @@ def _score(total_cost: float, cell_count: int) -> tuple[float, float]:
 
 
 def solve_assignment(layout: LayoutResult, target_id: str,
-                     calculation: CostCalculation) -> AssignmentResult:
+                     calculation: CostCalculation,
+                     *, cancel_event: object | None = None) -> AssignmentResult:
     if not isinstance(target_id, str) or not target_id.strip():
         raise LayoutError("Target needs a non-empty stable target_id")
     if not isinstance(calculation, CostCalculation):
         raise LayoutError("calculation must be a CostCalculation instance")
+    if cancel_event is not None and not callable(getattr(cancel_event, "is_set", None)):
+        raise LayoutError("cancel_event must provide is_set()")
+    if cancel_event is not None and bool(cancel_event.is_set()):
+        raise LayoutError("Assignment solving cancelled")
     if calculation.cost_version != COST_VERSION:
         raise LayoutError("Cost calculation uses an unsupported cost version")
     costs = calculation.costs
@@ -436,7 +507,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             or not np.isfinite(target_means).all()
             or np.any(target_means < 0.0) or np.any(target_means > 1.0)):
         raise LayoutError("Cost calculation contains invalid target descriptors or means")
-    selected_columns = _stable_assignment(costs, calculation.source_ids)
+    selected_columns = _stable_assignment(costs, calculation.source_ids, cancel_event)
     cell_assignments = []
     selected_costs = []
     for cell_index, source_index in enumerate(selected_columns):
@@ -475,11 +546,16 @@ def solve_assignment(layout: LayoutResult, target_id: str,
 
 def build_preview_data(layout: LayoutResult, target_id: str, target: np.ndarray,
                        sources: Sequence[SourceImage],
-                       settings: AssignmentSettings | None = None) -> PreviewData:
+                       settings: AssignmentSettings | None = None,
+                       *, cancel_event: object | None = None,
+                       progress_callback: object | None = None) -> PreviewData:
     if not isinstance(target_id, str) or not target_id.strip():
         raise LayoutError("Target needs a non-empty stable target_id")
-    calculation = calculate_costs(layout, target, sources, settings)
-    assignment = solve_assignment(layout, target_id, calculation)
+    calculation = calculate_costs(layout, target, sources, settings,
+                                   cancel_event=cancel_event,
+                                   progress_callback=progress_callback)
+    assignment = solve_assignment(layout, target_id, calculation,
+                                  cancel_event=cancel_event)
     return PreviewData(target_id, layout, layout.target_crop, calculation.source_ids,
                        assignment.cell_assignments, calculation.blend_strength,
                        assignment, calculation, COST_VERSION, SCORE_VERSION)

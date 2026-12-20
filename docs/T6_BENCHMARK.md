@@ -21,6 +21,8 @@ temporary directory and decoded only by the renderer's own validation path.
 ## Result
 
 - Output: 4000 x 3000 pixels (12 MP)
+- Grid: 16 target cells
+- Sources: 8 synthetic 400 x 300 RGB images
 - PNG size: 35,736,113 bytes
 - Wall time: 22.455 seconds
 - Peak process RSS: 9,765,632 bytes (approximately 9.77 MB)

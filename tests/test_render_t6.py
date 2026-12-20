@@ -87,34 +87,32 @@ class T6RenderTests(unittest.TestCase):
                 rendered = output[cell.y0:cell.y1, cell.x0:cell.x1]
                 self.assertLess(np.max(np.abs(rendered.mean(axis=(0, 1)) - expected)), 8)
 
-    def test_existing_destination_requires_explicit_no_replace_and_replace_race_is_refused(self):
+    def test_existing_destination_requires_no_replace_and_replace_is_disabled(self):
         preview, _, sources = self.make_preview()
         with tempfile.TemporaryDirectory() as directory:
             destination = Path(directory) / "mosaic.png"
-            destination.write_bytes(b"existing")
+            original = b"existing"
+            destination.write_bytes(original)
             with self.assertRaises(photomosaic.DestinationCollisionError):
                 photomosaic.render_print(preview, sources, destination)
 
             snapshot = photomosaic.snapshot_destination(destination)
-            destination.write_bytes(b"changed")
-            with self.assertRaises(photomosaic.ReplacementRaceError):
+            with self.assertRaises(photomosaic.ReplacementDisabledError):
                 photomosaic.render_print(preview, sources, destination,
                                          replace=True,
                                          expected_destination=snapshot)
-            self.assertEqual(destination.read_bytes(), b"changed")
+            self.assertEqual(destination.read_bytes(), original)
 
-    def test_approved_replacement_publishes_after_snapshot_still_matches(self):
+    def test_publish_png_rejects_replace_before_destination_changes(self):
         preview, _, sources = self.make_preview()
         with tempfile.TemporaryDirectory() as directory:
             destination = Path(directory) / "mosaic.png"
             destination.write_bytes(b"existing")
-            snapshot = photomosaic.snapshot_destination(destination)
-            result = photomosaic.render_print(preview, sources, destination,
-                                              replace=True,
-                                              expected_destination=snapshot)
-            self.assertTrue(Path(result.destination).is_file())
-            with Image.open(destination) as image:
-                self.assertEqual(image.format, "PNG")
+            temp = Path(directory) / "pending.png"
+            temp.write_bytes(b"pending")
+            with self.assertRaises(photomosaic.ReplacementDisabledError):
+                photomosaic.publish_png(temp, destination, replace=True)
+            self.assertEqual(destination.read_bytes(), b"existing")
 
     def test_cross_filesystem_publish_is_completed_via_destination_temporary_file(self):
         preview, _, sources = self.make_preview()
@@ -187,7 +185,7 @@ class T6RenderTests(unittest.TestCase):
                                         "sRGB|SRGB"):
                 photomosaic.renderer._validate_temp_png(untagged, 2, 2, 300)
 
-    def test_absent_destination_created_after_approval_is_refused(self):
+    def test_absent_destination_is_not_created_by_disabled_replace(self):
         preview, _, sources = self.make_preview()
         with tempfile.TemporaryDirectory() as directory:
             destination = Path(directory) / "mosaic.png"
@@ -205,12 +203,13 @@ class T6RenderTests(unittest.TestCase):
 
             with patch("photomosaic.renderer.snapshot_destination",
                        side_effect=snapshot_with_race):
-                with self.assertRaises(photomosaic.ReplacementRaceError):
+                with self.assertRaises(photomosaic.ReplacementDisabledError):
                     photomosaic.publish_png(temp,
                                             destination,
                                             replace=True,
                                             expected_destination=None)
-            self.assertEqual(destination.read_bytes(), b"created-during-render")
+            self.assertFalse(destination.exists())
+            self.assertEqual(calls, 0)
 
     def test_disk_full_during_temporary_file_setup_is_actionable(self):
         preview, _, sources = self.make_preview()
@@ -221,7 +220,7 @@ class T6RenderTests(unittest.TestCase):
                     photomosaic.render_print(preview, sources,
                                              Path(directory) / "mosaic.png")
 
-    def test_replacement_raises_on_first_destination_race(self):
+    def test_replace_refuses_changed_destination_before_publish(self):
         preview, _, sources = self.make_preview()
         with tempfile.TemporaryDirectory() as directory:
             destination = Path(directory) / "mosaic.png"
@@ -230,7 +229,7 @@ class T6RenderTests(unittest.TestCase):
             destination.write_bytes(b"two")
             temp = Path(directory) / "pending.png"
             temp.write_bytes(b"pending")
-            with self.assertRaises(photomosaic.ReplacementRaceError):
+            with self.assertRaises(photomosaic.ReplacementDisabledError):
                 photomosaic.publish_png(temp,
                                         destination,
                                         replace=True,

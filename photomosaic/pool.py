@@ -70,6 +70,15 @@ class NormalizationSettings:
             raise ValueError("decoded_pixel_limit must be at least 1")
 
 
+@dataclass(frozen=True)
+class SourceSnapshot:
+    content_hash: str
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+
+
 @dataclass
 class PoolItem:
     record: ImageRecord
@@ -78,10 +87,90 @@ class PoolItem:
     duplicate_group: str | None = None
     included: bool = True
     thumbnail: np.ndarray | None = None
+    snapshot: SourceSnapshot | None = None
+    normalization: NormalizationSettings | None = None
+    full_resolution_released: bool = False
 
     @property
     def path(self) -> str:
         return self.record.path
+
+    def load_full_resolution(self) -> np.ndarray:
+        if not self.record.success:
+            raise ImageError("missing_file", "Cannot load a failed source")
+        if self.record.rgb_srgb is not None:
+            return self.record.rgb_srgb
+        if self.snapshot is None:
+            raise ImageError("missing_file", "Source has no verification snapshot")
+        source = Path(self.record.path)
+        if not source.is_file():
+            raise ImageError("missing_file", f"Source file is missing: {source}")
+        state_before = source.stat()
+        digest = hashlib.sha256()
+        with tempfile.NamedTemporaryFile(prefix=".photomosaic-source-",
+                                         suffix=source.suffix) as copy:
+            with source.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    copy.write(chunk)
+            copy.flush()
+            state_after = source.stat()
+            before_key = (state_before.st_dev, state_before.st_ino,
+                          state_before.st_size, state_before.st_mtime_ns)
+            after_key = (state_after.st_dev, state_after.st_ino,
+                         state_after.st_size, state_after.st_mtime_ns)
+            if before_key != after_key:
+                raise ImageError("corrupt_input", f"Source changed while it was being reloaded: {source}")
+            current = SourceSnapshot(digest.hexdigest(), *before_key)
+            if current != self.snapshot:
+                raise ImageError("corrupt_input", f"Source changed after import: {source}")
+            settings = self.normalization or NormalizationSettings()
+            record = decode_image(copy.name, decoded_pixel_limit=settings.decoded_pixel_limit,
+                                  approved_color_fallback=settings.approved_color_fallback)
+        if not record.success:
+            raise record.error or ImageError("corrupt_input", f"Could not reload source: {source}")
+        if record.rgb_srgb is None:
+            raise ImageError("corrupt_input", f"Source reload produced no RGB data: {source}")
+        final_state = source.stat()
+        final_key = (final_state.st_dev, final_state.st_ino,
+                     final_state.st_size, final_state.st_mtime_ns)
+        if final_key != before_key:
+            raise ImageError("corrupt_input", f"Source changed while it was being reloaded: {source}")
+        record.path = str(source)
+        self.record.rgb_srgb = record.rgb_srgb
+        self.full_resolution_released = False
+        return record.rgb_srgb
+
+    def release_full_resolution(self) -> bool:
+        if self.record.rgb_srgb is None:
+            return False
+        self.record.rgb_srgb = None
+        self.full_resolution_released = True
+        return True
+
+    def verify(self) -> None:
+        if not self.record.success:
+            raise ImageError("missing_file", "Cannot verify a failed source")
+        if self.snapshot is None:
+            raise ImageError("missing_file", "Source has no verification snapshot")
+        source = Path(self.record.path)
+        if not source.is_file():
+            raise ImageError("missing_file", f"Source file is missing: {source}")
+        state_before = source.stat()
+        digest = hashlib.sha256()
+        with source.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        state_after = source.stat()
+        before_key = (state_before.st_dev, state_before.st_ino,
+                      state_before.st_size, state_before.st_mtime_ns)
+        after_key = (state_after.st_dev, state_after.st_ino,
+                     state_after.st_size, state_after.st_mtime_ns)
+        if before_key != after_key:
+            raise ImageError("corrupt_input", f"Source changed while it was being verified: {source}")
+        current = SourceSnapshot(digest.hexdigest(), *before_key)
+        if current != self.snapshot:
+            raise ImageError("corrupt_input", f"Source changed after import: {source}")
 
 
 @dataclass
@@ -334,9 +423,20 @@ class ImagePool:
         self,
         paths: Iterable[str | Path],
         include_duplicates: bool | None = None,
+        *,
+        cancel_event: object | None = None,
+        progress_callback: object | None = None,
     ) -> list[PoolItem]:
         if include_duplicates is not None:
             self.include_duplicates = include_duplicates
+        if cancel_event is not None and not callable(getattr(cancel_event, "is_set", None)):
+            raise ValueError("cancel_event must provide is_set()")
+        if progress_callback is not None and not callable(progress_callback):
+            raise ValueError("progress_callback must be callable")
+
+        def cancelled() -> bool:
+            return cancel_event is not None and bool(cancel_event.is_set())
+
         incoming = [Path(path) for path in paths]
         if len(incoming) > self.limits.max_files_per_import:
             allowed = incoming[: self.limits.max_files_per_import]
@@ -346,6 +446,8 @@ class ImagePool:
             rejected = []
 
         imported: list[PoolItem] = []
+        if progress_callback:
+            progress_callback({"completed": 0, "total": len(incoming), "stage": "inventory"})
         for source in rejected:
             if len(self.items) >= self.limits.max_pool_count:
                 error = ImageError("pool_limit", f"Pool count limit of {self.limits.max_pool_count} reached")
@@ -357,7 +459,9 @@ class ImagePool:
                 self.items.append(item)
                 imported.append(item)
 
-        for source in allowed:
+        for source_index, source in enumerate(allowed, start=1):
+            if cancelled():
+                break
             if len(self.items) >= self.limits.max_pool_count:
                 record = ImageRecord(
                     path=str(source),
@@ -378,26 +482,59 @@ class ImagePool:
                         record = ImageRecord(path=str(source), success=False, error=ImageError("pool_limit", f"File exceeds per-file byte limit of {self.limits.max_file_bytes}"))
                         digest = None
                     else:
-                        digest = content_hash(source)
-                        record = probe_image(source, decoded_pixel_limit=self.settings.decoded_pixel_limit)
-                        if record.success:
-                            analysis_pixels = record.size[0] * record.size[1] if record.size else 0
-                            if (analysis_pixels > self.limits.analysis_resource_pixels
-                                    or self._analysis_resource_pixels_used + analysis_pixels > self.limits.analysis_resource_pixels):
-                                record.success = False
-                                record.error = ImageError("analysis_resource_limit", f"Analysis-resource limit of {self.limits.analysis_resource_pixels} pixels reached")
+                        state_before = source.stat()
+                        digest_engine = hashlib.sha256()
+                        with tempfile.NamedTemporaryFile(prefix=".photomosaic-import-",
+                                                         suffix=source.suffix) as copy:
+                            with source.open("rb") as stream:
+                                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                    digest_engine.update(chunk)
+                                    copy.write(chunk)
+                            copy.flush()
+                            state_after = source.stat()
+                            before_key = (state_before.st_dev, state_before.st_ino,
+                                          state_before.st_size, state_before.st_mtime_ns)
+                            after_key = (state_after.st_dev, state_after.st_ino,
+                                         state_after.st_size, state_after.st_mtime_ns)
+                            if before_key != after_key:
+                                record = ImageRecord(path=str(source), success=False,
+                                                     error=ImageError("corrupt_input", "Source changed while it was being imported"))
+                                digest = None
                             else:
-                                record = decode_image(source, decoded_pixel_limit=self.settings.decoded_pixel_limit, approved_color_fallback=self.settings.approved_color_fallback)
+                                digest = digest_engine.hexdigest()
+                                record = probe_image(copy.name, decoded_pixel_limit=self.settings.decoded_pixel_limit)
                                 if record.success:
-                                    final_digest = content_hash(source)
-                                    if final_digest != digest:
-                                        record = ImageRecord(path=str(source), success=False, error=ImageError("corrupt_input", "Source changed while it was being imported"))
-                                        digest = None
+                                    analysis_pixels = record.size[0] * record.size[1] if record.size else 0
+                                    if (analysis_pixels > self.limits.analysis_resource_pixels
+                                            or self._analysis_resource_pixels_used + analysis_pixels > self.limits.analysis_resource_pixels):
+                                        record.success = False
+                                        record.error = ImageError("analysis_resource_limit", f"Analysis-resource limit of {self.limits.analysis_resource_pixels} pixels reached")
+                                    else:
+                                        record = decode_image(copy.name, decoded_pixel_limit=self.settings.decoded_pixel_limit,
+                                                              approved_color_fallback=self.settings.approved_color_fallback)
+                                        if record.success:
+                                            record.path = str(source)
+                                            final_state = source.stat()
+                                            final_key = (final_state.st_dev, final_state.st_ino,
+                                                         final_state.st_size, final_state.st_mtime_ns)
+                                            if final_key != before_key:
+                                                record = ImageRecord(path=str(source), success=False,
+                                                                     error=ImageError("corrupt_input", "Source changed while it was being imported"))
+                                                digest = None
             except (OSError, MemoryError) as exc:
                 record = ImageRecord(path=str(source), success=False, error=ImageError("memory_error" if isinstance(exc, MemoryError) else "corrupt_input", str(exc)))
                 digest = None
 
-            item = PoolItem(record=record, content_hash=digest)
+            snapshot = None
+            if record.success and digest:
+                try:
+                    state = source.stat()
+                    snapshot = SourceSnapshot(digest, state.st_dev, state.st_ino,
+                                              state.st_size, state.st_mtime_ns)
+                except OSError:
+                    snapshot = None
+            item = PoolItem(record=record, content_hash=digest, snapshot=snapshot,
+                            normalization=self.settings)
             if digest:
                 group = self.duplicate_groups.get(digest)
                 item.duplicate = group is not None
@@ -422,6 +559,7 @@ class ImagePool:
                 else:
                     self._analysis_resource_pixels_used += analysis_pixels
                     item.thumbnail = thumbnail
+                    item.release_full_resolution()
             if digest:
                 group = self.duplicate_groups.get(digest)
                 if group:
@@ -431,7 +569,24 @@ class ImagePool:
                         and candidate.record.success
                         and candidate.included
                     )
+            if progress_callback:
+                progress_callback({"completed": source_index, "total": len(incoming),
+                                   "stage": "importing"})
+        if progress_callback:
+            progress_callback({"completed": len(imported), "total": len(incoming),
+                               "stage": "cancelled" if cancelled() else "complete"})
         return imported
+
+    def release_full_resolution(self) -> int:
+        released = 0
+        for item in self.items:
+            if item.release_full_resolution():
+                released += 1
+        return released
+
+    def verify_sources(self) -> None:
+        for item in self.usable:
+            item.verify()
 
     def set_duplicate_inclusion(self, content_hash: str, included: bool) -> None:
         self._include_by_hash[content_hash] = included
@@ -472,6 +627,7 @@ __all__ = [
     "PoolLimits",
     "NormalizationSettings",
     "PoolItem",
+    "SourceSnapshot",
     "DuplicateGroup",
     "PrivateAnalysisCache",
     "SessionCache",
