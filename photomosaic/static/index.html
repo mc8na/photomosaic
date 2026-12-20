@@ -26,7 +26,7 @@
         <p class="eyebrow">LOCAL WORKSPACE / PRINT MOSAIC</p>
         <h1 id="pageTitle">Make a photograph<br><em>from photographs.</em></h1>
       </div>
-      <p class="intro-note">Your source files stay where they are. This page reads only an explicitly authorized folder or files you choose to upload.</p>
+      <p class="intro-note">Folder imports read photos in place. Uploads and Photos albums are copied to temporary private session storage; originals are not moved.</p>
     </section>
 
     <nav class="workflow" aria-label="Workflow stages">
@@ -57,6 +57,7 @@
             <button id="browseFolder" class="button secondary" type="button" disabled>Browse</button>
             <button id="authorizeFolder" class="button secondary" type="submit" disabled>Authorize</button>
           </div>
+          <p id="authorizeHint" class="field-note" role="status" aria-live="polite">Enter an absolute folder path to enable Authorize.</p>
           <label class="checkline"><input id="recursiveFolder" type="checkbox" checked> Include subfolders</label>
           <p id="authorizedRoot" class="field-note">No folder authorized.</p>
           <button id="scanFolder" class="button dark" type="button" disabled>Import authorized folder</button>
@@ -69,14 +70,14 @@
           <label class="checkline"><input id="photosConsent" type="checkbox"> Allow temporary copies of this album's originals in private session storage</label>
           <p class="field-note">macOS only. Photos may download iCloud originals. Large albums may reach the existing analysis or storage limits.</p>
           <button id="importPhotos" class="button dark" type="submit" disabled>Import Photos album</button>
+          <p id="photosHint" class="field-note" role="status" aria-live="polite">Choose a Photos album and allow temporary copies to enable import.</p>
         </form>
 
         <form id="uploadForm" class="intake-route">
           <div class="route-head"><span class="route-index">C</span><h3>Upload selected files</h3></div>
-          <label for="fileInput">Photographs</label>
-          <input id="fileInput" name="files" type="file" accept="image/*,.heic,.heif,.mpo,.ppm" multiple>
+          <input id="fileInput" class="visually-hidden" name="files" type="file" accept="image/*,.heic,.heif,.mpo,.ppm" multiple tabindex="-1" aria-hidden="true">
           <button id="dropTarget" class="drop-target" type="button" aria-describedby="uploadSelection">Drop photo files here or choose files</button>
-          <p id="uploadSelection" class="field-note" role="status" aria-live="polite">Up to 1,500 files; 100 MB per file; 8 GB private session storage.</p>
+          <p id="uploadSelection" class="field-note" role="status" aria-live="polite">Choose or drop files to enable upload. Up to 1,500 files; 100 MB per file; 8 GB private session storage.</p>
           <button id="uploadAndImport" class="button dark" type="submit" disabled>Upload and import</button>
         </form>
       </div>
@@ -166,6 +167,7 @@
           <div id="dimensionReadout" class="dimension-readout">Actual dimensions appear after target selection.</div>
           <button id="runComparison" class="button accent" type="button" disabled>Compare selected targets</button>
         </fieldset>
+        <p id="settingsHint" class="field-note settings-hint" role="status" aria-live="polite">Import at least one usable photo to enable mosaic settings.</p>
       </div>
 
       <div id="compareProgress" class="progress-block" hidden>
@@ -191,6 +193,7 @@
         <select id="finalTarget" disabled><option value="">Choose after comparison</option></select>
         <button id="makePreview" class="button dark" type="button" disabled>Build private preview</button>
       </div>
+      <p id="proofHint" class="field-note" role="status" aria-live="polite">Compare targets to choose a final target and build a preview.</p>
       <div id="previewProgress" class="progress-block" hidden>
         <div class="progress-label"><strong>Building preview</strong><span id="previewProgressText">Validating sources and rendering a review image</span></div>
         <progress max="1" value="0.45">45%</progress>

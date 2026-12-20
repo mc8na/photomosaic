@@ -14,6 +14,7 @@ class Element {
     this.textContent = "";
     this.disabled = false;
     this.checked = false;
+    this.dataset = {};
     this.classList = { add() {}, remove() {} };
   }
   addEventListener(type, handler) { (this.handlers[type] ||= []).push(handler); }
@@ -109,6 +110,27 @@ test("browse fills the path without authorizing; cancellation and errors preserv
   assert.equal(authorization.url, "/api/authorize-folder");
   assert.equal(authorization.payload.recursive, false);
   assert.equal(app.element("scanFolder").disabled, false);
+});
+
+test("folder authorization requires an absolute path and explains the disabled state", async () => {
+  const app = setup();
+  app.evaluate("updateFolderAuthorization()");
+  assert.equal(app.element("authorizeFolder").disabled, true);
+  assert.match(app.element("authorizeFolder").dataset.disabledReason, /absolute folder path/);
+  assert.match(app.element("authorizeHint").textContent, /absolute folder path/);
+
+  app.element("folderPath").value = "Pictures/Collection";
+  await app.element("folderPath").emit("input");
+  assert.equal(app.element("authorizeFolder").disabled, true);
+  let authorizationCalls = 0;
+  app.context.globalPost = async () => { authorizationCalls += 1; return {}; };
+  await app.element("folderForm").emit("submit");
+  assert.equal(authorizationCalls, 0);
+
+  app.element("folderPath").value = "/Users/example/Pictures/Collection";
+  await app.element("folderPath").emit("input");
+  assert.equal(app.element("authorizeFolder").disabled, false);
+  assert.equal(app.element("authorizeHint").hidden, true);
 });
 
 test("drop accepts individual files and rejects directories and unverifiable items", async () => {

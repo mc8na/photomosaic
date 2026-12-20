@@ -48,6 +48,73 @@ function formatBytes(bytes) {
   return `${value.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${units[unit]}`;
 }
 
+function setDisabled(id, disabled, reason = "") {
+  const control = byId(id);
+  control.disabled = disabled;
+  if (disabled && reason) control.dataset.disabledReason = reason;
+  else delete control.dataset.disabledReason;
+
+  const wrapper = control.parentElement?.classList.contains("disabled-control")
+    ? control.parentElement
+    : null;
+  if (!control.parentNode) return;
+  if (disabled && reason) {
+    const hint = wrapper || document.createElement("span");
+    if (!wrapper) {
+      hint.className = "disabled-control";
+      hint.tabIndex = 0;
+      hint.setAttribute("role", "group");
+      hint.setAttribute("aria-label", control.textContent.trim());
+      const tooltip = document.createElement("span");
+      tooltip.className = "disabled-tooltip";
+      tooltip.id = `disabled-reason-${id}`;
+      tooltip.setAttribute("role", "tooltip");
+      control.before(hint);
+      hint.append(control, tooltip);
+      hint.setAttribute("aria-describedby", tooltip.id);
+    }
+    hint.querySelector(".disabled-tooltip").textContent = reason;
+  } else if (!disabled && wrapper) {
+    wrapper.before(control);
+    wrapper.remove();
+  }
+}
+
+function updateFolderAuthorization(connected = Boolean(state.session)) {
+  const folder = byId("folderPath").value.trim();
+  const valid = folder.startsWith("/");
+  const disabled = !connected || !valid;
+  setDisabled("authorizeFolder", disabled, !connected
+    ? "Start a private session to authorize a folder."
+    : "Enter an absolute folder path to enable authorization.");
+  byId("authorizeHint").textContent = !connected
+    ? "Start a private session to authorize a folder."
+    : valid ? "" : "Enter an absolute folder path to enable Authorize.";
+  byId("authorizeHint").hidden = !disabled;
+}
+
+function updatePhotosImport() {
+  const connected = Boolean(state.session);
+  const hasAlbum = Boolean(state.photosAlbum);
+  const consent = byId("photosConsent").checked;
+  const disabled = !connected || !hasAlbum || !consent;
+  const reason = !connected ? "Start a private session to import a Photos album."
+    : !hasAlbum ? "Choose a Photos album first."
+      : "Allow temporary copies of the album originals to enable import.";
+  setDisabled("importPhotos", disabled, reason);
+  byId("photosHint").textContent = reason;
+  byId("photosHint").hidden = !disabled;
+}
+
+function updateUploadImport() {
+  const connected = Boolean(state.session);
+  const disabled = !connected || state.uploading || !state.selectedFiles.length;
+  const reason = !connected ? "Start a private session to upload photos."
+    : state.uploading ? "Wait for the current upload to finish."
+      : "Choose or drop photo files to enable upload.";
+  setDisabled("uploadAndImport", disabled, reason);
+}
+
 function displayName(path) {
   if (state.uploadNames.has(String(path))) return state.uploadNames.get(String(path));
   return String(path || "Unknown file").split(/[\\/]/).filter(Boolean).pop() || "Unknown file";
@@ -61,15 +128,19 @@ function setConnected(connected, message) {
   const indicator = byId("connectionStatus");
   indicator.textContent = message;
   indicator.className = `connection ${connected ? "online" : "offline"}`;
-  byId("authorizeFolder").disabled = !connected;
-  byId("browseFolder").disabled = !connected;
-  byId("browsePhotos").disabled = !connected;
-  byId("importPhotos").disabled = !connected || !state.photosAlbum || !byId("photosConsent").checked;
-  byId("scanFolder").disabled = !connected || !state.root;
-  byId("uploadAndImport").disabled = !connected || state.uploading || !state.selectedFiles.length;
-  byId("dropTarget").disabled = !connected || state.uploading;
+  updateFolderAuthorization(connected);
+  setDisabled("browseFolder", !connected, "Start a private session to browse for a folder.");
+  setDisabled("browsePhotos", !connected, "Start a private session to browse Photos albums.");
+  updatePhotosImport();
+  setDisabled("scanFolder", !connected || !state.root, !connected
+    ? "Start a private session to import a folder."
+    : "Authorize a local folder first.");
+  updateUploadImport();
+  setDisabled("dropTarget", !connected || state.uploading, !connected
+    ? "Start a private session to choose or drop photos."
+    : "Wait for the current upload to finish.");
   byId("fileInput").disabled = !connected || state.uploading;
-  byId("endSession").disabled = false;
+  setDisabled("endSession", false);
   byId("footerSession").textContent = connected ? "Token held in memory only" : "No active session";
 }
 
@@ -109,7 +180,7 @@ function clearPreview() {
   byId("gridApprovalRow").hidden = true;
   byId("approveWarnings").checked = false;
   byId("approveGrid").checked = false;
-  byId("renderButton").disabled = true;
+  setDisabled("renderButton", true, "Build a private preview before rendering.");
   byId("renderResult").textContent = "";
   byId("renderResult").className = "render-result";
 }
@@ -131,14 +202,18 @@ async function discardPreview() {
 
 function updateRenderButton() {
   if (!state.preview) {
-    byId("renderButton").disabled = true;
+    setDisabled("renderButton", true, "Build a private preview before rendering.");
     return;
   }
   const needsWarningApproval = state.preview.warnings.length > 0;
   const needsGridApproval = state.preview.layout.mismatch_requires_approval;
-  byId("renderButton").disabled = !byId("destinationPath").value.trim()
+  const disabled = !byId("destinationPath").value.trim()
     || (needsWarningApproval && !byId("approveWarnings").checked)
     || (needsGridApproval && !byId("approveGrid").checked);
+  const reason = !byId("destinationPath").value.trim() ? "Enter a new output PNG path."
+    : needsWarningApproval && !byId("approveWarnings").checked ? "Approve the preview warnings first."
+      : needsGridApproval && !byId("approveGrid").checked ? "Approve the grid mismatch first." : "";
+  setDisabled("renderButton", disabled, reason);
 }
 
 function clearComparison() {
@@ -149,8 +224,9 @@ function clearComparison() {
   byId("comparisonResults").replaceChildren();
   byId("rmseNotice").hidden = true;
   byId("finalTarget").replaceChildren(new Option("Choose after comparison", ""));
-  byId("finalTarget").disabled = true;
-  byId("makePreview").disabled = true;
+  setDisabled("finalTarget", true, "Compare targets before choosing a final target.");
+  setDisabled("makePreview", true, "Choose a final target after comparison.");
+  byId("proofHint").textContent = "Compare targets to choose a final target and build a preview.";
   byId("compareProgress").hidden = true;
   clearPreview();
 }
@@ -197,6 +273,7 @@ function renderInventory() {
   summary.hidden = false;
   byId("inventoryWrap").hidden = false;
   byId("settingsPanel").disabled = included === 0;
+  byId("settingsHint").hidden = included > 0;
 
   state.inventory.forEach((item) => {
     const row = document.createElement("div");
@@ -233,7 +310,7 @@ function renderCandidatePicker() {
   byId("candidateCount").textContent = `${state.selectedCandidates.length} / 3`;
   if (!eligible.length) {
     list.innerHTML = '<p class="empty-state">Import usable photographs to choose candidates.</p>';
-    byId("runComparison").disabled = true;
+    setDisabled("runComparison", true, "Import usable photographs before comparing targets.");
     return;
   }
   eligible.forEach((item) => {
@@ -268,7 +345,8 @@ function renderCandidatePicker() {
     label.append(checkbox, name, dimensions);
     list.append(label);
   });
-  byId("runComparison").disabled = state.selectedCandidates.length < 1;
+  setDisabled("runComparison", state.selectedCandidates.length < 1,
+    "Select at least one target candidate to compare.");
 }
 
 function selectedTargetRecord() {
@@ -380,7 +458,8 @@ function renderComparison(result) {
     const item = recordById(candidate.target_id);
     finalTarget.add(new Option(recordName(item || candidate.target_id), candidate.target_id));
   });
-  finalTarget.disabled = false;
+  setDisabled("finalTarget", false);
+  byId("proofHint").textContent = "Choose a final target to enable the private preview.";
   const warning = byId("rmseNotice");
   if (result.rmse_warning_state === "unconfigured" || result.rmse_warning_threshold == null) {
     warning.textContent = "RMSE warning threshold: unconfigured. No visual-calibration threshold has been approved; compare exact RMSE values directly.";
@@ -508,7 +587,7 @@ async function buildPreview() {
   await discardPreview();
   const generation = state.generation;
   byId("previewProgress").hidden = false;
-  byId("makePreview").disabled = true;
+  setDisabled("makePreview", true, "Choose a final target after comparison.");
   try {
     const preview = await post("/api/preview", {
       comparison_job_id: state.comparisonJobId,
@@ -537,7 +616,8 @@ async function buildPreview() {
     byId("previewProgress").hidden = true;
     showNotice(error.message, "error");
   } finally {
-    byId("makePreview").disabled = !state.comparisonJobId || !state.finalTargetId;
+    setDisabled("makePreview", !state.comparisonJobId || !state.finalTargetId,
+      "Choose a final target after comparison.");
   }
 }
 
@@ -665,7 +745,7 @@ async function startComparison() {
 async function renderPrint() {
   if (!state.preview || !byId("destinationPath").value.trim()) return;
   clearNotice();
-  byId("renderButton").disabled = true;
+  setDisabled("renderButton", true, "Rendering the approved preview.");
   byId("renderResult").textContent = "";
   try {
     const destination = byId("destinationPath").value.trim();
@@ -701,30 +781,30 @@ function bindEvents() {
   byId("browsePhotos").addEventListener("click", async () => {
     const session = state.session;
     if (!session) return;
-    byId("browsePhotos").disabled = true;
+    setDisabled("browsePhotos", true, "Opening the Photos album picker.");
     try {
       const result = await post("/api/choose-photos-album", {});
       if (state.session !== session || !result.album) return;
       state.photosAlbum = result.album;
       byId("photosConsent").checked = false;
-      byId("importPhotos").disabled = true;
+      updatePhotosImport();
       byId("photosSelection").textContent = `Selected: ${result.album.name}. Limit: ${result.max_items} album items.`;
       clearNotice();
     } catch (error) {
       if (state.session === session) showNotice(error.message, "error");
     } finally {
-      byId("browsePhotos").disabled = !state.session;
+      setDisabled("browsePhotos", !state.session, "Start a private session to browse Photos albums.");
     }
   });
   byId("photosConsent").addEventListener("change", () => {
-    byId("importPhotos").disabled = !state.session || !state.photosAlbum || !byId("photosConsent").checked;
+    updatePhotosImport();
   });
   byId("photosForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!state.session || !state.photosAlbum || !byId("photosConsent").checked) return;
     clearNotice();
     invalidateLocalState("Photos album import started");
-    byId("importPhotos").disabled = true;
+    setDisabled("importPhotos", true, "Importing the selected Photos album.");
     try {
       await state.invalidatePromise;
       const generation = state.generation;
@@ -748,13 +828,13 @@ function bindEvents() {
       showNotice(error.message, "error");
     } finally {
       state.importJobId = null;
-      byId("importPhotos").disabled = !state.session || !state.photosAlbum || !byId("photosConsent").checked;
+      updatePhotosImport();
     }
   });
   byId("browseFolder").addEventListener("click", async () => {
     const session = state.session;
     if (!session) return;
-    byId("browseFolder").disabled = true;
+    setDisabled("browseFolder", true, "Opening the folder picker.");
     try {
       const result = await post("/api/choose-folder", {});
       if (state.session !== session) return;
@@ -765,19 +845,22 @@ function bindEvents() {
     } catch (error) {
       if (state.session === session) showNotice(error.message, "error");
     } finally {
-      byId("browseFolder").disabled = !state.session;
+      setDisabled("browseFolder", !state.session, "Start a private session to browse for a folder.");
     }
   });
   byId("folderForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     const folder = byId("folderPath").value.trim();
-    if (!folder) return;
+    if (!folder.startsWith("/")) {
+      updateFolderAuthorization();
+      return;
+    }
     try {
       const root = await post("/api/authorize-folder", { folder, recursive: byId("recursiveFolder").checked });
       state.root = root;
       byId("folderPath").value = root.path;
       byId("authorizedRoot").textContent = `Authorized: ${root.path}${root.recursive ? " (including subfolders)" : " (this folder only)"}`;
-      byId("scanFolder").disabled = false;
+      setDisabled("scanFolder", false);
       showNotice("Folder authorized for this private session. Import reads the selected files in place.", "success");
     } catch (error) {
       showNotice(error.message, "error");
@@ -788,22 +871,23 @@ function bindEvents() {
     if (state.root && byId("folderPath").value.trim() !== state.root.path) {
       state.root = null;
       byId("authorizedRoot").textContent = "Folder path changed; authorize it again before importing.";
-      byId("scanFolder").disabled = true;
+      setDisabled("scanFolder", true, "Authorize the changed folder path before importing.");
     }
+    updateFolderAuthorization();
   });
   byId("recursiveFolder").addEventListener("change", () => {
     if (state.root) {
       state.root = null;
       byId("authorizedRoot").textContent = "Folder scope changed; authorize it again before importing.";
-      byId("scanFolder").disabled = true;
+      setDisabled("scanFolder", true, "Authorize the changed folder scope before importing.");
     }
   });
 
   byId("scanFolder").addEventListener("click", scanAuthorizedFolder);
   function selectUploadFiles(files) {
     state.selectedFiles = files;
-    byId("uploadSelection").textContent = files.length ? `${files.length} file(s) selected; up to 1,500 files, 100 MB each.` : "Up to 1,500 files; 100 MB per file; 8 GB private session storage.";
-    byId("uploadAndImport").disabled = !state.session || state.uploading || !files.length;
+    byId("uploadSelection").textContent = files.length ? `${files.length} file(s) selected; up to 1,500 files, 100 MB each.` : "Choose or drop files to enable upload. Up to 1,500 files; 100 MB per file; 8 GB private session storage.";
+    updateUploadImport();
   }
   byId("fileInput").addEventListener("change", () => {
     selectUploadFiles([...byId("fileInput").files]);
@@ -857,8 +941,8 @@ function bindEvents() {
     clearNotice();
     invalidateLocalState("uploaded pool changed");
     state.uploading = true;
-    byId("uploadAndImport").disabled = true;
-    byId("dropTarget").disabled = true;
+    updateUploadImport();
+    setDisabled("dropTarget", true, "Wait for the current upload to finish.");
     byId("fileInput").disabled = true;
     try {
       await state.invalidatePromise;
@@ -878,8 +962,8 @@ function bindEvents() {
       showNotice(error.message, "error");
     } finally {
       state.uploading = false;
-      byId("uploadAndImport").disabled = !state.session || !state.selectedFiles.length;
-      byId("dropTarget").disabled = !state.session;
+      updateUploadImport();
+      setDisabled("dropTarget", !state.session, "Start a private session to choose or drop photos.");
       byId("fileInput").disabled = !state.session;
     }
   });
@@ -890,7 +974,10 @@ function bindEvents() {
   byId("finalTarget").addEventListener("change", async () => {
     state.finalTargetId = byId("finalTarget").value;
     await discardPreview();
-    byId("makePreview").disabled = !state.finalTargetId;
+    setDisabled("makePreview", !state.finalTargetId, "Choose a final target to build a preview.");
+    byId("proofHint").textContent = state.finalTargetId
+      ? "Build a private preview to review the exact mosaic before rendering."
+      : "Choose a final target to enable the private preview.";
   });
   byId("makePreview").addEventListener("click", buildPreview);
   byId("downloadPreview").addEventListener("click", () => {
@@ -949,7 +1036,7 @@ function bindEvents() {
       clearComparison();
       renderInventory();
       byId("authorizedRoot").textContent = "No folder authorized.";
-      byId("scanFolder").disabled = true;
+      setDisabled("scanFolder", true, "Authorize a local folder first.");
       byId("endSession").textContent = "Start a private session";
       setConnected(false, "Session ended");
       showNotice("Session files and private analysis data were deleted.", "success");
