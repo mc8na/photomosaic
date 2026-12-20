@@ -60,6 +60,15 @@ class T4AssignmentTests(unittest.TestCase):
                 np.testing.assert_array_equal(lazy.target_cell_mean_linear, canonical.target_cell_mean_linear)
                 self.assertEqual(lazy.source_ids, canonical.source_ids)
 
+                descriptor_cache = {}
+                first_items = [Item(index, rgb.copy()) for index, rgb in enumerate(rgb_sources)]
+                photomosaic.calculate_costs_from_items(layout, target, first_items, settings,
+                                                       descriptor_cache=descriptor_cache)
+                cached_items = [Item(index, rgb.copy()) for index, rgb in enumerate(rgb_sources)]
+                photomosaic.calculate_costs_from_items(layout, target, cached_items, settings,
+                                                       descriptor_cache=descriptor_cache)
+                self.assertGreater(len(descriptor_cache), 0)
+
     def test_perfect_solid_color_match_scores_one_hundred(self):
         target = np.full((8, 8, 3), (30, 120, 220), dtype=np.uint8)
         sources = [photomosaic.SourceImage(f"source-{index}", target.copy()) for index in range(4)]

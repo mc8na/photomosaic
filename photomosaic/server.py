@@ -198,6 +198,7 @@ class LocalAppBackend:
             job.pop("previews", None)
             job.pop("sources", None)
             job.pop("targets", None)
+            job.pop("descriptor_cache", None)
         for record in session.results.values():
             try:
                 record["path"].unlink(missing_ok=True)
@@ -830,6 +831,7 @@ class LocalAppBackend:
                "pool_generation": session.pool_generation,
                "comparison_generation": session.comparison_generation,
                "sources": sources, "previews": {},
+               "descriptor_cache": {},
                "pool_inventory": pool_inventory,
                "settings": {"width": width, "height": height, "tile_shape": tile_shape,
                             "blend": float(blend), "cell_limit": cell_limit,
@@ -881,7 +883,8 @@ class LocalAppBackend:
                                       [(item.record.size[0], item.record.size[1]) for item in sources],
                                       candidate_width, candidate_height, settings=layout_settings)
                 preview = build_preview_data_from_items(layout, target.source_id, target.rgb, sources,
-                                                        assignment_settings, cancel_event=cancel)
+                                                        assignment_settings, cancel_event=cancel,
+                                                        descriptor_cache=job["descriptor_cache"])
                 job["previews"][target.source_id] = replace(preview, cost_calculation=None)
                 assignment = preview.assignment
                 results.append({
@@ -923,6 +926,7 @@ class LocalAppBackend:
                 job["status"] = "failed"
                 job["stage"] = "failed"
         finally:
+            job.pop("descriptor_cache", None)
             self.job_slots.release()
 
     def status(self, session: Session, job_id: str) -> dict:

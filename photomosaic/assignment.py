@@ -424,16 +424,29 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
 
 
 def _assignment_costs(costs: np.ndarray, rows: Sequence[int],
-                      columns: Sequence[int]) -> tuple[float, ...]:
+                      columns: Sequence[int],
+                      cache: dict[tuple[tuple[int, ...], tuple[int, ...]], tuple[float, ...]] | None = None
+                      ) -> tuple[float, ...]:
     if not rows:
         return ()
+    key = (tuple(rows), tuple(columns))
+    if cache is not None:
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
     row_indices, column_indices = linear_sum_assignment(costs[np.ix_(rows, columns)])
-    return tuple(float(costs[rows[row], columns[column]])
-                 for row, column in zip(row_indices, column_indices))
+    result = tuple(float(costs[rows[row], columns[column]])
+                   for row, column in zip(row_indices, column_indices))
+    if cache is not None:
+        cache[key] = result
+    return result
 
 
-def _objective(costs: np.ndarray, rows: Sequence[int], columns: Sequence[int]) -> Fraction:
-    return sum((Fraction.from_float(value) for value in _assignment_costs(costs, rows, columns)),
+def _objective(costs: np.ndarray, rows: Sequence[int], columns: Sequence[int],
+               cache: dict[tuple[tuple[int, ...], tuple[int, ...]], tuple[float, ...]] | None = None
+               ) -> Fraction:
+    return sum((Fraction.from_float(value)
+                for value in _assignment_costs(costs, rows, columns, cache)),
                Fraction())
 
 
@@ -446,7 +459,8 @@ def _stable_assignment(costs: np.ndarray, source_ids: tuple[str, ...],
         raise LayoutError("Eligible source count must be at least the cell count")
     available = list(range(column_count))
     rows = list(range(row_count))
-    optimum = _objective(costs, rows, available)
+    subproblem_cache: dict[tuple[tuple[int, ...], tuple[int, ...]], tuple[float, ...]] = {}
+    optimum = _objective(costs, rows, available, subproblem_cache)
     chosen: list[int] = []
     for row in rows:
         if cancel_event is not None and bool(cancel_event.is_set()):
@@ -455,7 +469,8 @@ def _stable_assignment(costs: np.ndarray, source_ids: tuple[str, ...],
         for column in sorted(available, key=lambda index: source_ids[index]):
             remaining_columns = [item for item in available if item != column]
             remaining_rows = list(range(row + 1, row_count))
-            remaining_costs = _assignment_costs(costs, remaining_rows, remaining_columns)
+            remaining_costs = _assignment_costs(costs, remaining_rows, remaining_columns,
+                                                subproblem_cache)
             candidate_total = sum((Fraction.from_float(value) for value in remaining_costs),
                                   Fraction.from_float(float(costs[row, column])))
             if candidate_total == optimum:
@@ -558,7 +573,9 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                               items: Sequence[object],
                               settings: AssignmentSettings | None = None,
                               *, cancel_event: object | None = None,
-                              progress_callback: object | None = None) -> CostCalculation:
+                              progress_callback: object | None = None,
+                              descriptor_cache: dict | None = None,
+                              descriptor_cache_limit: int = 262144) -> CostCalculation:
     """Build exact costs without retaining every pool item's full RGB array."""
     if settings is None:
         settings = AssignmentSettings()
@@ -640,11 +657,27 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                 best_cost = math.inf
                 best_crop = 0
                 for crop_index, crop in enumerate(options):
-                    descriptor = _actual_crop_descriptor(
-                        rgb, crop, cell, target_means[cell_index] if strength else None,
-                        strength, settings.descriptor_chunk_pixels,
-                        layout.tile_fit_mode, layout.grid.nominal_aspect,
-                    )
+                    descriptor_key = None
+                    if descriptor_cache is not None:
+                        mean_key = None if strength == 0.0 else tuple(
+                            float(value).hex() for value in target_means[cell_index]
+                        )
+                        descriptor_key = (
+                            ids[source_index], crop_index, int(cell.width), int(cell.height),
+                            layout.tile_fit_mode, float(layout.grid.nominal_aspect).hex(),
+                            strength.hex(), int(settings.descriptor_chunk_pixels), mean_key,
+                        )
+                        descriptor = descriptor_cache.get(descriptor_key)
+                    else:
+                        descriptor = None
+                    if descriptor is None:
+                        descriptor = _actual_crop_descriptor(
+                            rgb, crop, cell, target_means[cell_index] if strength else None,
+                            strength, settings.descriptor_chunk_pixels,
+                            layout.tile_fit_mode, layout.grid.nominal_aspect,
+                        )
+                        if descriptor_cache is not None and len(descriptor_cache) < descriptor_cache_limit:
+                            descriptor_cache[descriptor_key] = descriptor
                     candidate = _cost(target_descriptors[cell_index], descriptor)
                     if candidate < best_cost:
                         best_cost, best_crop = candidate, crop_index
@@ -666,10 +699,14 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                   items: Sequence[object],
                                   settings: AssignmentSettings | None = None,
                                   *, cancel_event: object | None = None,
-                                  progress_callback: object | None = None) -> PreviewData:
+                                  progress_callback: object | None = None,
+                                  descriptor_cache: dict | None = None,
+                                  descriptor_cache_limit: int = 262144) -> PreviewData:
     calculation = calculate_costs_from_items(layout, target, items, settings,
                                              cancel_event=cancel_event,
-                                             progress_callback=progress_callback)
+                                             progress_callback=progress_callback,
+                                             descriptor_cache=descriptor_cache,
+                                             descriptor_cache_limit=descriptor_cache_limit)
     assignment = solve_assignment(layout, target_id, calculation,
                                   cancel_event=cancel_event)
     return PreviewData(target_id, layout, layout.target_crop, calculation.source_ids,
