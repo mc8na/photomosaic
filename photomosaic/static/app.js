@@ -5,7 +5,8 @@ const state = {
   root: null,
   photosAlbum: null,
   selectedFiles: [],
-  uploading: false,
+  selectedSource: null,
+  importing: false,
   uploadNames: new Map(),
   inventory: [],
   selectedCandidates: [],
@@ -80,39 +81,52 @@ function setDisabled(id, disabled, reason = "") {
   }
 }
 
-function updateFolderAuthorization(connected = Boolean(state.session)) {
-  const folder = byId("folderPath").value.trim();
-  const valid = folder.startsWith("/");
-  const disabled = !connected || !valid;
-  setDisabled("authorizeFolder", disabled, !connected
-    ? "Start a private session to authorize a folder."
-    : "Enter an absolute folder path to enable authorization.");
-  byId("authorizeHint").textContent = !connected
-    ? "Start a private session to authorize a folder."
-    : valid ? "" : "Enter an absolute folder path to enable Authorize.";
-  byId("authorizeHint").hidden = !disabled;
+function selectPoolSource(source) {
+  state.selectedSource = source;
+  const sources = {
+    folder: "folderSource",
+    photos: "photosSource",
+    files: "filesSource",
+  };
+  Object.entries(sources).forEach(([name, id]) => {
+    const active = name === source;
+    byId(id).classList.toggle("selected", active);
+    byId(id).setAttribute("aria-current", active ? "true" : "false");
+  });
+  byId("browseFolder").textContent = state.root ? "Change folder" : "Choose folder";
+  byId("browsePhotos").textContent = state.photosAlbum ? "Change Photos album" : "Choose Photos album";
+  updateBuildPoolButton();
 }
 
-function updatePhotosImport() {
+function updateBuildPoolButton() {
   const connected = Boolean(state.session);
-  const hasAlbum = Boolean(state.photosAlbum);
-  const consent = byId("photosConsent").checked;
-  const disabled = !connected || !hasAlbum || !consent;
-  const reason = !connected ? "Start a private session to import a Photos album."
-    : !hasAlbum ? "Choose a Photos album first."
-      : "Allow temporary copies of the album originals to enable import.";
-  setDisabled("importPhotos", disabled, reason);
-  byId("photosHint").textContent = reason;
-  byId("photosHint").hidden = !disabled;
+  const ready = state.selectedSource === "folder" ? Boolean(state.root)
+    : state.selectedSource === "photos" ? Boolean(state.photosAlbum && byId("photosConsent").checked)
+      : state.selectedSource === "files" ? state.selectedFiles.length > 0 : false;
+  const tooManyFiles = state.selectedSource === "files" && state.selectedFiles.length > 1500;
+  const disabled = !connected || state.importing || !ready || tooManyFiles;
+  const reason = !connected ? "Start a private session to build a tile pool."
+    : state.importing ? "Wait for the current pool build to finish."
+      : state.selectedSource === "photos" && state.photosAlbum && !byId("photosConsent").checked
+        ? "Allow temporary copies of album originals to continue."
+        : tooManyFiles ? "Choose no more than 1,500 files."
+          : "Choose a folder, Photos album, or photo files first.";
+  setDisabled("buildPool", disabled, reason);
 }
 
-function updateUploadImport() {
-  const connected = Boolean(state.session);
-  const disabled = !connected || state.uploading || !state.selectedFiles.length;
-  const reason = !connected ? "Start a private session to upload photos."
-    : state.uploading ? "Wait for the current upload to finish."
-      : "Choose or drop photo files to enable upload.";
-  setDisabled("uploadAndImport", disabled, reason);
+function updatePoolControls() {
+  const blocked = !state.session || state.importing;
+  setDisabled("browseFolder", blocked, !state.session
+    ? "Start a private session to choose a folder."
+    : "Wait for the current pool build to finish.");
+  setDisabled("browsePhotos", blocked, !state.session
+    ? "Start a private session to choose a Photos album."
+    : "Wait for the current pool build to finish.");
+  setDisabled("dropTarget", blocked, !state.session
+    ? "Start a private session to choose or drop photos."
+    : "Wait for the current pool build to finish.");
+  byId("fileInput").disabled = blocked;
+  updateBuildPoolButton();
 }
 
 function displayName(path) {
@@ -128,18 +142,7 @@ function setConnected(connected, message) {
   const indicator = byId("connectionStatus");
   indicator.textContent = message;
   indicator.className = `connection ${connected ? "online" : "offline"}`;
-  updateFolderAuthorization(connected);
-  setDisabled("browseFolder", !connected, "Start a private session to browse for a folder.");
-  setDisabled("browsePhotos", !connected, "Start a private session to browse Photos albums.");
-  updatePhotosImport();
-  setDisabled("scanFolder", !connected || !state.root, !connected
-    ? "Start a private session to import a folder."
-    : "Authorize a local folder first.");
-  updateUploadImport();
-  setDisabled("dropTarget", !connected || state.uploading, !connected
-    ? "Start a private session to choose or drop photos."
-    : "Wait for the current upload to finish.");
-  byId("fileInput").disabled = !connected || state.uploading;
+  updatePoolControls();
   setDisabled("endSession", false);
   byId("footerSession").textContent = connected ? "Token held in memory only" : "No active session";
 }
@@ -498,7 +501,7 @@ async function pollJob(jobId, kind, generation) {
     bar.value = Math.min(completed, Math.max(total, 1));
     byId(textId).textContent = `${completed} / ${total}${job.stage ? ` - ${job.stage}` : ""}`;
     if (job.current_target_id) byId(textId).textContent += ` - ${recordName(recordById(job.current_target_id) || job.current_target_id)}`;
-    byId(titleId).textContent = kind === "render" && total ? "Rendering print PNG" : kind === "compare" ? "Comparing selected targets" : "Importing photographs";
+    byId(titleId).textContent = kind === "render" && total ? "Rendering print PNG" : kind === "compare" ? "Comparing selected targets" : job.stage?.startsWith("copying Photos") ? "Copying Photos originals" : "Analyzing photographs";
     if (statusTerminal.has(job.status)) {
       byId(blockId).hidden = true;
       if (job.status === "failed") throw new Error(job.error?.message || "The job failed");
@@ -532,17 +535,24 @@ async function runImport(payload) {
   showNotice(`${job.result.usable_count} usable photographs imported; ${state.inventory.length - job.result.usable_count} file(s) need review.`, "success");
 }
 
-async function scanAuthorizedFolder() {
+async function importAuthorizedFolder() {
   if (!state.root) return;
   clearNotice();
   invalidateLocalState("pool import started");
-  try {
-    await state.invalidatePromise;
-    await runImport({ paths: [state.root.path], include_duplicates: byId("includeDuplicates").checked });
-  } catch (error) {
-    byId("importProgress").hidden = true;
-    showNotice(error.message, "error");
-  }
+  await state.invalidatePromise;
+  await runImport({ paths: [state.root.path], include_duplicates: byId("includeDuplicates").checked });
+}
+
+async function authorizeFolderPath(folder) {
+  state.root = null;
+  byId("authorizedRoot").textContent = "Checking folder access...";
+  selectPoolSource(null);
+  const root = await post("/api/authorize-folder", { folder, recursive: true });
+  state.root = root;
+  byId("authorizedRoot").textContent = `Selected: ${root.path}${root.recursive ? " (including subfolders)" : " (this folder only)"}`;
+  selectPoolSource("folder");
+  showNotice("Folder selected for this private session. Import reads photos in place.", "success");
+  return root;
 }
 
 function fileToBase64(file) {
@@ -777,6 +787,79 @@ async function renderPrint() {
   }
 }
 
+function selectUploadFiles(files) {
+  state.selectedFiles = files;
+  byId("uploadSelection").textContent = files.length
+    ? `${files.length} file(s) selected. Drop or choose to replace; up to 1,500 files, 100 MB each.`
+    : "Up to 1,500 files; 100 MB per file; 8 GB private session storage.";
+  if (files.length) selectPoolSource("files");
+  else if (state.selectedSource === "files") selectPoolSource(null);
+  updateBuildPoolButton();
+}
+
+async function buildSelectedPool() {
+  const source = state.selectedSource;
+  if (!state.session) return;
+  if (source === "photos" && (!state.photosAlbum || !byId("photosConsent").checked)) return;
+  if (source === "folder" && !state.root) return;
+  if (source === "files" && !state.selectedFiles.length) return;
+  if (source === "files" && state.selectedFiles.length > 1500) {
+    showNotice("Select no more than 1,500 files for one import.", "error");
+    return;
+  }
+  if (!["folder", "photos", "files"].includes(source) || state.importing) return;
+
+  clearNotice();
+  state.importing = true;
+  updatePoolControls();
+  try {
+    if (source === "folder") {
+      await importAuthorizedFolder();
+    } else if (source === "photos") {
+      invalidateLocalState("Photos album import started");
+      await state.invalidatePromise;
+      const generation = state.generation;
+      const started = await post("/api/import-photos-album", {
+        album_token: state.photosAlbum.token,
+        copy_consent: true,
+        include_duplicates: byId("includeDuplicates").checked,
+      });
+      state.inventory = [];
+      state.selectedCandidates = [];
+      renderInventory();
+      state.importJobId = started.job_id;
+      const job = await pollJob(started.job_id, "import", generation);
+      if (!job) return;
+      state.inventory = job.result.inventory;
+      state.selectedCandidates = [];
+      renderInventory();
+      showNotice(`${job.result.usable_count} usable photographs imported; ${state.inventory.length - job.result.usable_count} file(s) need review.`, "success");
+    } else {
+      const files = [...state.selectedFiles];
+      invalidateLocalState("uploaded pool changed");
+      await state.invalidatePromise;
+      const { uploaded, failures } = await uploadSelectedFiles(files);
+      byId("uploadSelection").textContent = `${uploaded.length} file(s) uploaded; analyzing photographs${failures.length ? `; ${failures.length} upload failure(s)` : ""}.`;
+      if (uploaded.length) {
+        await runImport({ uploaded_paths: uploaded, include_duplicates: byId("includeDuplicates").checked });
+      }
+      byId("uploadSelection").textContent = `${uploaded.length} file(s) added; ${failures.length} upload failure(s).`;
+      if (failures.length) {
+        state.inventory = [...state.inventory, ...failures];
+        renderInventory();
+        showNotice(`${failures.length} upload(s) failed individually. Successful uploads were still imported.`, "error");
+      }
+    }
+  } catch (error) {
+    byId("importProgress").hidden = true;
+    showNotice(error.message, "error");
+  } finally {
+    state.importJobId = null;
+    state.importing = false;
+    updatePoolControls();
+  }
+}
+
 function bindEvents() {
   byId("browsePhotos").addEventListener("click", async () => {
     const session = state.session;
@@ -787,50 +870,16 @@ function bindEvents() {
       if (state.session !== session || !result.album) return;
       state.photosAlbum = result.album;
       byId("photosConsent").checked = false;
-      updatePhotosImport();
       byId("photosSelection").textContent = `Selected: ${result.album.name}. Limit: ${result.max_items} album items.`;
+      selectPoolSource("photos");
       clearNotice();
     } catch (error) {
       if (state.session === session) showNotice(error.message, "error");
     } finally {
-      setDisabled("browsePhotos", !state.session, "Start a private session to browse Photos albums.");
+      updatePoolControls();
     }
   });
-  byId("photosConsent").addEventListener("change", () => {
-    updatePhotosImport();
-  });
-  byId("photosForm").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (!state.session || !state.photosAlbum || !byId("photosConsent").checked) return;
-    clearNotice();
-    invalidateLocalState("Photos album import started");
-    setDisabled("importPhotos", true, "Importing the selected Photos album.");
-    try {
-      await state.invalidatePromise;
-      const generation = state.generation;
-      const started = await post("/api/import-photos-album", {
-        album_token: state.photosAlbum.token, copy_consent: true,
-        include_duplicates: byId("includeDuplicates").checked,
-      });
-      state.inventory = [];
-      state.selectedCandidates = [];
-      renderInventory();
-      state.importJobId = started.job_id;
-      const job = await pollJob(started.job_id, "import", generation);
-      state.importJobId = null;
-      if (!job) return;
-      state.inventory = job.result.inventory;
-      state.selectedCandidates = [];
-      renderInventory();
-      showNotice(`${job.result.usable_count} usable photographs imported; ${state.inventory.length - job.result.usable_count} file(s) need review.`, "success");
-    } catch (error) {
-      byId("importProgress").hidden = true;
-      showNotice(error.message, "error");
-    } finally {
-      state.importJobId = null;
-      updatePhotosImport();
-    }
-  });
+  byId("photosConsent").addEventListener("change", updateBuildPoolButton);
   byId("browseFolder").addEventListener("click", async () => {
     const session = state.session;
     if (!session) return;
@@ -838,57 +887,13 @@ function bindEvents() {
     try {
       const result = await post("/api/choose-folder", {});
       if (state.session !== session) return;
-      if (result.path !== null) {
-        byId("folderPath").value = result.path;
-        byId("folderPath").dispatchEvent(new Event("input", { bubbles: true }));
-      }
+      if (result.path !== null) await authorizeFolderPath(result.path);
     } catch (error) {
       if (state.session === session) showNotice(error.message, "error");
     } finally {
-      setDisabled("browseFolder", !state.session, "Start a private session to browse for a folder.");
+      updatePoolControls();
     }
   });
-  byId("folderForm").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const folder = byId("folderPath").value.trim();
-    if (!folder.startsWith("/")) {
-      updateFolderAuthorization();
-      return;
-    }
-    try {
-      const root = await post("/api/authorize-folder", { folder, recursive: byId("recursiveFolder").checked });
-      state.root = root;
-      byId("folderPath").value = root.path;
-      byId("authorizedRoot").textContent = `Authorized: ${root.path}${root.recursive ? " (including subfolders)" : " (this folder only)"}`;
-      setDisabled("scanFolder", false);
-      showNotice("Folder authorized for this private session. Import reads the selected files in place.", "success");
-    } catch (error) {
-      showNotice(error.message, "error");
-    }
-  });
-
-  byId("folderPath").addEventListener("input", () => {
-    if (state.root && byId("folderPath").value.trim() !== state.root.path) {
-      state.root = null;
-      byId("authorizedRoot").textContent = "Folder path changed; authorize it again before importing.";
-      setDisabled("scanFolder", true, "Authorize the changed folder path before importing.");
-    }
-    updateFolderAuthorization();
-  });
-  byId("recursiveFolder").addEventListener("change", () => {
-    if (state.root) {
-      state.root = null;
-      byId("authorizedRoot").textContent = "Folder scope changed; authorize it again before importing.";
-      setDisabled("scanFolder", true, "Authorize the changed folder scope before importing.");
-    }
-  });
-
-  byId("scanFolder").addEventListener("click", scanAuthorizedFolder);
-  function selectUploadFiles(files) {
-    state.selectedFiles = files;
-    byId("uploadSelection").textContent = files.length ? `${files.length} file(s) selected; up to 1,500 files, 100 MB each.` : "Choose or drop files to enable upload. Up to 1,500 files; 100 MB per file; 8 GB private session storage.";
-    updateUploadImport();
-  }
   byId("fileInput").addEventListener("change", () => {
     selectUploadFiles([...byId("fileInput").files]);
   });
@@ -896,7 +901,7 @@ function bindEvents() {
   dropTarget.addEventListener("click", () => byId("fileInput").click());
   dropTarget.addEventListener("dragover", (event) => {
     event.preventDefault();
-    if (!state.session || state.uploading) return;
+    if (!state.session || state.importing) return;
     event.dataTransfer.dropEffect = "copy";
     dropTarget.classList.add("drag-active");
   });
@@ -904,7 +909,7 @@ function bindEvents() {
   dropTarget.addEventListener("drop", (event) => {
     event.preventDefault();
     dropTarget.classList.remove("drag-active");
-    if (!state.session || state.uploading) return;
+    if (!state.session || state.importing) return;
     const items = [...event.dataTransfer.items];
     if (!items.length || items.some((item) => item.kind !== "file" || typeof item.webkitGetAsEntry !== "function")) {
       showNotice("Cannot verify dropped items in this browser. Use the file picker for individual photos.", "error");
@@ -912,7 +917,7 @@ function bindEvents() {
     }
     const entries = items.map((item) => item.webkitGetAsEntry());
     if (entries.some((entry) => !entry || !entry.isFile)) {
-      showNotice("Folders cannot be uploaded by dropping. Drop individual photo files or authorize a folder instead.", "error");
+      showNotice("Folders cannot be added by dropping. Choose a folder with the folder picker instead.", "error");
       return;
     }
     const files = items.map((item) => item.getAsFile());
@@ -924,48 +929,9 @@ function bindEvents() {
     selectUploadFiles(files);
     clearNotice();
   });
+  byId("buildPool").addEventListener("click", buildSelectedPool);
   byId("includeDuplicates").addEventListener("change", () => {
-    if (state.inventory.length) {
-      showNotice("Duplicate inclusion applies on the next import. Re-import the authorized folder or selected files to change the current pool.");
-    }
-  });
-
-  byId("uploadForm").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const files = [...state.selectedFiles];
-    if (!files.length) return;
-    if (files.length > 1500) {
-      showNotice("Select no more than 1,500 files for one import.", "error");
-      return;
-    }
-    clearNotice();
-    invalidateLocalState("uploaded pool changed");
-    state.uploading = true;
-    updateUploadImport();
-    setDisabled("dropTarget", true, "Wait for the current upload to finish.");
-    byId("fileInput").disabled = true;
-    try {
-      await state.invalidatePromise;
-      const { uploaded, failures } = await uploadSelectedFiles(files);
-      byId("uploadSelection").textContent = `${uploaded.length} file(s) uploaded; ${failures.length} upload failure(s).`;
-      if (uploaded.length) {
-        await runImport({ uploaded_paths: uploaded, include_duplicates: byId("includeDuplicates").checked });
-      }
-      if (failures.length) {
-        const old = state.inventory;
-        state.inventory = [...old, ...failures];
-        renderInventory();
-        showNotice(`${failures.length} upload(s) failed individually. Successful uploads were still imported.`, "error");
-      }
-    } catch (error) {
-      byId("importProgress").hidden = true;
-      showNotice(error.message, "error");
-    } finally {
-      state.uploading = false;
-      updateUploadImport();
-      setDisabled("dropTarget", !state.session, "Start a private session to choose or drop photos.");
-      byId("fileInput").disabled = !state.session;
-    }
+    if (state.inventory.length) showNotice("This setting applies to the next tile-pool build.");
   });
 
   byId("cancelImport").addEventListener("click", () => cancelJob(state.importJobId));
@@ -1026,6 +992,8 @@ function bindEvents() {
       state.session = null;
       state.root = null;
       state.photosAlbum = null;
+      state.selectedSource = null;
+      state.importing = false;
       byId("photosConsent").checked = false;
       byId("photosSelection").textContent = "No Photos album selected.";
       selectUploadFiles([]);
@@ -1035,8 +1003,8 @@ function bindEvents() {
       state.selectedCandidates = [];
       clearComparison();
       renderInventory();
-      byId("authorizedRoot").textContent = "No folder authorized.";
-      setDisabled("scanFolder", true, "Authorize a local folder first.");
+      byId("authorizedRoot").textContent = "No folder selected.";
+      selectPoolSource(null);
       byId("endSession").textContent = "Start a private session";
       setConnected(false, "Session ended");
       showNotice("Session files and private analysis data were deleted.", "success");

@@ -49,39 +49,32 @@
       </div>
 
       <div class="intake-grid">
-        <form id="folderForm" class="intake-route">
-          <div class="route-head"><span class="route-index">A</span><h3>Authorize a local folder</h3></div>
-          <label for="folderPath">Absolute folder path</label>
-          <div class="inline-field">
-            <input id="folderPath" name="folder" type="text" autocomplete="off" placeholder="/Users/you/Pictures/Collection" required>
-            <button id="browseFolder" class="button secondary" type="button" disabled>Browse</button>
-            <button id="authorizeFolder" class="button secondary" type="submit" disabled>Authorize</button>
-          </div>
-          <p id="authorizeHint" class="field-note" role="status" aria-live="polite">Enter an absolute folder path to enable Authorize.</p>
-          <label class="checkline"><input id="recursiveFolder" type="checkbox" checked> Include subfolders</label>
-          <p id="authorizedRoot" class="field-note">No folder authorized.</p>
-          <button id="scanFolder" class="button dark" type="button" disabled>Import authorized folder</button>
-        </form>
+        <div id="folderSource" class="intake-route" aria-label="Folder source">
+          <div class="route-head"><h3>Choose folder</h3></div>
+          <p class="field-note">Reads photos in place; originals stay where they are.</p>
+          <button id="browseFolder" class="button secondary" type="button" disabled>Choose folder</button>
+          <p id="authorizedRoot" class="source-status" role="status" aria-live="polite">No folder selected.</p>
+        </div>
 
-        <form id="photosForm" class="intake-route">
-          <div class="route-head"><span class="route-index">B</span><h3>Import a Photos album</h3></div>
-          <button id="browsePhotos" class="button secondary" type="button" disabled>Browse Photos albums</button>
-          <p id="photosSelection" class="field-note" role="status">No Photos album selected.</p>
-          <label class="checkline"><input id="photosConsent" type="checkbox"> Allow temporary copies of this album's originals in private session storage</label>
-          <p class="field-note">macOS only. Photos may download iCloud originals. Large albums may reach the existing analysis or storage limits.</p>
-          <button id="importPhotos" class="button dark" type="submit" disabled>Import Photos album</button>
-          <p id="photosHint" class="field-note" role="status" aria-live="polite">Choose a Photos album and allow temporary copies to enable import.</p>
-        </form>
+        <div id="photosSource" class="intake-route" aria-label="Photos album source">
+          <div class="route-head"><h3>Choose Photos album</h3></div>
+          <button id="browsePhotos" class="button secondary" type="button" disabled>Choose Photos album</button>
+          <p id="photosSelection" class="source-status" role="status" aria-live="polite">No Photos album selected.</p>
+          <label class="checkline"><input id="photosConsent" type="checkbox"> Allow temporary copies of originals in private session storage</label>
+          <p class="field-note">macOS only. Photos may download iCloud originals.</p>
+        </div>
 
-        <form id="uploadForm" class="intake-route">
-          <div class="route-head"><span class="route-index">C</span><h3>Upload selected files</h3></div>
+        <div id="filesSource" class="intake-route" aria-label="Individual photo files source">
+          <div class="route-head"><h3>Add photo files</h3></div>
           <input id="fileInput" class="visually-hidden" name="files" type="file" accept="image/*,.heic,.heif,.mpo,.ppm" multiple tabindex="-1" aria-hidden="true">
-          <button id="dropTarget" class="drop-target" type="button" aria-describedby="uploadSelection">Drop photo files here or choose files</button>
-          <p id="uploadSelection" class="field-note" role="status" aria-live="polite">Choose or drop files to enable upload. Up to 1,500 files; 100 MB per file; 8 GB private session storage.</p>
-          <button id="uploadAndImport" class="button dark" type="submit" disabled>Upload and import</button>
-        </form>
+          <button id="dropTarget" class="drop-target" type="button" aria-describedby="uploadSelection" disabled>Drop photo files here or choose files</button>
+          <p id="uploadSelection" class="source-status" role="status" aria-live="polite">Up to 1,500 files; 100 MB per file; 8 GB private session storage.</p>
+        </div>
       </div>
-      <label class="checkline"><input id="includeDuplicates" type="checkbox"> Include exact duplicate files as separate tiles</label>
+      <div class="pool-actions">
+        <label class="checkline"><input id="includeDuplicates" type="checkbox"> Include exact duplicate files as separate tiles</label>
+        <button id="buildPool" class="button accent" type="button" disabled>Build tile pool</button>
+      </div>
 
       <div id="importProgress" class="progress-block" hidden>
         <div class="progress-label"><strong id="importProgressTitle">Importing</strong><span id="importProgressText"></span></div>
