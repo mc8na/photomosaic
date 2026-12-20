@@ -19,10 +19,18 @@ import png
 from PIL import Image
 
 from .assignment import PreviewData, SourceImage, blend_rgb
-from .layout import LayoutError, MAX_OUTPUT_PIXELS, MAX_OUTPUT_SIDE_PIXELS, validate_output_size
+from .layout import (
+    LayoutError,
+    MAX_OUTPUT_PIXELS,
+    MAX_OUTPUT_SIDE_PIXELS,
+    pad_tile_rgb,
+    resize_fitted_tile,
+    rotate_tile_for_shape,
+    validate_output_size,
+)
 
 
-RENDERER_VERSION = 1
+RENDERER_VERSION = 2
 DEFAULT_STRIP_HEIGHT = 64
 DEFAULT_MAX_RENDER_MEMORY_BYTES = 512 * 1024 * 1024
 DEFAULT_DPI = 300
@@ -246,24 +254,9 @@ def _rgb_crop(rgb: np.ndarray, crop) -> np.ndarray:
     return np.ascontiguousarray(rgb[bounds.y0:bounds.y1, bounds.x0:bounds.x1])
 
 
-def _cover_resize(rgb: np.ndarray, width: int, height: int) -> np.ndarray:
-    source_height, source_width = rgb.shape[:2]
-    source_aspect = source_width / source_height
-    target_aspect = width / height
-    image = Image.fromarray(rgb)
-    if source_aspect > target_aspect:
-        resized_width = max(width, int(round(height * source_aspect)))
-        resized = image.resize((resized_width, height), Image.Resampling.LANCZOS)
-        left = (resized_width - width) // 2
-        resized = resized.crop((left, 0, left + width, height))
-    elif source_aspect < target_aspect:
-        resized_height = max(height, int(round(width / source_aspect)))
-        resized = image.resize((width, resized_height), Image.Resampling.LANCZOS)
-        top = (resized_height - height) // 2
-        resized = resized.crop((0, top, width, top + height))
-    else:
-        resized = image.resize((width, height), Image.Resampling.LANCZOS)
-    return np.asarray(resized, dtype=np.uint8)
+def _cover_resize(rgb: np.ndarray, width: int, height: int,
+                  tile_fit_mode: str = "fill") -> np.ndarray:
+    return resize_fitted_tile(rgb, width, height, tile_fit_mode)
 
 
 def _check_disk_free(path: Path, required_bytes: int) -> None:
@@ -486,13 +479,17 @@ def render_print(preview: PreviewData,
                         source = source_map.get(assignment.source_id)
                         if source is None:
                             raise RenderError(f"Missing source for assigned source ID {assignment.source_id}")
-                        crop_rgb = _rgb_crop(source, assignment.crop)
+                        prepared = (pad_tile_rgb(source, preview.layout.grid.nominal_aspect)
+                                    if preview.layout.tile_fit_mode == "pad"
+                                    else rotate_tile_for_shape(source, preview.layout.grid.nominal_aspect))
+                        crop_rgb = _rgb_crop(prepared, assignment.crop)
                         if preview.blend_strength:
                             crop_rgb = blend_rgb(crop_rgb,
                                                  assignment.target_cell_mean_linear,
                                                  preview.blend_strength,
                                                  chunk_pixels=262_144)
-                        tile = _cover_resize(crop_rgb, cell.width, cell.height)
+                        tile = _cover_resize(crop_rgb, cell.width, cell.height,
+                                             preview.layout.tile_fit_mode)
                         strip_x = x_overlap0
                         strip_y = y_overlap0 - strip_y0
                         strip[strip_y:strip_y + (y_overlap1 - y_overlap0),

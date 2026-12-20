@@ -68,6 +68,11 @@ from .layout import (
     srgb_to_linear,
     validate_output_size,
     normalize_fit_mode,
+    normalize_tile_fit_mode,
+    rotate_tile_for_shape,
+    pad_tile_rgb,
+    resize_fitted_tile,
+    TILE_PADDING_RGB,
     target_cell_bounds,
 )
 from .assignment import (
@@ -193,6 +198,11 @@ __all__ = [
     "srgb_to_linear",
     "validate_output_size",
     "normalize_fit_mode",
+    "normalize_tile_fit_mode",
+    "rotate_tile_for_shape",
+    "pad_tile_rgb",
+    "resize_fitted_tile",
+    "TILE_PADDING_RGB",
     "target_cell_bounds",
     "COST_VERSION",
     "SCORE_VERSION",

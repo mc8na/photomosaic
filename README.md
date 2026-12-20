@@ -112,10 +112,25 @@ score v1. This is not an empirically calibrated fidelity or print-quality
 threshold and must be revised after real-photo assessment. Individual import failures do not stop
 other files. Duplicates are excluded by default; `--include-duplicates`
 includes separate files with identical bytes. Color fallback requires
-`--approve-color-fallback`. See `python -m photomosaic compare --help` and
-`score --help` for tile shape, cell limit, blending and single-target scoring.
+`--approve-color-fallback`. Use `--tile-fit fill` to rotate as needed and crop
+only as much as necessary to fill each tile, or `--tile-fit pad` to rotate as
+needed and place the entire photo on deterministic 128/128/128 padding.
+Clockwise 90-degree rotation is used when source and tile orientations differ;
+EXIF orientation is applied before that step and original files are unchanged.
+See `python -m photomosaic compare --help` and `score --help` for tile shape,
+cell limit, blending and single-target scoring.
 
 Width and height are explicit output pixels; DPI determines physical size.
+The app selects the largest regular grid within the eligible source count and
+cell limit. Integer partition edges cover every output pixel without gaps or
+overlaps. For example, a 2:3 poster using 2:3 tiles and 500 eligible photos
+selects 22 columns by 22 rows, using 484 photos. Layout JSON reports
+`perfectly_fitted`; it is true when integer grid geometry has the exact selected
+nominal ratio. If the output dimensions and selected tile shape cannot achieve
+the requested geometry, the UI or JSON
+reports the grid mismatch for explicit approval instead of silently accepting
+an incorrect fit. Matching, preview, and final rendering use the same rotation,
+fill/crop or pad, and padding-color rules.
 The CLI uses the fixed output aspect and does not provide paper presets,
 centimeter conversion, or keep-target-shape controls. Preview scales the same
 assignment and crops to a smaller integer grid; rounding can change cell
@@ -131,8 +146,10 @@ cells and may not resemble a complex target at normal viewing distance.
 `photomosaic.probe_image()` and `photomosaic.decode_image()` provide image-only
 probing and normalization for JPEG, PNG, TIFF, still WebP, P6 PPM, HEIC/HEIF,
 and formats whose installed decoder support is verified. Decoding selects the
-first frame, applies image orientation exactly once, and records the policy.
-Untagged images are explicitly assumed to be sRGB. ICC profiles are converted
+first frame, applies EXIF/container image orientation exactly once, and records
+the policy. Tile fitting may then rotate the oriented pixels clockwise by 90
+degrees to match a different landscape or portrait tile shape; the source file
+is never modified. Untagged images are explicitly assumed to be sRGB. ICC profiles are converted
 to sRGB; malformed or unsupported color metadata requires
 `approved_color_fallback=True` and that approval is recorded. Alpha is
 composited over white in linear sRGB light. The default decoded-pixel limit is

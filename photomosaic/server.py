@@ -694,6 +694,7 @@ class LocalAppBackend:
         width = payload.get("width")
         height = payload.get("height")
         fit_mode = payload.get("fit_mode", "fill_paper")
+        tile_fit_mode = payload.get("tile_fit_mode", "fill")
         paper_width = payload.get("paper_width_inches")
         paper_height = payload.get("paper_height_inches")
         paper_follow_target = payload.get("paper_follow_target", False)
@@ -719,7 +720,8 @@ class LocalAppBackend:
             blend = payload.get("blend", 0.0)
             cell_limit = payload.get("cell_limit")
             layout_settings = LayoutSettings(fit_mode=fit_mode, tile_shape=tile_shape,
-                                             cell_limit=cell_limit)
+                                             cell_limit=cell_limit,
+                                             tile_fit_mode=tile_fit_mode)
             assignment_settings = AssignmentSettings(blend_strength=float(blend))
         except (TypeError, ValueError) as exc:
             raise BackendError(str(exc))
@@ -768,7 +770,7 @@ class LocalAppBackend:
                "targets": targets, "pool_inventory": pool_inventory,
                "settings": {"width": width, "height": height, "tile_shape": tile_shape,
                             "blend": float(blend), "cell_limit": cell_limit,
-                            "fit_mode": fit_mode, "dpi": dpi,
+                            "fit_mode": fit_mode, "tile_fit_mode": tile_fit_mode, "dpi": dpi,
                             "paper": paper_settings,
                             "layout_settings": asdict(layout_settings),
                             "assignment_settings": asdict(assignment_settings)},
@@ -912,8 +914,12 @@ class LocalAppBackend:
             "rows": layout.grid.rows,
             "tile_shape": layout.shape.shape.value,
             "fit_mode": layout.fit_mode,
+            "tile_fit_mode": layout.tile_fit_mode,
+            "eligible_photos": layout.eligible_target_count,
+            "used_photos": layout.grid.cell_count,
             "actual_cell_aspect": layout.grid.average_cell_aspect,
             "relative_aspect_error": layout.grid.relative_aspect_error,
+            "perfectly_fitted": layout.grid.perfectly_fitted,
             "mismatch_requires_approval": layout.mismatch_requires_approval,
             "target_crop": asdict(layout.target_crop),
             "target_retained_fraction": layout.target_crop.retained_fraction,
@@ -934,7 +940,8 @@ class LocalAppBackend:
             raise BackendError("Target is not an approved candidate from this comparison")
         frozen = job["settings"]
         if any(payload.get(key, frozen[key]) != frozen[key]
-               for key in ("width", "height", "tile_shape", "blend", "cell_limit")
+               for key in ("width", "height", "fit_mode", "tile_shape",
+                           "tile_fit_mode", "blend", "cell_limit")
                if key in payload and key in frozen):
             raise BackendError("Preview settings differ from the comparison job")
         dpi = payload.get("dpi", frozen.get("dpi", 300))

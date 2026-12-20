@@ -38,10 +38,13 @@ from .layout import (
     partition_axis,
     srgb_to_linear,
     target_cell_bounds,
+    rotate_tile_for_shape,
+    pad_tile_rgb,
+    resize_fitted_tile,
 )
 
 
-COST_VERSION = 1
+COST_VERSION = 2
 SCORE_VERSION = 1
 DEFAULT_COST_MATRIX_LIMIT_BYTES = 512 * 1024 * 1024
 DEFAULT_DESCRIPTOR_CHUNK_PIXELS = 262_144
@@ -261,32 +264,23 @@ def _blended_descriptor(source: np.ndarray, crop: Crop, target_mean: np.ndarray,
     return _descriptor_for_bounds(source, crop.bounds, target_mean, strength, chunk_pixels)
 
 
-def _cover_resize_for_cell(rgb: np.ndarray, width: int, height: int) -> np.ndarray:
-    source_height, source_width = rgb.shape[:2]
-    source_aspect = source_width / source_height
-    target_aspect = width / height
-    image = Image.fromarray(rgb)
-    if source_aspect > target_aspect:
-        resized_width = max(width, int(round(height * source_aspect)))
-        resized = image.resize((resized_width, height), Image.Resampling.LANCZOS)
-        left = (resized_width - width) // 2
-        resized = resized.crop((left, 0, left + width, height))
-    elif source_aspect < target_aspect:
-        resized_height = max(height, int(round(width / source_aspect)))
-        resized = image.resize((width, resized_height), Image.Resampling.LANCZOS)
-        top = (resized_height - height) // 2
-        resized = resized.crop((0, top, width, top + height))
-    else:
-        resized = image.resize((width, height), Image.Resampling.LANCZOS)
-    return np.asarray(resized, dtype=np.uint8)
+def _cover_resize_for_cell(rgb: np.ndarray, width: int, height: int,
+                           tile_fit_mode: str = "fill") -> np.ndarray:
+    return resize_fitted_tile(rgb, width, height, tile_fit_mode)
 
 
 def _actual_crop_descriptor(source: np.ndarray, crop: Crop, cell: CropBounds,
                             target_mean: np.ndarray | None, strength: float,
-                            chunk_pixels: int) -> np.ndarray:
-    cropped = np.ascontiguousarray(source[crop.bounds.y0:crop.bounds.y1,
-                                           crop.bounds.x0:crop.bounds.x1])
-    rendered = _cover_resize_for_cell(cropped, cell.width, cell.height)
+                            chunk_pixels: int, tile_fit_mode: str = "fill",
+                            nominal_aspect: float | None = None) -> np.ndarray:
+    if nominal_aspect is None:
+        nominal_aspect = crop.nominal_aspect
+    prepared = (pad_tile_rgb(source, nominal_aspect)
+                if tile_fit_mode == "pad"
+                else rotate_tile_for_shape(source, nominal_aspect))
+    cropped = np.ascontiguousarray(prepared[crop.bounds.y0:crop.bounds.y1,
+                                             crop.bounds.x0:crop.bounds.x1])
+    rendered = _cover_resize_for_cell(cropped, cell.width, cell.height, tile_fit_mode)
     full_bounds = CropBounds(0, 0, rendered.shape[1], rendered.shape[0])
     return _descriptor_for_bounds(rendered, full_bounds, target_mean, strength, chunk_pixels)
 
@@ -360,9 +354,22 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
         for cell in bounds
     ))
     crop_options = tuple(
-        tuple(next(crop for crop in all_crop_positions(source.rgb.shape[1], source.rgb.shape[0], layout.grid.nominal_aspect)
-                   if crop.position == position) for position in _CROP_TIE_ORDER)
-        for source in sorted_sources
+        tuple(
+            (Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
+                  prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect,
+                  position)
+             if layout.tile_fit_mode == "pad"
+             else next(crop for crop in all_crop_positions(prepared.shape[1], prepared.shape[0],
+                                                           layout.grid.nominal_aspect)
+                       if crop.position == position))
+            for position in _CROP_TIE_ORDER
+        )
+        for prepared in (
+            (pad_tile_rgb(source.rgb, layout.grid.nominal_aspect)
+             if layout.tile_fit_mode == "pad"
+             else rotate_tile_for_shape(source.rgb, layout.grid.nominal_aspect))
+            for source in sorted_sources
+        )
     )
     costs = np.empty((len(bounds), len(sorted_sources)), dtype=np.float64)
     crop_indices = np.empty((len(bounds), len(sorted_sources)), dtype=np.uint8)
@@ -395,6 +402,7 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
                                 descriptor = _actual_crop_descriptor(
                                     sorted_sources[source_index].rgb, crop, cell,
                                     None, 0.0, settings.descriptor_chunk_pixels,
+                                    layout.tile_fit_mode, layout.grid.nominal_aspect,
                                 )
                                 zero_blend_cache[cache_key] = descriptor
                         else:
@@ -402,6 +410,7 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
                                 sorted_sources[source_index].rgb, crop, cell,
                                 target_means[cell_index], strength,
                                 settings.descriptor_chunk_pixels,
+                                layout.tile_fit_mode, layout.grid.nominal_aspect,
                             )
                         candidate = _cost(target_descriptors[cell_index], descriptor)
                         if candidate < best_cost:
@@ -529,6 +538,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         "cost_version": COST_VERSION,
         "score_version": SCORE_VERSION,
         "blend": calculation.blend_strength.hex(),
+        "tile_fit_mode": layout.tile_fit_mode,
         "assignments": [
             [item.cell_index, item.source_id, item.crop.position,
              item.crop.bounds.x0, item.crop.bounds.y0,

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from fractions import Fraction
 from numbers import Integral, Real
 import math
 from typing import Iterable, Literal, Sequence
@@ -20,6 +21,7 @@ MAX_OUTPUT_SIDE_PIXELS = 40_000
 MAX_OUTPUT_PIXELS = 400_000_000
 MISMATCH_APPROVAL_THRESHOLD = 0.02
 WARN_OUTPUT_PIXELS = 200_000_000
+TILE_PADDING_RGB = (128, 128, 128)
 
 
 class LayoutError(ValueError):
@@ -110,6 +112,13 @@ class GridChoice:
     def actual_aspect(self) -> float:
         return self.average_cell_aspect
 
+    @property
+    def perfectly_fitted(self) -> bool:
+        actual = Fraction(self.output_width * self.rows,
+                          self.output_height * self.columns)
+        nominal = Fraction(self.nominal_aspect).limit_denominator(1_000_000)
+        return actual == nominal
+
 
 @dataclass(frozen=True)
 class PixelCell:
@@ -145,6 +154,7 @@ class LayoutResult:
     output_width: int
     output_height: int
     fit_mode: str
+    tile_fit_mode: str
     target_crop: Crop
     grid: GridChoice
     shape: ShapeSelection
@@ -163,9 +173,11 @@ class LayoutSettings:
     cell_limit: int | None = None
     output_width: int | None = None
     output_height: int | None = None
+    tile_fit_mode: Literal["fill", "pad"] = "fill"
 
     def __post_init__(self) -> None:
         normalize_fit_mode(self.fit_mode)
+        normalize_tile_fit_mode(self.tile_fit_mode)
         if self.cell_limit is not None:
             _require_exact_int(self.cell_limit, "Cell limit")
             if self.cell_limit < 1:
@@ -232,6 +244,16 @@ def validate_nominal_aspect(nominal_aspect: object) -> float:
     if not math.isfinite(value) or value <= 0:
         raise LayoutError("Nominal aspect must be positive and finite")
     return value
+
+
+def normalize_tile_fit_mode(tile_fit_mode: str) -> str:
+    if not isinstance(tile_fit_mode, str):
+        raise LayoutError("Tile fit mode must be fill or pad")
+    text = tile_fit_mode.strip().lower()
+    aliases = {"fill": "fill", "crop": "fill", "pad": "pad", "contain": "pad"}
+    if text not in aliases:
+        raise LayoutError("Tile fit mode must be fill or pad")
+    return aliases[text]
 
 
 def normalize_fit_mode(fit_mode: str) -> str:
@@ -397,6 +419,102 @@ def all_crop_positions(width: int, height: int, nominal_aspect: float) -> tuple[
                  for position in ("start", "center", "end"))
 
 
+def rotate_tile_for_shape(rgb: np.ndarray, nominal_aspect: float) -> np.ndarray:
+    """Rotate a mismatched source clockwise once, deterministically."""
+    pixels = np.asarray(rgb)
+    if pixels.ndim != 3 or pixels.shape[2] not in (3, 4):
+        raise LayoutError("Tile must be an H x W x 3/4 RGB array")
+    nominal_aspect = validate_nominal_aspect(nominal_aspect)
+    height, width = pixels.shape[:2]
+    source_aspect = width / height
+    needs_rotation = (
+        nominal_aspect < 1.0 and source_aspect > 1.0
+    ) or (
+        nominal_aspect > 1.0 and source_aspect < 1.0
+    )
+    if needs_rotation:
+        return np.ascontiguousarray(np.rot90(pixels, k=3).copy())
+    return np.ascontiguousarray(pixels)
+
+
+def pad_tile_rgb(rgb: np.ndarray, nominal_aspect: float,
+                 padding_rgb: tuple[int, int, int] = TILE_PADDING_RGB) -> np.ndarray:
+    """Pad the entire rotated photo into the nominal tile shape."""
+    pixels = rotate_tile_for_shape(rgb, nominal_aspect)
+    height, width = pixels.shape[:2]
+    nominal_aspect = validate_nominal_aspect(nominal_aspect)
+    source_aspect = width / height
+    if abs(source_aspect - nominal_aspect) <= 1e-12:
+        return pixels[..., :3].copy()
+    if source_aspect > nominal_aspect:
+        canvas_height = max(height, int(round(width / nominal_aspect)))
+        canvas_width = width
+        top = (canvas_height - height) // 2
+        left = 0
+    else:
+        canvas_width = max(width, int(round(height * nominal_aspect)))
+        canvas_height = height
+        left = (canvas_width - width) // 2
+        top = 0
+    canvas = np.empty((canvas_height, canvas_width, 3), dtype=np.uint8)
+    canvas[:] = np.asarray(padding_rgb, dtype=np.uint8)
+    canvas[top:top + height, left:left + width] = pixels[..., :3]
+    return np.ascontiguousarray(canvas)
+
+
+def resize_fitted_tile(rgb: np.ndarray, width: int, height: int,
+                       tile_fit_mode: str = "fill",
+                       padding_rgb: tuple[int, int, int] = TILE_PADDING_RGB) -> np.ndarray:
+    """Resize a prepared tile without losing fill consistency or pad alignment."""
+    width = _require_exact_int(width, "Tile width")
+    height = _require_exact_int(height, "Tile height")
+    if width < 1 or height < 1:
+        raise LayoutError("Tile dimensions must be at least 1 pixel")
+    mode = normalize_tile_fit_mode(tile_fit_mode)
+    pixels = np.asarray(rgb)
+    if pixels.ndim != 3 or pixels.shape[2] not in (3, 4):
+        raise LayoutError("Tile must be an H x W x 3/4 RGB array")
+    from PIL import Image
+    source_height, source_width = pixels.shape[:2]
+    source_aspect = source_width / source_height
+    target_aspect = width / height
+    image = Image.fromarray(pixels[..., :3])
+    if mode == "fill":
+        if source_aspect > target_aspect:
+            resized_width = max(width, int(round(height * source_aspect)))
+            resized = image.resize((resized_width, height), Image.Resampling.LANCZOS)
+            left = (resized_width - width) // 2
+            resized = resized.crop((left, 0, left + width, height))
+        elif source_aspect < target_aspect:
+            resized_height = max(height, int(round(width / source_aspect)))
+            resized = image.resize((width, resized_height), Image.Resampling.LANCZOS)
+            top = (resized_height - height) // 2
+            resized = resized.crop((0, top, width, top + height))
+        else:
+            resized = image.resize((width, height), Image.Resampling.LANCZOS)
+        return np.asarray(resized, dtype=np.uint8)
+
+    if source_aspect > target_aspect:
+        resized_width = width
+        resized_height = max(1, int(round(width / source_aspect)))
+        resized = image.resize((resized_width, resized_height), Image.Resampling.LANCZOS)
+        canvas = np.empty((height, width, 3), dtype=np.uint8)
+        canvas[:] = np.asarray(padding_rgb, dtype=np.uint8)
+        top = (height - resized_height) // 2
+        canvas[top:top + resized_height, :] = np.asarray(resized, dtype=np.uint8)
+        return np.ascontiguousarray(canvas)
+    if source_aspect < target_aspect:
+        resized_height = height
+        resized_width = max(1, int(round(height * source_aspect)))
+        resized = image.resize((resized_width, resized_height), Image.Resampling.LANCZOS)
+        canvas = np.empty((height, width, 3), dtype=np.uint8)
+        canvas[:] = np.asarray(padding_rgb, dtype=np.uint8)
+        left = (width - resized_width) // 2
+        canvas[:, left:left + resized_width] = np.asarray(resized, dtype=np.uint8)
+        return np.ascontiguousarray(canvas)
+    return np.asarray(image.resize((width, height), Image.Resampling.LANCZOS), dtype=np.uint8)
+
+
 def retained_area_fraction(width: int, height: int, nominal_aspect: float) -> float:
     return compute_crop(width, height, nominal_aspect).retained_fraction
 
@@ -458,6 +576,14 @@ def select_grid(output_width: int, output_height: int, nominal_aspect: float,
                                          output_width, output_height))
     if not candidates:
         raise LayoutError("No feasible grid has at least one cell")
+
+    exact = [choice for choice in candidates if choice.perfectly_fitted]
+    if exact:
+        return min(exact, key=lambda choice: (
+            -choice.cell_count,
+            choice.rows,
+            choice.columns,
+        ))
 
     close = [choice for choice in candidates
              if choice.relative_aspect_error <= MISMATCH_APPROVAL_THRESHOLD]
@@ -546,7 +672,8 @@ def build_layout(target: np.ndarray,
     settings = settings or LayoutSettings()
     settings = LayoutSettings(normalize_fit_mode(settings.fit_mode),
                               settings.tile_shape, settings.cell_limit,
-                              settings.output_width, settings.output_height)
+                              settings.output_width, settings.output_height,
+                              normalize_tile_fit_mode(settings.tile_fit_mode))
     if output_width is None:
         output_width = settings.output_width
     if output_height is None:
@@ -556,17 +683,20 @@ def build_layout(target: np.ndarray,
     if fit_mode is not None:
         settings = LayoutSettings(settings.fit_mode if fit_mode is None else fit_mode,
                                   settings.tile_shape, settings.cell_limit,
-                                  settings.output_width, settings.output_height)
+                                  settings.output_width, settings.output_height,
+                                  settings.tile_fit_mode)
     if cell_limit is not None:
         settings = LayoutSettings(settings.fit_mode, settings.tile_shape, cell_limit,
-                                  settings.output_width, settings.output_height)
+                                  settings.output_width, settings.output_height,
+                                  settings.tile_fit_mode)
 
     validate_output_size(output_width, output_height)
 
     if nominal_shape is not None:
         settings = LayoutSettings(settings.fit_mode, nominal_shape,
                                   settings.cell_limit,
-                                  settings.output_width, settings.output_height)
+                                  settings.output_width, settings.output_height,
+                                  settings.tile_fit_mode)
 
     if settings.tile_shape == "auto" or isinstance(settings.tile_shape, TileShape) and settings.tile_shape == TileShape.AUTO:
         shape = select_tile_shape(sources)
@@ -592,6 +722,7 @@ def build_layout(target: np.ndarray,
         output_width=output_width,
         output_height=output_height,
         fit_mode=settings.fit_mode,
+        tile_fit_mode=normalize_tile_fit_mode(settings.tile_fit_mode),
         target_crop=target_crop,
         grid=grid,
         shape=shape,
@@ -599,7 +730,8 @@ def build_layout(target: np.ndarray,
         pixel_edges_y=edges_y,
         cells=cells,
         eligible_target_count=len(sources),
-        mismatch_requires_approval=grid.relative_aspect_error > MISMATCH_APPROVAL_THRESHOLD,
+        mismatch_requires_approval=(not grid.perfectly_fitted
+                                   or grid.relative_aspect_error > MISMATCH_APPROVAL_THRESHOLD),
         output_warning_requires_resource_review=(output_width * output_height > WARN_OUTPUT_PIXELS),
     )
 

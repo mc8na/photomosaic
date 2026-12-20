@@ -366,7 +366,7 @@ class T4AssignmentTests(unittest.TestCase):
 
         with self.assertRaisesRegex(photomosaic.LayoutError, "unsupported cost version"):
             photomosaic.solve_assignment(
-                layout, "target", replace(calculation, cost_version=2)
+                layout, "target", replace(calculation, cost_version=999)
             )
         with self.assertRaisesRegex(photomosaic.LayoutError, "layout and source contracts"):
             photomosaic.solve_assignment(

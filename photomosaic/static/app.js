@@ -295,6 +295,7 @@ function paperSettings() {
     paper_follow_target: followTarget,
     dpi: Number(byId("dpi").value),
     fit_mode: byId("fitMode").value,
+    tile_fit_mode: byId("tileFitMode").value,
   };
 }
 
@@ -351,7 +352,7 @@ function renderComparison(result) {
     title.textContent = recordName(item || candidate.target_id);
     const dimension = document.createElement("div");
     dimension.className = "result-dim";
-    dimension.textContent = `${candidate.layout.width.toLocaleString()} x ${candidate.layout.height.toLocaleString()} px / ${candidate.layout.columns} columns x ${candidate.layout.rows} rows`;
+    dimension.textContent = `${candidate.layout.width.toLocaleString()} x ${candidate.layout.height.toLocaleString()} px / ${candidate.layout.columns} columns x ${candidate.layout.rows} rows; ${candidate.layout.used_photos} of ${candidate.layout.eligible_photos} eligible photos used`;
     const metrics = document.createElement("div");
     metrics.className = "metric-pair";
     [[candidate.rmse, "RMSE"], [candidate.relative_match_score, "Relative match score / 100"]].forEach(([value, label]) => {
@@ -541,7 +542,7 @@ async function buildPreview() {
 }
 
 const warningText = {
-  grid_aspect_mismatch: "Actual cell aspect differs from the selected nominal tile shape by more than 2%; explicit approval is required.",
+  grid_aspect_mismatch: "The selected integer grid cannot achieve the nominal tile shape exactly, or differs by more than 2%; explicit approval is required.",
   substantial_target_crop: "The target crop retains less than 75% of the original target area.",
   substantial_source_crop: "At least one selected tile retains less than 75% of its source area.",
   tile_upscaling: "One or more selected tiles are enlarged beyond their cropped source dimensions.",
@@ -553,7 +554,7 @@ function renderPreviewDetails(preview) {
   const dims = preview.dimensions;
   const layout = preview.layout;
   const targetCrop = layout.target_crop;
-  details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${dims.physical_height_inches.toFixed(2)} in after rounding. ${layout.columns} x ${layout.rows} grid; ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation). Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Blend ${(preview.blend_strength * 100).toFixed(0)}%.`;
+  details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${(dims.physical_height_inches).toFixed(2)} in after rounding. Selected grid ${layout.columns} x ${layout.rows}, using ${layout.used_photos} of ${layout.eligible_photos} eligible photos. ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation); tile fit ${layout.tile_fit_mode === "pad" ? "rotate and pad" : "rotate and crop"}. Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Blend ${(preview.blend_strength * 100).toFixed(0)}%.`;
   const warnings = byId("previewWarnings");
   warnings.replaceChildren();
   if (preview.warnings.length) {
@@ -917,7 +918,7 @@ function bindEvents() {
     updateDimensionReadout();
   });
   byId("paperUnit").addEventListener("change", () => { invalidateLocalState("paper units changed"); updateDimensionReadout(); });
-  ["paperWidth", "paperHeight", "fitMode", "dpi", "tileShape", "cellLimit", "blend"].forEach((id) => {
+  ["paperWidth", "paperHeight", "fitMode", "tileFitMode", "dpi", "tileShape", "cellLimit", "blend"].forEach((id) => {
     byId(id).addEventListener("input", () => {
       if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
       invalidateLocalState("mosaic settings changed");

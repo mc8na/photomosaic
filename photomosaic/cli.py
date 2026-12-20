@@ -41,6 +41,8 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--width", type=int, required=True, help="output width in pixels")
             command.add_argument("--height", type=int, required=True, help="output height in pixels")
             command.add_argument("--tile-shape", choices=("auto", "square", "3:2", "2:3"), default="auto")
+            command.add_argument("--tile-fit", choices=("fill", "pad"), default="fill",
+                                 help="fill tiles by rotating/cropping, or pad by rotating/padding")
             command.add_argument("--cell-limit", type=int)
             command.add_argument("--blend", type=float, default=0.0, help="linear-light blend strength from 0 to 0.5")
             if name == "score":
@@ -91,8 +93,12 @@ def _layout_summary(layout):
         "width": layout.output_width, "height": layout.output_height,
         "columns": layout.grid.columns, "rows": layout.grid.rows,
         "tile_shape": layout.shape.shape.value,
+        "tile_fit_mode": layout.tile_fit_mode,
+        "eligible_photos": layout.eligible_target_count,
+        "used_photos": layout.grid.cell_count,
         "actual_cell_aspect": layout.grid.average_cell_aspect,
         "relative_aspect_error": layout.grid.relative_aspect_error,
+        "perfectly_fitted": layout.grid.perfectly_fitted,
         "mismatch_requires_approval": layout.mismatch_requires_approval,
         "target_crop": asdict(layout.target_crop),
         "target_retained_fraction": layout.target_crop.retained_fraction,
@@ -323,7 +329,8 @@ def _run(args):
         result = {"inventory": inventory, "usable_count": len(pool.usable)}
         if args.command == "import":
             return result
-        layout_settings = LayoutSettings(tile_shape=args.tile_shape, cell_limit=args.cell_limit)
+        layout_settings = LayoutSettings(tile_shape=args.tile_shape, cell_limit=args.cell_limit,
+                                         tile_fit_mode=args.tile_fit)
         assignment_settings = AssignmentSettings(blend_strength=args.blend)
         if args.command == "compare":
             return _compare(args, pool, imported, inventory, layout_settings, assignment_settings)
