@@ -16,6 +16,7 @@ const state = {
   thumbnailGeneration: 0,
   comparison: null,
   comparisonJobId: null,
+  comparisonRunning: false,
   finalTargetId: "",
   preview: null,
   previewUrl: null,
@@ -447,14 +448,13 @@ function renderCandidatePicker() {
   if (!eligible.length) {
     list.innerHTML = '<p class="empty-state">Build a tile pool to choose target candidates.</p>';
     byId("candidateSearch").disabled = true;
-    setDisabled("runComparison", true, "Import usable photographs before comparing targets.");
+    updateComparisonButton();
     return;
   }
   byId("candidateSearch").disabled = false;
   if (!filtered.length) {
     list.innerHTML = '<p class="empty-state">No filenames match this search.</p>';
-    setDisabled("runComparison", state.selectedCandidates.length < 1,
-      "Select at least one target candidate to compare.");
+    updateComparisonButton();
     return;
   }
   const eligibleById = new Map(eligible.map((item) => [item.id, item]));
@@ -513,8 +513,16 @@ function renderCandidatePicker() {
     else if (index < 12) loadCandidateThumbnail(thumbnail, item);
   });
   if (!state.thumbnailObserver) loadVisibleCandidateThumbnails();
-  setDisabled("runComparison", state.selectedCandidates.length < 1,
-    "Select at least one target candidate to compare.");
+  updateComparisonButton();
+}
+
+function updateComparisonButton() {
+  const hasEligible = state.inventory.some((item) => item.success && item.included && item.id);
+  const disabled = state.comparisonRunning || !hasEligible || state.selectedCandidates.length < 1;
+  const reason = state.comparisonRunning ? "A comparison is already running."
+    : !hasEligible ? "Import usable photographs before comparing targets."
+      : "Select at least one target candidate to compare.";
+  setDisabled("runComparison", disabled, reason);
 }
 
 function selectedTargetRecord() {
@@ -654,7 +662,9 @@ async function pollJob(jobId, kind, generation) {
     render: ["renderProgress", "renderProgressBar", "renderProgressText", "renderProgressTitle"],
   }[kind];
   const [blockId, barId, textId, titleId] = progress;
-  byId(blockId).hidden = false;
+  const progressBlock = byId(blockId);
+  progressBlock.hidden = false;
+  if (kind === "compare") progressBlock.scrollIntoView?.({ behavior: "smooth", block: "center" });
   while (true) {
     if (generation !== state.generation) return null;
     const job = await request(`/api/status/${encodeURIComponent(jobId)}`);
@@ -853,40 +863,42 @@ async function startComparison() {
     showNotice("Choose one to three target candidates.", "error");
     return;
   }
-  const generation = state.generation;
-  clearComparison();
-  state.generation = generation;
-  await state.invalidatePromise;
-  if (generation !== state.generation) return;
-  const paper = paperSettings();
-  if (!(paper.paper_width_inches > 0) || !(paper.paper_height_inches > 0)) {
-    showNotice("Enter valid positive paper dimensions.", "error");
-    return;
-  }
-  if (byId("paperPreset").value === "custom" && paper.paper_width_inches !== paper.paper_height_inches) {
-    const mismatch = state.selectedCandidates.some((id) => {
-      const target = recordById(id);
-      return target?.size && (target.size[0] > target.size[1]) !==
-        (paper.paper_width_inches > paper.paper_height_inches);
-    });
-    if (mismatch) {
-      showNotice("Custom width and height must match every selected target's orientation. Swap the explicit dimensions or compare candidates with matching orientations.", "error");
+  state.comparisonRunning = true;
+  updateComparisonButton();
+  try {
+    const generation = state.generation;
+    clearComparison();
+    state.generation = generation;
+    await state.invalidatePromise;
+    if (generation !== state.generation) return;
+    const paper = paperSettings();
+    if (!(paper.paper_width_inches > 0) || !(paper.paper_height_inches > 0)) {
+      showNotice("Enter valid positive paper dimensions.", "error");
       return;
     }
-  }
-  const selectedIds = [...state.selectedCandidates];
-  const settings = {
-    candidate_ids: selectedIds,
-    ...paper,
-    tile_shape: byId("tileShape").value,
-    blend: Number(byId("blend").value) / 100,
-    cell_limit: byId("cellLimit").value ? Number(byId("cellLimit").value) : null,
-  };
-  if (settings.cell_limit !== null && (!Number.isInteger(settings.cell_limit) || settings.cell_limit < 1 || settings.cell_limit > 1500)) {
-    showNotice("Cell limit must be a whole number from 1 to 1,500.", "error");
-    return;
-  }
-  try {
+    if (byId("paperPreset").value === "custom" && paper.paper_width_inches !== paper.paper_height_inches) {
+      const mismatch = state.selectedCandidates.some((id) => {
+        const target = recordById(id);
+        return target?.size && (target.size[0] > target.size[1]) !==
+          (paper.paper_width_inches > paper.paper_height_inches);
+      });
+      if (mismatch) {
+        showNotice("Custom width and height must match every selected target's orientation. Swap the explicit dimensions or compare candidates with matching orientations.", "error");
+        return;
+      }
+    }
+    const selectedIds = [...state.selectedCandidates];
+    const settings = {
+      candidate_ids: selectedIds,
+      ...paper,
+      tile_shape: byId("tileShape").value,
+      blend: Number(byId("blend").value) / 100,
+      cell_limit: byId("cellLimit").value ? Number(byId("cellLimit").value) : null,
+    };
+    if (settings.cell_limit !== null && (!Number.isInteger(settings.cell_limit) || settings.cell_limit < 1 || settings.cell_limit > 1500)) {
+      showNotice("Cell limit must be a whole number from 1 to 1,500.", "error");
+      return;
+    }
     const started = await post("/api/compare", settings);
     state.comparisonJobId = started.job_id;
     if (generation !== state.generation) {
@@ -912,8 +924,11 @@ async function startComparison() {
     showNotice(`Compared ${job.result.completed_candidates} explicit target candidate(s) against one shared pool of ${candidateSet.size} tiles.`, "success");
   } catch (error) {
     byId("compareProgress").hidden = true;
-    state.comparisonJobId = null;
     showNotice(error.message, "error");
+  } finally {
+    state.comparisonJobId = null;
+    state.comparisonRunning = false;
+    updateComparisonButton();
   }
 }
 

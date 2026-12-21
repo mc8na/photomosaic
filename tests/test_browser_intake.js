@@ -261,3 +261,68 @@ test("notices auto-dismiss by type and can be dismissed early", async () => {
   assert.equal(app.element("notice").hidden, true);
   assert.equal(app.timer(errorTimerId), undefined);
 });
+
+test("comparison progress scrolls into view when it appears", async () => {
+  const app = setup();
+  let scrollOptions;
+  let visibleWhenScrolled = false;
+  app.element("compareProgress").scrollIntoView = (options) => {
+    scrollOptions = options;
+    visibleWhenScrolled = !app.element("compareProgress").hidden;
+  };
+  app.evaluate('request = async () => ({ status: "complete", total: 1, completed: 1 })');
+
+  await app.evaluate('pollJob("comparison", "compare", state.generation)');
+
+  assert.equal(scrollOptions.behavior, "smooth");
+  assert.equal(scrollOptions.block, "center");
+  assert.equal(visibleWhenScrolled, true);
+});
+
+test("compare button stays disabled while a comparison is pending", async () => {
+  const app = setup();
+  let finishComparison;
+  app.context.comparisonCompletion = new Promise((resolve) => { finishComparison = resolve; });
+  app.context.globalPost = async () => ({ job_id: "comparison" });
+  app.evaluate(`
+    state.inventory = [{ id: "photo-1", success: true, included: true }];
+    state.selectedCandidates = ["photo-1"];
+    clearComparison = () => {};
+    paperSettings = () => ({ paper_width_inches: 10, paper_height_inches: 8 });
+    renderComparison = () => {};
+    pollJob = async () => comparisonCompletion;
+    updateComparisonButton();
+  `);
+
+  const running = app.evaluate("startComparison()");
+  assert.equal(app.element("runComparison").disabled, true);
+  app.evaluate("renderCandidatePicker()");
+  assert.equal(app.element("runComparison").disabled, true);
+  finishComparison({ result: {
+    candidate_count: 1,
+    completed_candidates: 1,
+    pool_source_ids: ["photo-1"],
+    results: [{ eligible_source_ids: ["photo-1"] }],
+  } });
+  await running;
+
+  assert.equal(app.element("runComparison").disabled, false);
+  assert.equal(app.evaluate("state.comparisonRunning"), false);
+});
+
+test("compare button is re-enabled after a cancelled comparison", async () => {
+  const app = setup();
+  app.evaluate(`
+    state.inventory = [{ id: "photo-1", success: true, included: true }];
+    state.selectedCandidates = ["photo-1"];
+    clearComparison = () => {};
+    paperSettings = () => ({ paper_width_inches: 10, paper_height_inches: 8 });
+    pollJob = async () => { throw new Error("Comparison was cancelled."); };
+    updateComparisonButton();
+  `);
+
+  await app.evaluate("startComparison()");
+
+  assert.equal(app.element("runComparison").disabled, false);
+  assert.equal(app.evaluate("state.comparisonRunning"), false);
+});
