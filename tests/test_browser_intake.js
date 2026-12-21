@@ -100,7 +100,7 @@ function item(file, isFile = true) {
   return { kind: "file", webkitGetAsEntry: () => ({ isFile }), getAsFile: () => file };
 }
 
-test("Photos album selection needs consent and imports only the selected token", async () => {
+test("Photos album selection imports only the selected token", async () => {
   const app = setup();
   const calls = [];
   app.context.globalPost = async (url, payload) => {
@@ -113,11 +113,6 @@ test("Photos album selection needs consent and imports only the selected token",
   await app.element("browsePhotos").emit("click");
   assert.match(app.element("photosSelection").textContent, /Trip.*1500/);
   assert.equal(app.element("browsePhotos").textContent, "Change Photos album");
-  assert.equal(app.element("buildPool").disabled, true);
-  await app.element("buildPool").emit("click");
-  assert.equal(calls.length, 1);
-  app.element("photosConsent").checked = true;
-  await app.element("photosConsent").emit("change");
   assert.equal(app.element("buildPool").disabled, false);
   await app.element("buildPool").emit("click");
   assert.equal(calls[1].url, "/api/import-photos-album");
@@ -156,15 +151,36 @@ test("one Build action imports the folder selected through the picker", async ()
   assert.match(app.element("noticeMessage").textContent, /Dialog unavailable/);
 });
 
-test("all source choices are visible and manual folder entry is removed", async () => {
+test("source guidance is visible and manual folder entry is removed", async () => {
   const app = setup();
   const html = fs.readFileSync(path.join(__dirname, "../photomosaic/static/index.html"), "utf8");
   assert.match(html, /id="folderSource"/);
+  assert.match(html, /recommendation-badge">Recommended/);
   assert.match(html, /id="photosSource"/);
+  assert.doesNotMatch(html, /photosConsent|Temporarily copies album originals|macOS only/);
   assert.match(html, /id="filesSource"/);
   assert.doesNotMatch(html, /id="(?:folderSource|photosSource|filesSource)"[^>]*hidden/);
   assert.match(html, /id="buildPool"[^>]*>Build tile pool/);
   assert.doesNotMatch(html, /id="folderPath"|id="scanFolder"|id="importPhotos"|id="uploadAndImport"/);
+});
+
+test("Photos album route is hidden when the server is not on macOS", async () => {
+  const app = setup();
+  app.context.globalPost = async () => ({
+    session_id: "session-id",
+    token: "session-token",
+    platform: "linux",
+  });
+  await app.evaluate("createSession()");
+  assert.equal(app.element("photosSource").hidden, true);
+
+  app.context.globalPost = async () => ({
+    session_id: "session-id",
+    token: "session-token",
+    platform: "darwin",
+  });
+  await app.evaluate("createSession()");
+  assert.equal(app.element("photosSource").hidden, false);
 });
 
 test("candidate filename search is case-insensitive and matches substrings", () => {

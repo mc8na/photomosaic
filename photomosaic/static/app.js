@@ -127,7 +127,7 @@ function updateBuildPoolButton() {
   const connected = Boolean(state.session);
   const busy = state.importing || state.comparisonRunning || state.previewBuilding || Boolean(state.renderJobId);
   const ready = state.selectedSource === "folder" ? Boolean(state.root)
-    : state.selectedSource === "photos" ? Boolean(state.photosAlbum && byId("photosConsent").checked)
+    : state.selectedSource === "photos" ? Boolean(state.photosAlbum)
       : state.selectedSource === "files" ? state.selectedFiles.length > 0 : false;
   const tooManyFiles = state.selectedSource === "files" && state.selectedFiles.length > 1500;
   const disabled = !connected || busy || !ready || tooManyFiles;
@@ -136,9 +136,7 @@ function updateBuildPoolButton() {
       : state.comparisonRunning ? "Wait for the comparison to finish before rebuilding the pool."
         : state.previewBuilding ? "Wait for the preview to finish before rebuilding the pool."
           : state.renderJobId ? "Wait for the render to finish before rebuilding the pool."
-            : state.selectedSource === "photos" && state.photosAlbum && !byId("photosConsent").checked
-              ? "Allow temporary copies of album originals to continue."
-              : tooManyFiles ? "Choose no more than 1,500 files."
+            : tooManyFiles ? "Choose no more than 1,500 files."
                 : "Choose a folder, Photos album, or photo files first.";
   setDisabled("buildPool", disabled, reason);
   byId("buildPool").textContent = state.inventory.length
@@ -202,6 +200,15 @@ function post(path, value) {
 async function createSession() {
   const session = await post("/api/session", {});
   state.session = session;
+  const photosAvailable = session.platform === undefined || session.platform === "darwin";
+  byId("photosSource").hidden = !photosAvailable;
+  byId("intakeGrid").classList.toggle("two-routes", !photosAvailable);
+  byId("sourceStageCopy").textContent = photosAvailable
+    ? "Choose a folder, a Photos album, or individual files."
+    : "Choose a folder or individual files.";
+  byId("storageNote").textContent = photosAvailable
+    ? "Folder imports read photos in place. Uploads and Photos albums are copied to temporary private session storage; originals are not moved."
+    : "Folder imports read photos in place. Uploads are copied to temporary private session storage; originals are not moved.";
   byId("endSession").textContent = "End private session";
   setConnected(true, "Private session ready");
 }
@@ -1001,7 +1008,7 @@ function selectUploadFiles(files) {
 async function buildSelectedPool() {
   const source = state.selectedSource;
   if (!state.session) return;
-  if (source === "photos" && (!state.photosAlbum || !byId("photosConsent").checked)) return;
+  if (source === "photos" && !state.photosAlbum) return;
   if (source === "folder" && !state.root) return;
   if (source === "files" && !state.selectedFiles.length) return;
   if (source === "files" && state.selectedFiles.length > 1500) {
@@ -1075,7 +1082,6 @@ function bindEvents() {
       const result = await post("/api/choose-photos-album", {});
       if (state.session !== session || !result.album) return;
       state.photosAlbum = result.album;
-      byId("photosConsent").checked = false;
       byId("photosSelection").textContent = `Selected: ${result.album.name}. Limit: ${result.max_items} album items.`;
       selectPoolSource("photos");
       clearNotice();
@@ -1084,10 +1090,6 @@ function bindEvents() {
     } finally {
       updatePoolControls();
     }
-  });
-  byId("photosConsent").addEventListener("change", () => {
-    state.poolDirty = true;
-    updateBuildPoolButton();
   });
   byId("browseFolder").addEventListener("click", async () => {
     const session = state.session;
@@ -1205,7 +1207,6 @@ function bindEvents() {
       state.photosAlbum = null;
       state.selectedSource = null;
       state.importing = false;
-      byId("photosConsent").checked = false;
       byId("photosSelection").textContent = "No Photos album selected.";
       selectUploadFiles([]);
       byId("fileInput").value = "";

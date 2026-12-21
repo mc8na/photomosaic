@@ -26,7 +26,7 @@
         <p class="eyebrow">LOCAL WORKSPACE / PRINT MOSAIC</p>
         <h1 id="pageTitle">Make a photograph<br><em>from photographs.</em></h1>
       </div>
-      <p class="intro-note">Folder imports read photos in place. Uploads and Photos albums are copied to temporary private session storage; originals are not moved.</p>
+      <p id="storageNote" class="intro-note">Folder imports read photos in place. Uploads and Photos albums are copied to temporary private session storage; originals are not moved.</p>
     </section>
 
     <nav class="workflow" aria-label="Workflow stages">
@@ -48,13 +48,12 @@
           <p class="eyebrow">SOURCE PHOTOGRAPHS</p>
           <h2 id="collectionTitle">Build your tile pool</h2>
         </div>
-        <p class="stage-copy">Choose a folder, a Photos album, or individual files.</p>
+        <p id="sourceStageCopy" class="stage-copy">Choose a folder, a Photos album, or individual files.</p>
       </div>
 
-      <div class="intake-grid">
+      <div id="intakeGrid" class="intake-grid">
         <div id="folderSource" class="intake-route" aria-label="Folder source">
-          <div class="route-head"><h3>Choose folder</h3></div>
-          <p class="field-note">Reads photos in place; originals stay where they are.</p>
+          <div class="route-head"><h3>Choose folder</h3><span class="recommendation-badge">Recommended</span></div>
           <button id="browseFolder" class="button secondary" type="button" disabled>Choose folder</button>
           <p id="authorizedRoot" class="source-status" role="status" aria-live="polite">No folder selected.</p>
         </div>
@@ -63,8 +62,6 @@
           <div class="route-head"><h3>Choose Photos album</h3></div>
           <button id="browsePhotos" class="button secondary" type="button" disabled>Choose Photos album</button>
           <p id="photosSelection" class="source-status" role="status" aria-live="polite">No Photos album selected.</p>
-          <label class="checkline"><input id="photosConsent" type="checkbox"> Allow temporary copies of originals in private session storage</label>
-          <p class="field-note">macOS only. Photos may download iCloud originals.</p>
         </div>
 
         <div id="filesSource" class="intake-route" aria-label="Individual photo files source">

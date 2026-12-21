@@ -180,6 +180,7 @@ class LocalAppBackend:
             "session_id": session_id,
             "token": token,
             "session_root": str(root),
+            "platform": sys.platform,
         }
 
     def ensure_pool_mutation_allowed(self, session: Session) -> None:
