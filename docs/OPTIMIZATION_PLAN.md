@@ -1,473 +1,242 @@
-# Photo Mosaic Matching Optimization Plan
+# Photo Mosaic Optimization and Implementation Plan
 
-## Goals
+## Objective
 
-1. Preserve exact 4 x 4 CIELAB matching and deterministic one-use assignment as the reference implementation.
-2. Add independently selectable matching algorithms, descriptor modes, and image modes.
-3. Make approximate algorithms substantially faster without silently returning a partial assignment.
-4. Improve visual resemblance after a stable exact and approximate baseline exists.
-5. Benchmark every stage with reproducible data and append results to `docs/BENCHMARK_RESULTS.md`.
+Produce a visually convincing mosaic in a reasonable time, even when that means choosing an approximate assignment or altering tile colors. Preserve the existing exact full-color behavior as the default reference until alternatives have passed correctness tests and are available as selectable options.
 
-## Compatibility and configuration contract
+This plan is implementation-first. Do not spend substantial time running performance benchmarks between stages. Each stage is gated by focused correctness tests, not by a measured speedup. Defer broad timing and visual comparisons until the implementation stages are complete or the user requests them. Do not claim a performance improvement until it has been measured.
 
-All new options are independent. Existing exact behavior remains the default.
+## Working Rules
 
-Recommended settings:
+- Before implementation, inspect the current owners and callers in `layout.py`, `assignment.py`, `ranking.py`, `renderer.py`, `server.py`, `cli.py`, and `static/`. Keep a short architecture and bottleneck note in the implementation handoff. Do not delay implementation for an expensive profiling campaign.
+- Preserve existing behavior when all new settings use their defaults. Keep exact full-color, one-use assignment selectable throughout.
+- Add focused deterministic unit tests for each changed contract and run the relevant existing tests. Run the full suite at integration and final validation, not repeatedly as a substitute for focused tests.
+- The benchmark harness may be minimally extended when needed to accept new settings and emit private-safe JSON. Do not require long benchmark runs or benchmark-result entries as stage acceptance criteria.
+- Keep feature settings independently selectable. Do not silently change a setting to make another mode work. Validate unsupported combinations explicitly.
+- An assignment is either complete and valid or fails explicitly. Never render a partial result as if it were complete.
+
+## Shared Contracts
+
+### Settings
+
+Use the repository's existing settings/data-class patterns. The names below describe the public concepts; adapt types to local conventions without changing their meaning.
 
 ```python
 matching_algorithm: Literal["exact", "greedy", "greedy_swaps", "sparse"] = "exact"
 sparse_candidate_count: int = 20
+sparse_fallback: Literal["greedy_swaps", "exact", "none"] = "exact"
 swap_iteration_limit: int = 100
 image_mode: Literal["full_color", "grayscale"] = "full_color"
 descriptor_mode: Literal["4x4", "multiscale"] = "4x4"
 source_reuse_limit: Literal["one", "two", "three", "unlimited"] = "one"
 blend_strength: float = 0.0
+color_correction_mode: Literal["linear_blend", "lab_mean_shift"] = "linear_blend"
 ```
 
-Do not implement these as mutually exclusive branches. Recommended ownership:
+Defaults must preserve current output and assignment behavior. Until the color-correction stage, retain the current blend-strength range of 0 through 0.5. That stage may extend the maximum to 1.0. Validate finite numeric values and reject booleans where an integer or float is expected.
 
-- Layout and tile geometry remain unchanged.
-- `calculate_costs()` and `calculate_costs_from_items()` produce a read-only cost matrix and crop choices.
-- `solve_assignment()` dispatches to the selected matching algorithm.
-- Rendering consumes `CellAssignment` and is independent of how it was selected.
-- Grayscale and multiscale modes change descriptor calculation and costs, not layout or assignment contracts.
-- Assignment identity and job identity include algorithm, sparse K, swap limit, image mode, descriptor mode, reuse limit, and blend strength.
+The main workflow should expose understandable choices (Exact / Fast Approximate, Full Color / Black and White, descriptor mode, and relevant correction controls). Advanced algorithm parameters such as K and swap limits may remain internal or in an advanced section. Define Fast Approximate as a documented preset, initially `greedy_swaps` with explicit defaults; do not make a UI preset silently select a different algorithm based on pool size.
 
-For one-use assignment, each source column is used at most once. An approximate solver may not silently return fewer assignments than slots. If a sparse graph is incomplete, expand K or fall back to the configured complete-solver fallback.
+### Cost and assignment boundary
 
-## Stage 0: Exact baseline and benchmark contract
+- Layout owns target crop, grid, cell bounds, and tile geometry. These do not vary by assignment algorithm.
+- Cost construction owns target/source descriptors, the finite cost matrix, and the selected crop per cell/source pair. Make returned arrays read-only, as in the current contract.
+- Assignment solvers consume that cost representation and return one source choice per slot plus explicit solver metadata. Rendering consumes the resulting cell assignments and does not rerun matching.
+- Keep source IDs stable and sort by source ID for deterministic input order. For identical costs, use a documented deterministic policy based on slot index and source ID. Do not require two algorithms to choose different assignments when both may correctly choose the same optimum.
+- Exact full-color 4x4 costs preserve current numeric, crop, tie, and rendered-pixel behavior. Any intentional change gets a new cost/algorithm version and an explicit differential test.
+- Report matching objective values only within the same image/descriptor/cost mode. Do not compare raw grayscale and full-color errors as if they were the same scale.
 
-### Scope
+### Identity, caching, and failures
 
-Establish the exact baseline before changing assignment or descriptors.
+- Assignment identity includes every input that can affect its costs or selected assignment: target/source identities, cost version, algorithm and algorithm version, image mode, descriptor mode and weights, blend/correction settings used during matching, reuse limit, and effective sparse/swap settings. Record fallback use and effective K in result metadata.
+- Job/preview identity additionally includes rendering-only settings. Keep matching-only and render-only identity fields distinct, but ensure changing a render option cannot reuse a stale preview or output.
+- Include every descriptor-affecting field in descriptor cache keys, including image mode, descriptor mode/weights, image content, crop/fit geometry, blend/correction parameters, and relevant implementation version. Bound caches and report hit/miss/entry/byte counts when profiling is enabled.
+- For `sparse_fallback="none"`, an infeasible sparse graph raises or returns a clearly typed infeasibility result. Other fallback modes must return a complete assignment and identify the fallback used. No fallback may silently return fewer cells.
 
-Required work:
-
-1. Keep exact assignment, 4 x 4 CIELAB cost, fill/pad, crop tie order, blend, and stable source-ID tie breaking unchanged.
-2. Add or complete profile fields for:
-   - layout and target preparation
-   - import and source loading
-   - target descriptor construction
-   - source descriptor construction
-   - cost comparison
-   - assignment construction
-   - preview
-   - source load, tile prepare, strip copy, PNG writing, publish, and total render
-   - cache hit/miss/entry/byte counts
-3. Correct wall-clock vs nested timing. A stage may overlap another stage, but it must be clearly labeled wall clock or CPU/work time.
-4. Add benchmark result metadata: photo count, candidate count, trial type, grid size, settings, software versions, machine, and private data-free source facts.
-5. Ensure benchmark output is stable JSON and does not expose private source paths or names.
-
-### Benchmark
-
-Run repeatedly against 10 synthetic or real photos, with one candidate:
-
-```sh
-.venv/bin/python tests/benchmark_capacity.py --count 10 --candidate-count 1 --trial-type cold --timeout 600
-.venv/bin/python tests/benchmark_capacity.py --count 10 --candidate-count 1 --trial-type warm --timeout 600
-```
-
-Run exact mode only. Use the same 10-photo fixture set and settings for every later stage.
-
-### Acceptance criteria
-
-- 159 existing Python tests pass, or the repository's updated test count passes in full.
-- Exact cost matrices, crop indices, target descriptors, assignment IDs, and stable assignments match the pre-stage implementation.
-- One candidate completes and produces a complete assignment.
-- JSON reports include all stage and cache fields without private paths.
-- Cold and warm result rows are appended to `docs/BENCHMARK_RESULTS.md`.
-- The exact stage has no algorithmic approximation.
-
-## Stage 1: Greedy assignment
+## Stage 0: Contracts and Exact Reference
 
 ### Scope
 
-Add `matching_algorithm="greedy"` without changing layout or cost construction.
+Confirm the current exact path and establish small correctness fixtures before adding modes. Preserve the existing exact 4x4 CIELAB cost, fill/pad behavior, crop tie order, blend behavior, source-ID tie breaking, and one-use constraint.
 
-Algorithm:
+Inspect how `linear_sum_assignment` and the stable tie-resolution code are used, how target candidates are pruned, how blend affects both cost construction and rendering, and how settings flow through backend jobs and previews. Record any mismatch between this plan and current code in the handoff; do not broaden this stage into a general refactor.
 
-1. Flatten the cost matrix into `(cost, slot, source)` entries.
-2. Sort ascending by cost.
-3. Assign the cheapest feasible slot/source pair.
-4. Mark a slot and source unavailable after assignment.
-5. Continue until every slot has a source or until infeasibility is detected.
+Add or retain small deterministic fixtures that capture exact cost arrays, crop indices, assignments, assignment identity, and rendered pixels for fill and pad. Include ties and a rectangular source/slot case. Avoid large photo collections and print-resolution renders in these tests.
 
-Tie-breaking:
+### Done when
 
-- Sort ties by cell index, then source ID, never by floating-point row ordering alone.
-- Return a deterministic assignment for identical inputs and settings.
+- The focused exact-path and rendering tests pass unchanged or any existing discrepancy is documented before proceeding.
+- The default settings still produce the reference behavior.
+- A minimal profile distinguishes cost construction, assignment solving, and rendering wall time if those measurements already exist or can be added locally without restructuring the pipeline. Profiling is diagnostic only and does not require a benchmark run.
 
-### Required tests
-
-- Every slot receives exactly one source.
-- No source is reused in one-use mode.
-- Empty or undersized pools raise or return a clearly documented infeasible result.
-- Identical costs and near-ties are deterministic.
-- Resulting assignment never has a cost above the exact assignment unless the exact and greedy test intentionally compare a separate matrix.
-- Greedy assignment identity differs from exact identity and contains algorithm version.
-
-### Benchmark
-
-Run Stage 0 benchmark settings with exact and greedy:
-
-- 10 photos
-- 1 candidate
-- 1 cold trial and 1 warm trial per algorithm
-- Existing exact settings
-- No visual-only options enabled
-
-Report:
-
-- total wall time
-- assignment solver time
-- mean assignment error
-- RMSE
-- source reuse count
-- exact-versus-greedy mean-error ratio
-- peak RSS
-
-### Acceptance criteria
-
-- Greedy returns a complete assignment for every tested rectangular and tie matrix.
-- Solver time is measurably separated from cost construction.
-- No source reuse in one-use mode.
-- Determinism test passes twice from identical inputs.
-- Exact and greedy remain selectable through configuration and both pass existing tests.
-- Benchmark rows are appended to `docs/BENCHMARK_RESULTS.md`.
-
-## Stage 2: Greedy assignment with pairwise swaps
+## Stage 1: Descriptor Precomputation and Cost-Building Optimization
 
 ### Scope
 
-Add `matching_algorithm="greedy_swaps"` and build on Stage 1.
+Reduce repeated per-source/per-slot image work while preserving exact mode. Inspect the existing chunking and item-based calculation path before changing it. Prefer bounded source descriptors and vectorized cost comparisons over retaining full-resolution copies or a large unbounded cache.
 
-Algorithm:
+Precompute target descriptors and target linear means once per target candidate/cell. Reuse prepared source RGB and crop/fit representations. Where source descriptors can be reused across cells, key them by all geometry and matching inputs. Keep memory bounded by chunks or a documented cache limit; do not allocate an unbounded `(slots, sources, crops, pixels, channels)` array.
 
-1. Create the Stage 1 greedy assignment.
-2. Repeatedly evaluate pairwise swaps between every pair of assigned slots.
-3. Calculate:
+The existing blend path quantizes blended pixels before describing them. Do not replace it with a blend of averaged descriptors unless a differential test proves equivalence for the supported inputs. If exact equivalence is impossible, keep the current path for exact mode and make the shortcut a separately versioned approximation.
 
-$$
-I=C(s_1,p_1)+C(s_2,p_2)-C(s_1,p_2)-C(s_2,p_1)
-$$
+### Tests and done criteria
 
-Swap if
+- Differential tests compare old/reference and optimized exact costs, crop choices, stable assignments, identities, and rendered RGB for fill/pad, rectangular and small images, uniform/random pixels, reverse source order, blend 0 and supported positive strengths, and chunk boundaries.
+- Exercise cache hits, misses, key invalidation across settings, and bounded eviction.
+- Run only the focused assignment/layout/render tests while iterating. No timing threshold is required to complete this stage.
 
-$$
-C(s_1,p_2)+C(s_2,p_1)<C(s_1,p_1)+C(s_2,p_2)
-$$
-
-4. Apply the best or first improving swap according to a deterministic policy.
-5. Repeat until no improvement is found or `swap_iteration_limit` is reached.
-
-Do not let float roundoff accept changes smaller than an explicit tolerance. Document that tolerance.
-
-### Required tests
-
-- Every swap lowers total cost after the tolerance rule.
-- Iteration limit is enforced.
-- Source and slot uniqueness hold after every swap.
-- Greedy-swaps is never worse than greedy for the same cost matrix.
-- Zero-cost, exact-tie, and near-tie matrices remain deterministic.
-- Stage 1 greedy remains selectable and unchanged.
-
-### Benchmark
-
-Run the Stage 0 fixture with exact, greedy, and greedy-swaps:
-
-- 10 photos
-- 1 candidate
-- cold and warm
-- report swap count and swap time
-
-Test at least several swap iteration limits, but keep the default benchmarked limit explicit.
-
-### Acceptance criteria
-
-- Mean assignment error is no greater than greedy in all tested matrices.
-- Test suite passes.
-- Solver, swap, and cost construction profiles are independent.
-- Exact mode remains unchanged.
-- Benchmark rows compare exact, greedy, and greedy-swaps.
-
-## Stage 3: Sparse top-K assignment
+## Stage 2: Greedy Assignment
 
 ### Scope
 
-Add `matching_algorithm="sparse"` and a configurable `sparse_candidate_count`.
+Add `matching_algorithm="greedy"` without changing the cost matrix. For one-use assignment, enumerate `(cost, slot_index, source_id, source_index)` pairs and sort by cost, slot index, then source ID. Select a pair only when both slot and source are still unassigned. Stop when all slots are assigned; if the pool is infeasible, return the established explicit error/result.
 
-Algorithm:
+Support rectangular matrices where sources outnumber slots. Do not implement source reuse in this stage. Compute result costs from the original matrix and keep the exact solver unchanged.
 
-1. Rank sources for each slot using the existing cost matrix.
-2. Retain the best K sources for that slot.
-3. Add only exact, finite cost entries from that graph.
-4. Use a complete matching implementation.
-5. Verify a complete result with one source per slot and no source reused.
-6. If incomplete, progressively expand K to 20, 40, 80 and potentially all sources.
-7. If no complete result exists, fall back to greedy-swaps or exact according to an explicit setting.
+### Tests and done criteria
 
-Do not silently accept a partial sparse result.
+- Every feasible slot gets exactly one source and no source is reused. Empty/undersized cases fail clearly.
+- Equal and near-equal costs produce deterministic results from reordered source inputs.
+- On fixtures, greedy total cost is greater than or equal to exact within the declared numeric tolerance; this is a property of the exact optimum, not a requirement that selected assignments differ.
+- Assignment identity and result metadata identify greedy and its version, even if its chosen pairs happen to equal exact.
+- Exact remains the default and existing exact tests pass. No benchmark is required.
 
-Recommended fallback:
-
-- sparse -> greedy_swaps -> exact
-
-The exact fallback may be disabled by configuration for benchmarking an algorithm-only sparse mode, but it must never be the default for a complete public workflow.
-
-### Required tests
-
-- Complete assignment for each tested feasible graph.
-- Expansion from 10 to 20 to 40 is deterministic.
-- Incomplete graph raises or reports infeasible rather than trimming rows.
-- Sparse does not reuse sources.
-- Sparse is not worse than greedy in generated random matrices unless a tolerance documents a fallback difference.
-- Sparse result identity includes K and fallback mode.
-
-### Benchmark
-
-Run exact, greedy, greedy-swaps, and sparse K=10,20,40 on the Stage 0 10-photo fixture.
-
-Report:
-
-- completed/expanded K
-- graph edge count
-- matching time
-- total time
-- mean error
-- exact mean-error ratio
-- fallback count
-- source reuse
-
-### Acceptance criteria
-
-- Every public sparse call returns a complete assignment or an explicit infeasibility/fallback state.
-- No source reuse.
-- Matching and graph construction are independently timed.
-- Sparse K remains configurable without changing cost construction or exact mode.
-- Benchmark rows include all tested K values.
-
-## Stage 4: Vectorize and precompute descriptors
+## Stage 3: Greedy Assignment with Pairwise Swaps
 
 ### Scope
 
-Optimize exact and approximate descriptor/cost construction without changing results.
+Add `matching_algorithm="greedy_swaps"` using Stage 2's deterministic initial assignment. At each iteration, inspect all unordered pairs of assigned slots in ascending slot-index order. For each pair, calculate the change in the original matrix objective. Apply the first improving swap, restart the scan, and count one iteration per applied swap. Stop at a full scan with no improvement or at `swap_iteration_limit` applied swaps.
 
-Potential implementation:
+Use a documented tolerance, initially `1e-12 * max(1, abs(old_total), abs(new_total))`; accept only a decrease greater than that tolerance. Do not change source membership during a swap. Validate the limit as a non-negative integer, with zero meaning return the greedy seed unchanged.
 
-1. Precompute target descriptors once per target candidate.
-2. Precompute target linear means once per target slot.
-3. Cache source RGB, prepared fill/pad representation, and crop descriptors.
-4. Batch 4 x 4 cost comparisons into NumPy arrays.
-5. Add an independent source descriptor cache keyed by source content, normalization, fit, nominal aspect, crop, cell geometry, blend, and chunk size.
-6. Preserve exact mode as a differential oracle.
+### Tests and done criteria
 
-Do not accept an optimization that changes:
+- Every accepted swap lowers total cost by more than tolerance; limit zero and a small positive limit are enforced.
+- Slot/source uniqueness holds after each swap. Identical, zero, and near-tie matrices are deterministic.
+- Final cost is no greater than the greedy seed cost. Greedy remains separately selectable and unchanged.
+- Record applied swap count and solver time when profiling is enabled. No benchmark is required.
 
-- float64 cost output
-- crop indices
-- tie choices
-- stable assignment
-- assignment IDs
-- rendered RGB or Lab results
-
-### Required tests
-
-- Differential test against canonical Python descriptor implementation.
-- Fill and pad.
-- Blend 0.0, positive, and 0.5 before later blend expansion.
-- Chunk sizes 1, 3, 32, and default.
-- Rectangular uniform and random images.
-- Reverse source ordering.
-- Exact ties and near-ties.
-- Cache hit/miss and bounded eviction behavior.
-
-### Benchmark
-
-Repeat exact and all implemented approximate modes on 10 photos, one candidate.
-
-Compare against pre-vectorization rows:
-
-- source load time
-- target descriptor time
-- source descriptor time
-- cost comparison time
-- assignment time
-- total time
-- cache hit/miss
-- peak RSS
-
-### Acceptance criteria
-
-- Exact cost arrays and crop indices are identical for all differential fixtures.
-- Assignment IDs and selected assignments are identical in exact mode.
-- Approximate modes use the optimized matrix and preserve their own results.
-- No measurable exact regression beyond documented numerical or machine noise.
-- Benchmark rows are appended.
-
-## Stage 5: Grayscale mode
+## Stage 4: Multiscale Descriptors
 
 ### Scope
 
-Add `image_mode="grayscale"` with matching and rendering from the start. Do not convert a color assignment after it is complete.
+Add independently computed 1x1, 2x2, and 4x4 descriptors. For full color, each cell contains Lab values produced by the existing conversion. For grayscale, each cell contains the `L*` value only; grayscale rendering is implemented in Stage 6. Compute each spatial partition directly from pixels, not by averaging the 4x4 descriptor.
 
-Matching:
+Define multiscale as a cost objective, not as a screening shortcut:
 
-- Convert target and source pixels to linear or perceptual lightness consistently.
-- Preserve 4 x 4 spatial bins.
-- Compute grayscale cost as mean squared difference across spatial bins.
-- Support exact and every existing algorithm mode.
+`C_multi = 0.50 * C_1x1 + 0.30 * C_2x2 + 0.20 * C_4x4`
 
-Rendering:
+For full color, each scale's bin error is `2 * dL^2 + da^2 + db^2`, averaged over that scale's bins; this is the current 4x4 color cost generalized to each independent scale. For grayscale, each scale's bin error is `dL^2`, averaged over bins. Keep the 0.50/0.30/0.20 scale weights fixed in the public configuration; if weight customization is later added, weights become part of identities and cache keys. Exact multiscale evaluates all sources using this objective. Candidate pruning belongs only to the explicitly approximate sparse mode in Stage 5.
 
-- Prepare tiles in grayscale before placement.
-- Generate genuinely grayscale output RGB or PNG; do not postprocess a color mosaic.
-- Blend strength remains independently configurable.
-- Assignment, preview, and final render must use the same grayscale mode.
+### Tests and done criteria
 
-### Required tests
+- Test descriptor shapes and values on uniform, horizontal, vertical, quadrant, and small-dimension fixtures.
+- Test the weighted formula and deterministic costs, including ties. Verify 4x4 exact remains unchanged.
+- Test cache separation between 4x4/multiscale and full-color/grayscale keys.
+- Exact and greedy solvers accept the resulting matrix without depending on descriptor layout. No benchmark is required.
 
-- Grayscale descriptors do not depend on source chroma except for accepted color-to-lightness conversion.
-- Uniformly colored images with different colors produce only a documented lightness difference, ideally matching when lightness is identical.
-- Boundary blend values behave correctly.
-- All algorithms produce complete one-use assignments.
-- Assignment and job identities include image mode.
-- Final rendered pixels are achromatic after quantization.
-
-### Benchmark
-
-When 10-photo implementation is stable, run 100 photos if the 10-photo exact/greedy pipeline has an acceptable runtime.
-
-Initial 10-photo matrix:
-
-- exact full color
-- exact grayscale
-- greedy-swaps grayscale
-- sparse grayscale
-
-Visual 100-photo matrix, if run:
-
-- exact full color
-- exact grayscale
-- greedy-swaps full color
-- greedy-swaps grayscale
-- sparse full color
-- sparse grayscale
-
-Report mean lightness error, RGB/target downsample metrics, assignment time, total time, and source reuse.
-
-### Acceptance criteria
-
-- Grayscale can be selected independently of matching algorithm.
-- No color information enters grayscale matching.
-- Final image is visually and technically grayscale.
-- 10-photo tests pass and benchmark rows exist.
-- 100-photo visual checkpoint may begin once runtime is practical.
-
-## Stage 6: Multiscale descriptors
+## Stage 5: Sparse Coarse-to-Fine Assignment
 
 ### Scope
 
-Add `descriptor_mode="multiscale"` using independent 1 x 1, 2 x 2, and 4 x 4 descriptors.
+Add `matching_algorithm="sparse"` for one-use assignment. Unlike dense greedy modes, sparse must avoid computing detailed cost entries for every source/slot pair. Compute cheap coarse per-slot/per-source descriptors first, rank sources deterministically for each slot, retain the best K candidates, and compute the selected detailed objective only for graph edges. Use the same detailed objective as the configured descriptor mode; coarse ranking is candidate selection only and must not silently replace final edge costs.
 
-Initial weights:
+Rank candidates using independently computed 1x1 and 2x2 descriptors, with coarse score `0.625 * C_1x1 + 0.375 * C_2x2` (the Stage 4 weights renormalized to sum to one). For each slot/source candidate pair, choose the crop with the lowest coarse score using the existing crop tie order. Retain up to K distinct source IDs per slot, then compute the full configured descriptor objective for every retained edge, selecting its best crop by that detailed objective. Coarse scores select graph edges only; they are not returned as assignment costs.
 
-- 0.50 coarse
-- 0.30 medium
-- 0.20 detailed
+Use a complete bipartite matching implementation that can consume the sparse graph (for example SciPy's sparse full bipartite matching API). Represent absent edges structurally, never as an ordinary high/zero cost. Ensure zero-cost edges remain valid; if the chosen library requires positive stored weights, use a documented order-preserving transformation and recompute/report the original objective from the untransformed costs. Apply the deterministic tie policy after matching or through a tested stable resolution method.
 
-Do not derive 1 x 1 or 2 x 2 descriptors by averaging or discarding 4 x 4 bins; calculate each spatial partition independently.
+Start at `sparse_candidate_count`. If no full matching exists, expand deterministically, for example `K = min(source_count, max(K + 1, 2*K))`, until a complete matching is found or all eligible sources are included. A complete matching at a given K is the sparse solver's result; do not expand solely to improve quality. If all-source graph construction still cannot match, report infeasibility. Then apply the configured fallback (`greedy_swaps`, `exact`, or `none`) and record whether it was used. Exact fallback may be expensive; preserve it as the default for the public workflow, but do not invoke it in tests that explicitly select `none`.
 
-Coarse-to-fine pipeline:
+The sparse graph/matcher must report attempted/final K, edge count, and fallback metadata. The first implementation supports one-use mode only. Reject reuse limits above one until Stage 8 adds capacity-aware sparse matching.
 
-1. Rank or identify candidate sources with 1 x 1 and 2 x 2 descriptors.
-2. Calculate detailed cost for retained candidates.
-3. Run the selected algorithm against the detailed matrix.
-4. Keep exact 4 x 4 mode unchanged and selectable.
+### Tests and done criteria
 
-### Required tests
+- Tiny known graphs test complete matching, infeasibility, expansion, zero-cost edges, ties, rectangular matrices, deterministic source ordering, and no reuse.
+- Verify selected costs are the original detailed matrix costs and all returned assignments are complete.
+- Test all fallback policies and assert fallback metadata/identity. Ensure sparse fallback does not recurse into sparse.
+- No large pool or performance benchmark is required.
 
-- Independent descriptor shapes and dimensions.
-- Known uniform, horizontal, vertical, and quadrant fixtures.
-- Weight changes alter cost deterministically.
-- Sparse and dense modes share no accidentally stale cache entries.
-- Exact, greedy, and sparse can consume a multiscale cost matrix.
-
-### Benchmark
-
-Use 10 photos for correctness and runtime first.
-
-When practical, add a 100-photo matrix:
-
-- 4 x 4 exact
-- multiscale exact
-- 4 x 4 greedy-swaps
-- multiscale greedy-swaps
-- 4 x 4 sparse
-- multiscale sparse
-
-Report total and stage timing, mean error, downsampled target similarity, and visual output paths or private-safe hashes.
-
-### Acceptance criteria
-
-- Descriptor shapes and cost formula are unit-tested.
-- Multiscale is selectable with grayscale and each matching algorithm.
-- No stale descriptor cache key causes cross-mode contamination.
-- 10-photo benchmark passes.
-- 100-photo visual benchmark begins only if the previous stages made runtime practical.
-
-## Stage 7: Stronger blending and alternative visual correction
+## Stage 6: Grayscale Matching and Rendering
 
 ### Scope
 
-Implement optional visual correction after exact/grayscale/multiscale compatibility is established.
+Add `image_mode="grayscale"` independently of algorithm and descriptor mode. Convert input sRGB pixels through the existing linear-sRGB to D65 Lab conversion and retain `L*` only. For 4x4 mode, compute 16 independently partitioned lightness means and use `mean((L_target - L_source)^2)` as the cell/source cost. For multiscale mode, apply the same per-scale lightness cost and Stage 4 weights. Do not include source chroma after the defined sRGB-to-lightness conversion.
 
-Candidate modes:
+Render selected tiles as achromatic RGB. For neutral color, convert `L*` to relative linear luminance using `fy = (L* + 16) / 116`; use `Y = fy^3` when `L* > 8`, otherwise `Y = L* / 903.3`. Set linear R=G=B=Y, encode with the existing sRGB transfer function, clamp to [0, 1], and quantize with the established nearest-even rule. Apply matching-time correction consistently if enabled. Preview and final render must use the same prepared grayscale tile path; do not grayscale a completed color mosaic.
 
-1. Linear mean blending strengths 0.65, 0.80, and 1.00.
-2. Lab mean adjustment.
-3. Matching/rendering separation.
-4. Limited source reuse.
+### Tests and done criteria
 
-Do not implement unlimited reuse in the default mode. Do not silently repeat the same source.
+- Same-lightness colors produce equal grayscale descriptors within the conversion/quantization contract; different lightness produces the expected cost.
+- Verify grayscale RGB output has equal channels after quantization in preview and final render.
+- Cover algorithm/descriptor combinations, complete one-use assignments, blend boundaries, and cache/identity separation.
+- Preserve full-color defaults and golden outputs. No benchmark is required.
 
-### Required tests
+## Stage 7: Color Correction and Matching/Rendering Separation
 
-- Blend strength validation includes 0 through 1.0.
-- Gamut clipping is deterministic.
-- Matching and rendering use the same correction model.
-- Reuse limit 1 is byte/assignment compatible with existing behavior.
-- Reuse 2 and 3 enforce each source count limit.
-- Reuse identity records the reuse limit and repeated source counts.
+### Scope
 
-### Benchmark
+Keep correction independent from algorithm, descriptor, and image mode. Preserve current linear-light mean blending as the default and preserve current output at its default strength. Extend its allowed strength to 1.0 only in this stage. Strength 1.0 is expected to remove tile detail; implement it as a valid boundary for evaluation, not as a recommended default.
 
-Start with 10 photos for boundary/correctness tests, then run 100 photos where runtime permits.
+Add optional Lab mean adjustment as a separate correction mode:
 
-Compare matching modes and correction modes visually and numerically.
+`Lab_adjusted = Lab_source + strength * (Lab_target_mean - Lab_source_mean)`
 
-### Acceptance criteria
+Compute source and target means as arithmetic means of their per-pixel D65 Lab values in each selected rendered tile/cell. Invert Lab to XYZ and linear sRGB using the matching D65/sRGB matrices used by the forward conversion, clamp linear RGB channels to [0, 1] for deterministic gamut handling, encode to sRGB, and quantize using nearest-even rounding. Add and test the inverse conversion rather than relying on a Pillow color conversion with different semantics. Ensure the same correction operation is used for matching descriptors when the mode says correction affects matching, and for preview/final rendering. Also support an explicit render-only correction mode in which assignment costs use uncorrected source descriptors; label this distinction in settings and identities.
 
-- Existing one-use exact behavior remains the default.
-- All new correction methods are independent settings.
-- Gamut, determinism, and repeat limits are tested.
-- Benchmark and visual result are appended with private-safe identifiers.
+### Tests and done criteria
 
-## Benchmark result protocol
+- Test strengths 0, current maximum, intermediate values, and 1; reject non-finite/out-of-range values.
+- Test Lab conversion, gamut clipping, deterministic quantization, and preservation of detail at strengths below 1 on controlled fixtures.
+- Verify matching/rendering agreement for matching-correction mode and intentionally distinct cost/render behavior for render-only mode.
+- Existing default renders remain byte-identical. No benchmark is required.
 
-Every agent completing a stage must append one or more entries to `docs/BENCHMARK_RESULTS.md`.
+## Stage 8: Limited Source Reuse
 
-Required fields:
+### Scope
 
-- stage name and implementation commit or working-tree identifier
-- date and machine
-- Python, NumPy, SciPy, and Pillow versions
-- mode combinations tested
-- photo count and candidate count
-- trial type, grid size, and fixture/source description
-- all stage timings and peak RSS
-- mean error, RMSE, relative score, reuse count, and fallback count
-- exact baseline comparison, if available
-- pass/fail and acceptance criteria summary
-- private-safe output location or no output location
+Add source capacities for reuse limits one, two, three, and unlimited. “Unlimited” means a source may fill every slot; it does not mean creating duplicate source identities or bypassing source eligibility. Implement capacitated assignment by expanding each source into the required number of solver capacity nodes (up to slot count) with the same original source cost, then collapse chosen nodes back to the original source ID. For finite limits, create only that many nodes. Keep deterministic ties by original source ID then capacity index.
 
-Do not append private source names or paths. Do not overwrite a prior result; append a chronological row or section.
+Apply capacity semantics consistently to exact, greedy, greedy-swaps, and sparse. Sparse graph feasibility and K expansion must count capacities, not just distinct source IDs. Render each assigned occurrence normally and report repeated source counts. If a mode cannot yet support capacities, reject that combination rather than silently reverting to one-use.
+
+### Tests and done criteria
+
+- Limit one preserves existing assignments and rendered pixels.
+- Limits two/three never exceed per-source counts; unlimited permits repeated use and remains complete when at least one source is eligible.
+- Test rectangular cases, tie determinism, capacity-node collapse, sparse feasibility/fallback, and result metadata.
+- No benchmark is required.
+
+## Stage 9: Application and UI Integration
+
+### Scope
+
+Wire supported settings end-to-end through request validation, job settings, comparison, preview, rendering, cancellation, and result metadata. Expose the primary user controls without presenting experimental solver internals as mandatory choices. Keep Exact as the default and expose Fast Approximate as the documented `greedy_swaps` preset. Include Full Color/Black and White, 4x4/Multiscale, correction controls where relevant, and optional source reuse. Place K, fallback, and iteration limit in advanced controls or keep them programmatic if the current UI would become crowded.
+
+Reject invalid settings at the request boundary with a useful error. Persist effective settings in the job/result. Verify a setting change invalidates/rebuilds any dependent preview/cache and cannot publish a stale render.
+
+### Tests and done criteria
+
+- API validation and browser tests cover defaults, valid option combinations, invalid values, job identity, cancellation, preview consistency, and render consistency.
+- Run the existing focused browser and backend workflows plus the full test suite once at integration.
+- No performance benchmark is required.
+
+## Stage 10: Deferred Performance and Visual Evaluation
+
+This stage is intentionally deferred until the implementation stages pass. Running it is not a prerequisite for implementing or merging individual feature stages unless the user asks for measured performance claims.
+
+Use a repeatable, privacy-safe fixture set with a small correctness smoke case and larger workloads. Vary source count and slot count independently, including approximately 100, 250, 500, and 1,000 sources/slots where runtime permits, plus more sources than slots. Record candidate target count separately from source count and slot count. Keep the same inputs/settings across compared modes.
+
+When practical, run repeated trials and report median plus range. Define cold versus warm explicitly; warm means the same process/session and relevant caches are reused. Capture stage wall times, peak RSS, cache stats, final grid, effective K/expansions/fallback, assignment metrics, and render metrics. Do not interpret nested stage timings as additive wall time.
+
+Compare exact, greedy, greedy-swaps, and sparse; full color and grayscale; 4x4 and multiscale; correction/reuse options as implemented. Separate assignment-objective error from rendered-image similarity. Define the rendered similarity procedure (color space, downsampling filter/size, alignment, and metric) once and apply it identically. Save private-safe output images or hashes for visual inspection; do not record private source paths/names. Treat numeric metrics as evidence, not a substitute for visual review.
+
+The benchmark harness may emit stable JSON and append results to `docs/BENCHMARK_RESULTS.md`. Report versions, machine, fixture description, source count, slot count, candidate count, settings, trial/cache state, timings, memory, errors, reuse, and fallback. If expensive runs are unavailable, record them as deferred rather than blocking feature work or inventing results.
+
+## Handoff Checklist for Each Stage
+
+Each implementation prompt should name exactly one stage and ask the agent to:
+
+1. Read this plan and the stage's owning code/tests before editing.
+2. Implement only that stage and its required integration points; preserve unrelated worktree changes.
+3. Add the listed focused tests and run them immediately after the edit, then run directly affected existing tests.
+4. Report files changed, behavior/API decisions, tests run and outcomes, unsupported combinations, and any remaining plan ambiguity.
+5. Do not run broad or expensive performance benchmarks unless explicitly requested. State “not benchmarked” rather than implying a speedup.
