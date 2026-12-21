@@ -14,6 +14,21 @@ from photomosaic.layout import resize_fitted_tile
 
 
 class T6RenderTests(unittest.TestCase):
+    def test_greedy_and_exact_equal_assignment_renders_equal_pixels(self):
+        exact, target, sources = self.make_preview(12, 8)
+        greedy = photomosaic.build_preview_data(
+            exact.layout, "target", target, sources,
+            photomosaic.AssignmentSettings(matching_algorithm="greedy"),
+        )
+        self.assertEqual(exact.cell_assignments, greedy.cell_assignments)
+        with tempfile.TemporaryDirectory() as directory:
+            exact_path = Path(directory) / "exact.png"
+            greedy_path = Path(directory) / "greedy.png"
+            photomosaic.render_print(exact, sources, exact_path)
+            photomosaic.render_print(greedy, sources, greedy_path)
+            with Image.open(exact_path) as exact_image, Image.open(greedy_path) as greedy_image:
+                np.testing.assert_array_equal(np.asarray(exact_image), np.asarray(greedy_image))
+
     def make_preview(self, width=12, height=8, blend=0.0, source_colors=((20, 40, 60), (180, 100, 40)),
                      tile_fit_mode="fill"):
         target = np.empty((height, width, 3), dtype=np.uint8)

@@ -1,4 +1,4 @@
-"""Exact target ranking built on the T2 pool, T3 layout, and T4 assignment APIs."""
+"""Target ranking built on the T2 pool, T3 layout, and T4 assignment APIs."""
 
 from __future__ import annotations
 
@@ -35,7 +35,8 @@ class RankingProgress:
     exact_candidates: int
     pruned_candidates: int
     current_target_id: str | None
-    stage: Literal["evaluating", "exact", "pruned", "cancelled"]
+    stage: Literal["evaluating", "exact", "greedy", "pruned", "cancelled"]
+    greedy_candidates: int = 0
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class RankingResult:
     completed_candidates: int
     exact_candidates: int
     pruned_candidates: int
+    greedy_candidates: int = 0
 
     @property
     def is_complete(self) -> bool:
@@ -103,7 +105,7 @@ def rank_targets(
     progress_callback: Callable[[RankingProgress], None] | None = None,
     cancel_event: object | None = None,
 ) -> RankingResult:
-    """Return the exact top K by mean assignment error, with optional safe pruning.
+    """Return the top K by the selected solver's error, with optional safe pruning.
 
     Cancellation is observed between candidate calculations. A single T4 cost
     calculation and assignment solve are not interruptible; progress is emitted
@@ -151,13 +153,14 @@ def rank_targets(
     exact_results: list[RankedTarget] = []
     completed = 0
     exact_count = 0
+    greedy_count = 0
     pruned_count = 0
 
     def report(target_id: str | None, stage: str) -> None:
         if progress_callback is not None:
             progress_callback(RankingProgress(
                 completed, len(ordered_candidates), exact_count, pruned_count,
-                target_id, stage,
+                target_id, stage, greedy_count,
             ))
 
     for target in ordered_candidates:
@@ -199,22 +202,29 @@ def rank_targets(
             report(target.source_id, "pruned")
             continue
 
-        assignment = solve_assignment(layout, target.source_id, calculation)
+        assignment = solve_assignment(
+            layout, target.source_id, calculation,
+            matching_algorithm=assignment_settings.matching_algorithm,
+            source_reuse_limit=assignment_settings.source_reuse_limit,
+        )
         mean_error = assignment.total_cost / len(layout.cells)
         exact_results.append(RankedTarget(target.source_id, mean_error, layout, assignment))
         exact_results.sort(key=lambda result: (result.mean_assignment_error, result.target_id))
         del exact_results[top_k:]
-        exact_count += 1
+        if assignment_settings.matching_algorithm == "exact":
+            exact_count += 1
+        else:
+            greedy_count += 1
         completed += 1
         del calculation
-        report(target.source_id, "exact")
+        report(target.source_id, assignment_settings.matching_algorithm)
 
     status: Literal["complete", "partial"] = (
         "complete" if completed == len(ordered_candidates) else "partial"
     )
     return RankingResult(
         tuple(exact_results), status, int(top_k), len(ordered_candidates),
-        completed, exact_count, pruned_count,
+        completed, exact_count, pruned_count, greedy_count,
     )
 
 

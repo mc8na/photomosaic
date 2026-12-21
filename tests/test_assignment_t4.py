@@ -19,6 +19,125 @@ class T4AssignmentTests(unittest.TestCase):
             photomosaic.LayoutSettings(tile_shape="square"),
         )
 
+    def test_greedy_rectangular_costs_ties_identity_and_exact_reference(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(source_id, target.copy())
+                   for source_id in ("s0", "s1", "s2")]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 3, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        original = photomosaic.calculate_costs(layout, target, sources)
+        epsilon = np.spacing(1.0)
+        fixtures = (
+            (np.array([[1.0, 1.0, 4.0], [1.0, 1.0, 4.0]]), ["s0", "s1"]),
+            (np.array([[1.0, 1.0, 4.0], [1.0, 1.0 + epsilon, 4.0]]), ["s0", "s1"]),
+            (np.array([[1.0 + epsilon, 1.0, 4.0], [2.0, 3.0, 4.0]]), ["s1", "s0"]),
+            (np.array([[1.0, 2.0, 9.0], [1.5, 10.0, 8.0]]), ["s0", "s2"]),
+        )
+        for costs, expected in fixtures:
+            with self.subTest(costs=costs):
+                calculation = replace(original, costs=costs)
+                greedy = photomosaic.solve_assignment(
+                    layout, "target", calculation, matching_algorithm="greedy",
+                )
+                exact = photomosaic.solve_assignment(layout, "target", calculation)
+                self.assertEqual([cell.source_id for cell in greedy.cell_assignments], expected)
+                self.assertEqual(len(set(cell.source_id for cell in greedy.cell_assignments)), 2)
+                self.assertEqual([cell.cost for cell in greedy.cell_assignments],
+                                 [float(costs[row, calculation.source_ids.index(source_id)])
+                                  for row, source_id in enumerate(expected)])
+                self.assertEqual(greedy.total_cost, sum(cell.cost for cell in greedy.cell_assignments))
+                self.assertGreaterEqual(greedy.total_cost + 1e-12 * max(1, exact.total_cost),
+                                        exact.total_cost)
+                self.assertEqual((greedy.matching_algorithm, greedy.algorithm_version,
+                                  greedy.source_reuse_limit), ("greedy", 1, "one"))
+                self.assertEqual((exact.matching_algorithm, exact.algorithm_version), ("exact", 1))
+                self.assertNotEqual(greedy.assignment_id, exact.assignment_id)
+                order = [2, 0, 1]
+                reordered = replace(
+                    calculation, source_ids=tuple(calculation.source_ids[index] for index in order),
+                    costs=calculation.costs[:, order],
+                    crop_indices=calculation.crop_indices[:, order],
+                    crop_options=tuple(calculation.crop_options[index] for index in order),
+                )
+                self.assertEqual(greedy, photomosaic.solve_assignment(
+                    layout, "target", reordered, matching_algorithm="greedy"))
+                changed_costs = costs.copy()
+                changed_costs[0, 2] += 1.0
+                changed = photomosaic.solve_assignment(
+                    layout, "target", replace(calculation, costs=changed_costs),
+                    matching_algorithm="greedy")
+                self.assertNotEqual(greedy.assignment_id, changed.assignment_id)
+
+    def test_greedy_preview_preserves_costs_crops_and_default_exact(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(f"s{index}", np.full_like(target, index * 30))
+                   for index in range(3)]
+        layout = photomosaic.build_layout(target, [(16, 8)] * 3, 16, 8,
+                                          photomosaic.LayoutSettings(tile_shape="square"))
+        default = photomosaic.build_preview_data(layout, "target", target, sources)
+        exact = photomosaic.build_preview_data(
+            layout, "target", target, sources, photomosaic.AssignmentSettings(matching_algorithm="exact"))
+        greedy = photomosaic.build_preview_data(
+            layout, "target", target, list(reversed(sources)),
+            photomosaic.AssignmentSettings(matching_algorithm="greedy"))
+        self.assertEqual(default.assignment, exact.assignment)
+        np.testing.assert_array_equal(default.cost_calculation.costs, greedy.cost_calculation.costs)
+        np.testing.assert_array_equal(default.cost_calculation.crop_indices,
+                                      greedy.cost_calculation.crop_indices)
+        for cell in greedy.cell_assignments:
+            column = greedy.cost_calculation.source_ids.index(cell.source_id)
+            self.assertEqual(cell.crop, greedy.cost_calculation.crop_options[column][
+                greedy.cost_calculation.crop_indices[cell.cell_index, column]])
+            self.assertEqual(cell.cost, greedy.cost_calculation.costs[cell.cell_index, column])
+
+    def test_greedy_lazy_items_match_preview_and_profile_solver(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        items = [SimpleNamespace(
+            record=SimpleNamespace(success=True, rgb_srgb=np.full_like(target, index * 40),
+                                   path=f"/tmp/greedy-source-{index}.jpg"),
+            content_hash=f"greedy-hash-{index}", included=True,
+        ) for index in range(3)]
+        sources = [photomosaic.source_from_pool_item(item) for item in items]
+        layout = photomosaic.build_layout(target, [(16, 8)] * 3, 16, 8,
+                                          photomosaic.LayoutSettings(tile_shape="square"))
+        settings = photomosaic.AssignmentSettings(matching_algorithm="greedy")
+        profile = {}
+        lazy = photomosaic.build_preview_data_from_items(
+            layout, "target", target, list(reversed(items)), settings, cost_profile=profile)
+        direct = photomosaic.build_preview_data(layout, "target", target, sources, settings)
+        self.assertEqual(lazy.assignment, direct.assignment)
+        self.assertEqual(lazy.assignment.matching_algorithm, "greedy")
+        self.assertIn("greedy_assignment_seconds", profile)
+        self.assertEqual(profile["stable_assignment_seconds"], 0.0)
+
+    def test_greedy_invalid_settings_and_infeasible_inputs_fail(self):
+        for algorithm in ("greedy_swaps", "sparse", "other", None):
+            with self.subTest(algorithm=algorithm), self.assertRaisesRegex(
+                    photomosaic.LayoutError, "matching_algorithm"):
+                photomosaic.AssignmentSettings(matching_algorithm=algorithm)
+        for reuse in ("two", "three", "unlimited", 1, None):
+            with self.subTest(reuse=reuse), self.assertRaisesRegex(
+                    photomosaic.LayoutError, "source_reuse_limit"):
+                photomosaic.AssignmentSettings(source_reuse_limit=reuse)
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(f"s{index}", target) for index in range(2)]
+        layout = photomosaic.build_layout(target, [(16, 8)] * 2, 16, 8,
+                                          photomosaic.LayoutSettings(tile_shape="square"))
+        calculation = photomosaic.calculate_costs(layout, target, sources)
+        undersized = replace(calculation, source_ids=calculation.source_ids[:1],
+                             costs=calculation.costs[:, :1],
+                             crop_indices=calculation.crop_indices[:, :1],
+                             crop_options=calculation.crop_options[:1])
+        with self.assertRaisesRegex(photomosaic.LayoutError, "at least the cell count"):
+            photomosaic.solve_assignment(layout, "target", undersized, matching_algorithm="greedy")
+        with self.assertRaisesRegex(photomosaic.LayoutError, "source_reuse_limit"):
+            photomosaic.solve_assignment(layout, "target", calculation, source_reuse_limit="two")
+        with self.assertRaises(photomosaic.LayoutError):
+            photomosaic.solve_assignment(layout, "target", replace(
+                calculation, costs=np.empty((0, 2), dtype=np.float64)), matching_algorithm="greedy")
+
     def test_lazy_pool_items_match_canonical_exact_costs(self):
         target = np.random.default_rng(20261220).integers(0, 256, (12, 8, 3), dtype=np.uint8)
         rgb_sources = [

@@ -16,7 +16,7 @@ Python/allocator overhead, and unbounded third-party native allocations.
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from fractions import Fraction
 import hashlib
 import json
@@ -69,8 +69,11 @@ class AssignmentSettings:
     photo_chunk_size: int = 32
     descriptor_chunk_pixels: int = DEFAULT_DESCRIPTOR_CHUNK_PIXELS
     max_cost_matrix_bytes: int = DEFAULT_COST_MATRIX_LIMIT_BYTES
+    matching_algorithm: str = "exact"
+    source_reuse_limit: str = "one"
 
     def __post_init__(self) -> None:
+        _validate_solver_settings(self.matching_algorithm, self.source_reuse_limit)
         value = self.blend_strength
         if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
             raise LayoutError("Blend strength must be a finite number from 0 to 0.5")
@@ -121,6 +124,9 @@ class AssignmentResult:
     relaxed_relative_match_score: float
     score_version: int = SCORE_VERSION
     cost_version: int = COST_VERSION
+    matching_algorithm: str = "exact"
+    algorithm_version: int = 1
+    source_reuse_limit: str = "one"
 
 
 @dataclass(frozen=True)
@@ -212,6 +218,8 @@ def _base_cost_working_bytes(cell_count: int, source_count: int,
     descriptor_transients = int(settings.descriptor_chunk_pixels) * 3 * 8 * 16
     target_arrays = cell_count * (4 * 4 * 3 * 8 + 3 * 8) * 2
     cost_assignment = cell_count * source_count * (8 + 1 + 8 + 8)
+    if settings.matching_algorithm == "greedy":
+        cost_assignment += cell_count * source_count * 160
     metadata_allowance = cell_count * 256 + source_count * 2048
     return cost_assignment + target_arrays + descriptor_transients + metadata_allowance
 
@@ -558,6 +566,42 @@ def _stable_assignment(costs: np.ndarray, source_ids: tuple[str, ...],
     return tuple(chosen)
 
 
+def _validate_solver_settings(matching_algorithm: str, source_reuse_limit: str) -> None:
+    if matching_algorithm not in ("exact", "greedy"):
+        raise LayoutError("matching_algorithm must be 'exact' or 'greedy'")
+    if source_reuse_limit != "one":
+        raise LayoutError("source_reuse_limit must be 'one'; source reuse is unsupported")
+
+
+def _greedy_assignment(costs: np.ndarray, source_ids: tuple[str, ...],
+                       cancel_event: object | None = None) -> tuple[int, ...]:
+    row_count, column_count = costs.shape
+    if row_count == 0:
+        raise LayoutError("Cannot assign zero target cells")
+    if column_count < row_count:
+        raise LayoutError("Eligible source count must be at least the cell count")
+    pairs = []
+    for row in range(row_count):
+        if cancel_event is not None and bool(cancel_event.is_set()):
+            raise LayoutError("Assignment solving cancelled")
+        pairs.extend((float(costs[row, column]), row, source_ids[column], column)
+                     for column in range(column_count))
+    pairs.sort()
+    selected = [-1] * row_count
+    used_sources: set[int] = set()
+    remaining = row_count
+    for _, row, _, column in pairs:
+        if cancel_event is not None and bool(cancel_event.is_set()):
+            raise LayoutError("Assignment solving cancelled")
+        if selected[row] == -1 and column not in used_sources:
+            selected[row] = column
+            used_sources.add(column)
+            remaining -= 1
+            if remaining == 0:
+                return tuple(selected)
+    raise LayoutError("Could not construct a complete assignment")
+
+
 def _score(total_cost: float, cell_count: int) -> tuple[float, float]:
     rmse = math.sqrt(total_cost / cell_count)
     return rmse, 100.0 * max(0.0, 1.0 - rmse / 30.0)
@@ -565,7 +609,9 @@ def _score(total_cost: float, cell_count: int) -> tuple[float, float]:
 
 def solve_assignment(layout: LayoutResult, target_id: str,
                      calculation: CostCalculation,
-                     *, cancel_event: object | None = None) -> AssignmentResult:
+                     *, matching_algorithm: str = "exact", source_reuse_limit: str = "one",
+                     cancel_event: object | None = None) -> AssignmentResult:
+    _validate_solver_settings(matching_algorithm, source_reuse_limit)
     if not isinstance(target_id, str) or not target_id.strip():
         raise LayoutError("Target needs a non-empty stable target_id")
     if not isinstance(calculation, CostCalculation):
@@ -605,7 +651,10 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             or not np.isfinite(target_means).all()
             or np.any(target_means < 0.0) or np.any(target_means > 1.0)):
         raise LayoutError("Cost calculation contains invalid target descriptors or means")
-    selected_columns = _stable_assignment(costs, calculation.source_ids, cancel_event)
+    if matching_algorithm == "exact":
+        selected_columns = _stable_assignment(costs, calculation.source_ids, cancel_event)
+    else:
+        selected_columns = _greedy_assignment(costs, calculation.source_ids, cancel_event)
     cell_assignments = []
     selected_costs = []
     for cell_index, source_index in enumerate(selected_columns):
@@ -622,10 +671,25 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     rmse, score = _score(total_cost, len(cell_assignments))
     relaxed_total = math.fsum(float(value) for value in np.min(costs, axis=1))
     relaxed_rmse, relaxed_score = _score(relaxed_total, len(cell_assignments))
+    cost_fingerprint = hashlib.sha256()
+    for column in sorted(range(len(calculation.source_ids)),
+                         key=lambda index: calculation.source_ids[index]):
+        cost_fingerprint.update(np.ascontiguousarray(costs[:, column]).tobytes())
+        cost_fingerprint.update(np.ascontiguousarray(calculation.crop_indices[:, column]).tobytes())
+    cost_fingerprint.update(np.ascontiguousarray(target_descriptors).tobytes())
+    cost_fingerprint.update(np.ascontiguousarray(target_means).tobytes())
     identity = {
         "target": target_id,
         "cost_version": COST_VERSION,
         "score_version": SCORE_VERSION,
+        "matching_algorithm": matching_algorithm,
+        "algorithm_version": 1,
+        "source_reuse_limit": source_reuse_limit,
+        "source_ids": sorted(calculation.source_ids),
+        "image_mode": "full_color",
+        "descriptor_mode": "4x4",
+        "cost_fingerprint": cost_fingerprint.hexdigest(),
+        "layout": asdict(layout),
         "blend": calculation.blend_strength.hex(),
         "tile_fit_mode": layout.tile_fit_mode,
         "assignments": [
@@ -635,12 +699,13 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             for item in cell_assignments
         ],
     }
-    assignment_id = "assignment-v1-" + hashlib.sha256(
+    assignment_id = "assignment-v2-" + hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return AssignmentResult(assignment_id, target_id, tuple(cell_assignments), total_cost,
                             rmse, score, relaxed_total, relaxed_rmse, relaxed_score,
-                            SCORE_VERSION, COST_VERSION)
+                            SCORE_VERSION, COST_VERSION, matching_algorithm, 1,
+                            source_reuse_limit)
 
 
 def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
@@ -851,11 +916,16 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                              descriptor_cache_stats=descriptor_cache_stats,
                                              cost_profile=cost_profile)
     assignment_started = time.perf_counter()
+    effective_settings = settings if settings is not None else AssignmentSettings()
     assignment = solve_assignment(layout, target_id, calculation,
+                                  matching_algorithm=effective_settings.matching_algorithm,
+                                  source_reuse_limit=effective_settings.source_reuse_limit,
                                   cancel_event=cancel_event)
     if cost_profile is not None:
-        cost_profile["stable_assignment_seconds"] = (
-            cost_profile.get("stable_assignment_seconds", 0.0)
+        profile_key = ("stable_assignment_seconds" if effective_settings.matching_algorithm == "exact"
+                       else "greedy_assignment_seconds")
+        cost_profile[profile_key] = (
+            cost_profile.get(profile_key, 0.0)
             + time.perf_counter() - assignment_started
         )
     return PreviewData(target_id, layout, layout.target_crop, calculation.source_ids,
@@ -873,7 +943,10 @@ def build_preview_data(layout: LayoutResult, target_id: str, target: np.ndarray,
     calculation = calculate_costs(layout, target, sources, settings,
                                    cancel_event=cancel_event,
                                    progress_callback=progress_callback)
+    effective_settings = settings if settings is not None else AssignmentSettings()
     assignment = solve_assignment(layout, target_id, calculation,
+                                  matching_algorithm=effective_settings.matching_algorithm,
+                                  source_reuse_limit=effective_settings.source_reuse_limit,
                                   cancel_event=cancel_event)
     return PreviewData(target_id, layout, layout.target_crop, calculation.source_ids,
                        assignment.cell_assignments, calculation.blend_strength,

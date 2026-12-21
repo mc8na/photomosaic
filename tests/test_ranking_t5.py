@@ -19,6 +19,25 @@ class T5RankingTests(unittest.TestCase):
             for index in range(count)
         )
 
+    def test_greedy_ranking_matches_previews_and_reports_its_solver(self):
+        pool = self.make_pool(4, seed=12)
+        settings = photomosaic.AssignmentSettings(matching_algorithm="greedy")
+        progress = []
+        ranked = photomosaic.rank_targets(
+            pool, pool, 12, 8,
+            layout_settings=photomosaic.LayoutSettings(tile_shape="square"),
+            assignment_settings=settings, top_k=4, prune=False,
+            progress_callback=progress.append,
+        )
+        self.assertEqual((ranked.exact_candidates, ranked.greedy_candidates), (0, 4))
+        self.assertEqual(progress[-1].stage, "greedy")
+        self.assertEqual(progress[-1].greedy_candidates, 4)
+        for result in ranked.results:
+            target = next(item for item in pool if item.source_id == result.target_id)
+            preview = photomosaic.build_preview_data(result.layout, target.source_id,
+                                                      target.rgb, pool, settings)
+            self.assertEqual(result.assignment, preview.assignment)
+
     def rank(self, pool, *, include_target=True, prune=True, width=12, height=8,
              top_k=5, settings=None, **kwargs):
         return photomosaic.rank_targets(

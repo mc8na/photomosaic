@@ -129,6 +129,15 @@ EXIF orientation is applied before that step and original files are unchanged.
 See `python -m photomosaic compare --help` and `score --help` for tile shape,
 cell limit, blending and single-target scoring.
 
+The Python API also accepts `AssignmentSettings(matching_algorithm="greedy")`
+for preview building and target ranking, or `matching_algorithm="greedy"` in
+`solve_assignment`. Exact remains the default. Greedy sorts the existing full
+cost matrix by cost, cell index, and source ID, and uses each source at most
+once; its result need not be optimal. Reuse settings other than `"one"` and
+other assignment algorithms are not supported. Assignment results include the
+algorithm and its version; assignment IDs now use `assignment-v2` and differ
+from Stage 1 IDs, including for exact results. The CLI and UI remain exact-only.
+
 Width and height are explicit output pixels; DPI determines physical size.
 The app selects the largest regular grid within the eligible source count and
 cell limit. Integer partition edges cover every output pixel without gaps or
