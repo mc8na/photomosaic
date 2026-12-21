@@ -113,10 +113,14 @@ class T4AssignmentTests(unittest.TestCase):
         self.assertEqual(profile["stable_assignment_seconds"], 0.0)
 
     def test_greedy_invalid_settings_and_infeasible_inputs_fail(self):
-        for algorithm in ("greedy_swaps", "sparse", "other", None):
+        for algorithm in ("other", None):
             with self.subTest(algorithm=algorithm), self.assertRaisesRegex(
                     photomosaic.LayoutError, "matching_algorithm"):
                 photomosaic.AssignmentSettings(matching_algorithm=algorithm)
+        for limit in (-1, 1.5, True, "1"):
+            with self.subTest(limit=limit), self.assertRaisesRegex(
+                    photomosaic.LayoutError, "swap_iteration_limit"):
+                photomosaic.AssignmentSettings(swap_iteration_limit=limit)
         for reuse in ("two", "three", "unlimited", 1, None):
             with self.subTest(reuse=reuse), self.assertRaisesRegex(
                     photomosaic.LayoutError, "source_reuse_limit"):
@@ -137,6 +141,418 @@ class T4AssignmentTests(unittest.TestCase):
         with self.assertRaises(photomosaic.LayoutError):
             photomosaic.solve_assignment(layout, "target", replace(
                 calculation, costs=np.empty((0, 2), dtype=np.float64)), matching_algorithm="greedy")
+
+    def test_sparse_settings_coarse_score_and_deterministic_candidate_expansion(self):
+        defaults = photomosaic.AssignmentSettings(matching_algorithm="sparse")
+        self.assertEqual((defaults.sparse_candidate_count, defaults.sparse_fallback),
+                         (20, "exact"))
+        for count in (0, -1, 1.5, True, "2"):
+            with self.subTest(count=count), self.assertRaisesRegex(
+                    photomosaic.LayoutError, "sparse_candidate_count"):
+                photomosaic.AssignmentSettings(sparse_candidate_count=count)
+        for fallback in ("greedy", "approximate", None):
+            with self.subTest(fallback=fallback), self.assertRaisesRegex(
+                    photomosaic.LayoutError, "sparse_fallback"):
+                photomosaic.AssignmentSettings(sparse_fallback=fallback)
+
+        target_descriptor = (np.zeros((1, 1, 3)), np.zeros((2, 2, 3)))
+        source_descriptor = (np.ones((1, 1, 3)), np.ones((2, 2, 3)))
+        expected = 0.625 * photomosaic.assignment._cost(*target_descriptor[:1], *source_descriptor[:1])
+        expected += 0.375 * photomosaic.assignment._cost(target_descriptor[1], source_descriptor[1])
+        self.assertEqual(photomosaic.assignment._coarse_descriptor_cost(
+            target_descriptor, source_descriptor), expected)
+
+        candidates, attempted = photomosaic.assignment._expanded_sparse_candidates(
+            ((0, 1, 2), (0, 1, 2)), 3, 1,
+        )
+        self.assertEqual(attempted, (1, 2))
+        self.assertEqual(candidates, ((0, 1), (0, 1)))
+        self.assertTrue(photomosaic.assignment._has_complete_sparse_matching(candidates, 3))
+        self.assertFalse(photomosaic.assignment._has_complete_sparse_matching(((0,), (0,)), 2))
+
+    def test_sparse_matching_zero_costs_ties_rectangular_costs_and_source_order(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(source_id, np.full_like(target, shade))
+                   for source_id, shade in (("c", 120), ("a", 30), ("b", 70))]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 3, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        settings = photomosaic.AssignmentSettings(
+            matching_algorithm="sparse", sparse_candidate_count=3,
+        )
+        calculation = photomosaic.calculate_costs(layout, target, sources, settings)
+        zero_costs = np.zeros_like(calculation.costs)
+        zero_calculation = replace(calculation, costs=zero_costs)
+        tied = photomosaic.solve_assignment(
+            layout, "target", zero_calculation, matching_algorithm="sparse",
+            sparse_candidate_count=3,
+        )
+        reordered_calculation = photomosaic.calculate_costs(
+            layout, target, list(reversed(sources)), settings,
+        )
+        reordered = photomosaic.solve_assignment(
+            layout, "target", replace(reordered_calculation,
+                                       costs=np.zeros_like(reordered_calculation.costs)),
+            matching_algorithm="sparse", sparse_candidate_count=3,
+        )
+        self.assertEqual([cell.source_id for cell in tied.cell_assignments], ["a", "b"])
+        self.assertEqual(tied, reordered)
+        self.assertEqual(tied.total_cost, 0.0)
+        self.assertEqual(tied.sparse_attempted_k, (3,))
+        self.assertEqual((tied.sparse_final_k, tied.sparse_edge_count,
+                          tied.sparse_fallback_used), (3, 6, None))
+        narrower_settings = replace(settings, sparse_candidate_count=2)
+        narrower_calculation = photomosaic.calculate_costs(
+            layout, target, sources, narrower_settings,
+        )
+        narrower_costs = np.full_like(narrower_calculation.costs, np.nan)
+        narrower_crop_indices = np.full_like(narrower_calculation.crop_indices, 255)
+        for row, choices in enumerate(narrower_calculation.sparse_candidates):
+            narrower_costs[row, list(choices)] = 0.0
+            narrower_crop_indices[row, list(choices)] = 0
+        narrower = photomosaic.solve_assignment(
+            layout, "target", replace(narrower_calculation,
+                                       costs=narrower_costs,
+                                       crop_indices=narrower_crop_indices),
+            matching_algorithm="sparse", sparse_candidate_count=2,
+        )
+        self.assertEqual((narrower.sparse_final_k, narrower.sparse_edge_count), (2, 4))
+        self.assertNotEqual(tied.assignment_id, narrower.assignment_id)
+
+        costs = np.array([[1.0, 8.0, 4.0], [7.0, 3.0, 0.0]])
+        rectangular = photomosaic.solve_assignment(
+            layout, "target", replace(calculation, costs=costs),
+            matching_algorithm="sparse", sparse_candidate_count=3,
+        )
+        self.assertEqual([cell.source_id for cell in rectangular.cell_assignments], ["a", "c"])
+        self.assertEqual([cell.cost for cell in rectangular.cell_assignments], [1.0, 0.0])
+        self.assertEqual(rectangular.total_cost, 1.0)
+        self.assertEqual(len({cell.source_id for cell in rectangular.cell_assignments}), 2)
+
+    def test_sparse_only_detailed_scores_retained_edges(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(
+            f"source-{index}", np.full_like(target, index * 45),
+        ) for index in range(4)]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 4, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        settings = photomosaic.AssignmentSettings(
+            matching_algorithm="sparse", sparse_candidate_count=2,
+        )
+        original = photomosaic.assignment._actual_crop_descriptor
+        with patch("photomosaic.assignment._actual_crop_descriptor", wraps=original) as detailed:
+            calculation = photomosaic.calculate_costs(layout, target, sources, settings)
+        edge_count = sum(map(len, calculation.sparse_candidates))
+        self.assertEqual(edge_count, 4)
+        self.assertEqual(detailed.call_count, edge_count * 3)
+        self.assertEqual(np.isfinite(calculation.costs).sum(), edge_count)
+        self.assertEqual(np.isnan(calculation.costs).sum(),
+                         calculation.costs.size - edge_count)
+        result = photomosaic.solve_assignment(
+            layout, "target", calculation, matching_algorithm="sparse",
+            sparse_candidate_count=2,
+        )
+        for row, assignment in enumerate(result.cell_assignments):
+            column = calculation.source_ids.index(assignment.source_id)
+            self.assertEqual(assignment.cost, calculation.costs[row, column])
+            crop_index = calculation.crop_indices[row, column]
+            self.assertEqual(assignment.crop, calculation.crop_options[column][crop_index])
+
+        invalid_costs = calculation.costs.copy()
+        absent_row, absent_column = np.argwhere(np.isnan(invalid_costs))[0]
+        invalid_costs[absent_row, absent_column] = 0.0
+        with self.assertRaisesRegex(photomosaic.LayoutError, "NaN on absent edges"):
+            photomosaic.solve_assignment(
+                layout, "target", replace(calculation, costs=invalid_costs),
+                matching_algorithm="sparse", sparse_candidate_count=2,
+            )
+        empty_row = replace(calculation, sparse_candidates=((),) + calculation.sparse_candidates[1:])
+        with self.assertRaisesRegex(photomosaic.LayoutError, "edge for every cell"):
+            photomosaic.solve_assignment(
+                layout, "target", empty_row, matching_algorithm="sparse",
+                sparse_candidate_count=2,
+            )
+
+    def test_sparse_lazy_items_match_direct_costs_and_release_pixels(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        source_pixels = [np.full_like(target, shade) for shade in (0, 80, 180)]
+
+        class Item:
+            def __init__(self, index, pixels):
+                self.pixels = pixels.copy()
+                self.record = SimpleNamespace(
+                    success=True, rgb_srgb=self.pixels.copy(),
+                    path=f"/tmp/sparse-source-{index}.jpg",
+                )
+                self.content_hash = f"sparse-hash-{index}"
+                self.included = True
+
+            def load_full_resolution(self):
+                self.record.rgb_srgb = self.pixels.copy()
+                return self.record.rgb_srgb
+
+            def release_full_resolution(self):
+                self.record.rgb_srgb = None
+
+        items = [Item(index, pixels.copy())
+                 for index, pixels in enumerate(source_pixels)]
+        sources = [photomosaic.source_from_pool_item(item) for item in items]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 3, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        settings = photomosaic.AssignmentSettings(
+            matching_algorithm="sparse", sparse_candidate_count=2,
+        )
+        direct = photomosaic.calculate_costs(layout, target, sources, settings)
+        lazy = photomosaic.calculate_costs_from_items(layout, target, items, settings)
+        self.assertEqual(lazy.source_ids, direct.source_ids)
+        self.assertEqual(lazy.sparse_candidates, direct.sparse_candidates)
+        np.testing.assert_array_equal(lazy.crop_indices, direct.crop_indices)
+        np.testing.assert_allclose(lazy.costs, direct.costs, rtol=0, atol=0, equal_nan=True)
+        self.assertTrue(all(item.record.rgb_srgb is None for item in items))
+
+    def test_sparse_fallback_policies_and_one_use_restriction(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(source_id, target.copy())
+                   for source_id in ("a", "b")]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 2, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        dense_calculation = photomosaic.calculate_costs(layout, target, sources)
+        sparse_calculation = replace(
+            dense_calculation, sparse_candidates=((0, 1), (0, 1)), sparse_attempted_k=(2,),
+            sparse_final_k=2,
+        )
+        fallback_ids = []
+        for fallback in ("exact", "greedy_swaps"):
+            with self.subTest(fallback=fallback), patch(
+                    "photomosaic.assignment._stable_sparse_assignment", return_value=None):
+                result = photomosaic.solve_assignment(
+                    layout, "target", sparse_calculation, matching_algorithm="sparse",
+                    sparse_candidate_count=2, sparse_fallback=fallback,
+                )
+                self.assertEqual(result.matching_algorithm, "sparse")
+                self.assertEqual(result.sparse_fallback_used, fallback)
+                self.assertEqual(len({cell.source_id for cell in result.cell_assignments}), 2)
+                fallback_ids.append(result.assignment_id)
+        self.assertNotEqual(fallback_ids[0], fallback_ids[1])
+
+        tied = replace(sparse_calculation, costs=np.zeros_like(sparse_calculation.costs))
+        swapped_ids = []
+        swapped_assignments = []
+        for limit in (0, 1):
+            with patch("photomosaic.assignment._stable_sparse_assignment", return_value=None):
+                result = photomosaic.solve_assignment(
+                    layout, "target", tied, matching_algorithm="sparse",
+                    sparse_candidate_count=2, sparse_fallback="greedy_swaps",
+                    swap_iteration_limit=limit,
+                )
+            swapped_ids.append(result.assignment_id)
+            swapped_assignments.append(result.cell_assignments)
+        self.assertEqual(swapped_assignments[0], swapped_assignments[1])
+        self.assertNotEqual(swapped_ids[0], swapped_ids[1])
+
+        incomplete = replace(
+            sparse_calculation,
+            sparse_candidates=((0,), (0,)),
+            costs=np.array([[dense_calculation.costs[0, 0], np.nan],
+                            [dense_calculation.costs[1, 0], np.nan]], dtype=np.float64),
+            crop_indices=np.array([[0, 255], [0, 255]], dtype=np.uint8),
+            sparse_attempted_k=(1,), sparse_final_k=1,
+        )
+        with self.assertRaisesRegex(photomosaic.LayoutError, "expand to all sources"):
+            photomosaic.solve_assignment(
+                layout, "target", incomplete,
+                matching_algorithm="sparse", sparse_candidate_count=1,
+                sparse_fallback="exact",
+            )
+        with self.assertRaisesRegex(photomosaic.LayoutError, "no complete matching"), patch(
+                "photomosaic.assignment._stable_sparse_assignment", return_value=None):
+            photomosaic.solve_assignment(
+                layout, "target", sparse_calculation, matching_algorithm="sparse",
+                sparse_candidate_count=2, sparse_fallback="none",
+            )
+        with self.assertRaisesRegex(photomosaic.LayoutError, "source_reuse_limit"):
+            photomosaic.solve_assignment(
+                layout, "target", dense_calculation, matching_algorithm="sparse",
+                source_reuse_limit="two",
+            )
+
+    def test_sparse_calculation_observes_cancellation_inside_crop_ranking(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(source_id, target.copy())
+                   for source_id in ("a", "b")]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 2, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        settings = photomosaic.AssignmentSettings(
+            matching_algorithm="sparse", sparse_candidate_count=1,
+        )
+
+        class Cancellation:
+            cancelled = False
+
+            def is_set(self):
+                return self.cancelled
+
+        cancellation = Cancellation()
+        original = photomosaic.assignment._actual_coarse_crop_descriptors
+
+        def cancel_after_crop(*args, **kwargs):
+            result = original(*args, **kwargs)
+            cancellation.cancelled = True
+            return result
+
+        with patch("photomosaic.assignment._actual_coarse_crop_descriptors",
+                   side_effect=cancel_after_crop):
+            with self.assertRaisesRegex(photomosaic.LayoutError, "Cost construction cancelled"):
+                photomosaic.calculate_costs(
+                    layout, target, sources, settings, cancel_event=cancellation,
+                )
+
+    def test_sparse_calculation_observes_cancellation_during_target_mean(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(source_id, target.copy())
+                   for source_id in ("a", "b")]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 2, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        settings = photomosaic.AssignmentSettings(
+            matching_algorithm="sparse", sparse_candidate_count=1,
+            descriptor_chunk_pixels=1,
+        )
+
+        class Cancellation:
+            cancelled = False
+
+            def is_set(self):
+                return self.cancelled
+
+        cancellation = Cancellation()
+        original_mean = photomosaic.assignment._mean_linear
+
+        def cancel_during_mean(pixels, chunk_pixels, *, cancel_check=None):
+            self.assertTrue(callable(cancel_check))
+            checks = 0
+
+            def cancel_after_first_chunk():
+                nonlocal checks
+                checks += 1
+                if checks == 2:
+                    cancellation.cancelled = True
+                return cancel_check()
+
+            return original_mean(pixels, chunk_pixels,
+                                 cancel_check=cancel_after_first_chunk)
+
+        with patch("photomosaic.assignment._mean_linear",
+                   side_effect=cancel_during_mean):
+            with self.assertRaisesRegex(photomosaic.LayoutError,
+                                        "Cost construction cancelled"):
+                photomosaic.calculate_costs(
+                    layout, target, sources, settings, cancel_event=cancellation,
+                )
+
+    def test_greedy_swaps_improves_seed_respects_limit_and_is_deterministic(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(source_id, target.copy())
+                   for source_id in ("a", "b")]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 2, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        calculation = photomosaic.calculate_costs(layout, target, sources)
+        calculation = replace(
+            calculation, costs=np.array([[1.0, 2.0], [1.1, 100.0]], dtype=np.float64),
+        )
+        greedy = photomosaic.solve_assignment(
+            layout, "target", calculation, matching_algorithm="greedy",
+        )
+        zero_limit = photomosaic.solve_assignment(
+            layout, "target", calculation, matching_algorithm="greedy_swaps",
+            swap_iteration_limit=0,
+        )
+        swapped = photomosaic.solve_assignment(
+            layout, "target", calculation, matching_algorithm="greedy_swaps",
+            swap_iteration_limit=1,
+        )
+
+        self.assertEqual(zero_limit.total_cost, greedy.total_cost)
+        self.assertEqual(zero_limit.swap_count, 0)
+        self.assertAlmostEqual(swapped.total_cost, 3.1)
+        self.assertEqual(swapped.swap_count, 1)
+        self.assertLessEqual(swapped.total_cost, greedy.total_cost)
+        self.assertEqual({cell.source_id for cell in swapped.cell_assignments},
+                 {cell.source_id for cell in greedy.cell_assignments})
+        self.assertEqual(len({cell.source_id for cell in swapped.cell_assignments}), 2)
+        self.assertEqual((swapped.matching_algorithm, swapped.algorithm_version,
+                          swapped.source_reuse_limit), ("greedy_swaps", 1, "one"))
+        self.assertNotEqual(swapped.assignment_id, greedy.assignment_id)
+
+        order = [1, 0]
+        reordered = replace(
+            calculation,
+            source_ids=tuple(calculation.source_ids[index] for index in order),
+            costs=calculation.costs[:, order],
+            crop_indices=calculation.crop_indices[:, order],
+            crop_options=tuple(calculation.crop_options[index] for index in order),
+        )
+        self.assertEqual(swapped, photomosaic.solve_assignment(
+            layout, "target", reordered, matching_algorithm="greedy_swaps",
+            swap_iteration_limit=1,
+        ))
+        self.assertNotEqual(swapped.assignment_id, photomosaic.solve_assignment(
+            layout, "target", calculation, matching_algorithm="greedy_swaps",
+            swap_iteration_limit=2,
+        ).assignment_id)
+
+    def test_greedy_swaps_ignores_ties_and_improvements_within_tolerance(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(source_id, target.copy())
+                   for source_id in ("a", "b")]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 2, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        calculation = photomosaic.calculate_costs(layout, target, sources)
+        for costs in (np.zeros((2, 2)),
+                      np.array([[0.0, 0.0], [0.0, 1e-14]])):
+            with self.subTest(costs=costs):
+                result = photomosaic.solve_assignment(
+                    layout, "target", replace(calculation, costs=costs),
+                    matching_algorithm="greedy_swaps",
+                )
+                self.assertEqual(result.swap_count, 0)
+                self.assertEqual([cell.source_id for cell in result.cell_assignments],
+                                 ["a", "b"])
+
+    def test_greedy_swaps_profile_records_solver_time_and_count(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        items = [SimpleNamespace(
+            record=SimpleNamespace(success=True, rgb_srgb=target.copy(),
+                                   path=f"/tmp/swap-source-{index}.jpg"),
+            content_hash=f"swap-hash-{index}", included=True,
+        ) for index in range(2)]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 2, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        profile = {}
+        preview = photomosaic.build_preview_data_from_items(
+            layout, "target", target, items,
+            photomosaic.AssignmentSettings(matching_algorithm="greedy_swaps"),
+            cost_profile=profile,
+        )
+        self.assertEqual(preview.assignment.matching_algorithm, "greedy_swaps")
+        self.assertIn("greedy_swaps_assignment_seconds", profile)
+        self.assertEqual(profile["greedy_swaps_count"], preview.assignment.swap_count)
 
     def test_lazy_pool_items_match_canonical_exact_costs(self):
         target = np.random.default_rng(20261220).integers(0, 256, (12, 8, 3), dtype=np.uint8)
@@ -396,6 +812,200 @@ class T4AssignmentTests(unittest.TestCase):
 
         self.assertAlmostEqual(calculation.costs[0, 0], expected, places=10)
         self.assertGreater(calculation.costs[0, 0], 0)
+
+    def test_multiscale_descriptors_are_independent_pixel_means(self):
+        fixtures = {}
+        uniform = np.full((4, 4, 3), (30, 120, 220), dtype=np.uint8)
+        fixtures["uniform"] = uniform
+        horizontal = np.empty_like(uniform)
+        vertical = np.empty_like(uniform)
+        colors = ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0))
+        for index, color in enumerate(colors):
+            horizontal[index, :, :] = color
+            vertical[:, index, :] = color
+        fixtures["horizontal"] = horizontal
+        fixtures["vertical"] = vertical
+        quadrant = np.empty_like(uniform)
+        for row in range(2):
+            for column in range(2):
+                quadrant[row * 2:(row + 1) * 2,
+                         column * 2:(column + 1) * 2] = colors[row * 2 + column]
+        fixtures["quadrant"] = quadrant
+
+        def direct_expected(pixels, parts):
+            rows = np.array_split(pixels, parts, axis=0)
+            return np.stack([
+                np.stack([
+                    photomosaic.linear_srgb_to_lab(
+                        photomosaic.srgb_to_linear(block).mean(axis=(0, 1))
+                    )
+                    for block in np.array_split(row, parts, axis=1)
+                ])
+                for row in rows
+            ])
+
+        for name, pixels in fixtures.items():
+            with self.subTest(fixture=name):
+                descriptors = photomosaic.assignment._multiscale_descriptor_for_bounds(
+                    pixels, photomosaic.CropBounds(0, 0, 4, 4), None, 0.0, 64,
+                )
+                self.assertEqual(tuple(item.shape for item in descriptors),
+                                 ((1, 1, 3), (2, 2, 3), (4, 4, 3)))
+                for descriptor, parts in zip(descriptors, (1, 2, 4)):
+                    np.testing.assert_allclose(descriptor, direct_expected(pixels, parts),
+                                               rtol=0, atol=1e-12)
+                np.testing.assert_array_equal(descriptors[2], photomosaic.spatial_descriptor(pixels))
+
+        small = np.arange(2 * 3 * 3, dtype=np.uint8).reshape(2, 3, 3)
+        small_descriptors = photomosaic.assignment._multiscale_descriptor_for_bounds(
+            small, photomosaic.CropBounds(0, 0, 3, 2), None, 0.0, 64,
+        )
+        self.assertEqual(tuple(item.shape for item in small_descriptors),
+                         ((1, 1, 3), (2, 2, 3), (4, 4, 3)))
+        np.testing.assert_array_equal(small_descriptors[2], photomosaic.spatial_descriptor(small))
+        np.testing.assert_array_equal(small_descriptors[2][0, :, :],
+                                      small_descriptors[2][1, :, :])
+        np.testing.assert_array_equal(small_descriptors[2][:, 1, :],
+                                      small_descriptors[2][:, 2, :])
+
+        tiny_target = np.array([[(12, 40, 220), (80, 160, 30), (240, 20, 90)]],
+                               dtype=np.uint8)
+        tiny_source = tiny_target[:, ::-1].copy()
+        tiny_layout = photomosaic.build_layout(
+            tiny_target, [(3, 1)], 3, 1,
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=1),
+        )
+        tiny_settings = photomosaic.AssignmentSettings(descriptor_mode="multiscale")
+        item = SimpleNamespace(
+            record=SimpleNamespace(success=True, rgb_srgb=tiny_source,
+                                   path="/tmp/tiny-multiscale-source.jpg"),
+            content_hash="tiny-multiscale-source-hash",
+            included=True,
+        )
+        source_id = photomosaic.source_item_id(item)
+        direct = photomosaic.calculate_costs(
+            tiny_layout, tiny_target,
+            [photomosaic.SourceImage(source_id, tiny_source)], tiny_settings,
+        )
+        from_item = photomosaic.calculate_costs_from_items(
+            tiny_layout, tiny_target, [item], tiny_settings,
+        )
+        tiny_pixels = tiny_target[direct.cell_bounds[0].y0:direct.cell_bounds[0].y1,
+                                  direct.cell_bounds[0].x0:direct.cell_bounds[0].x1]
+        tiny_linear = photomosaic.srgb_to_linear(tiny_pixels)
+        expected_1x1 = photomosaic.linear_srgb_to_lab(tiny_linear.mean(axis=(0, 1)))
+        expected_2x2 = np.stack((
+            np.stack((photomosaic.linear_srgb_to_lab(tiny_linear[:, :2].mean(axis=(0, 1))),
+                      photomosaic.linear_srgb_to_lab(tiny_linear[:, 2:].mean(axis=(0, 1))))),
+            np.stack((photomosaic.linear_srgb_to_lab(tiny_linear[:, :2].mean(axis=(0, 1))),
+                      photomosaic.linear_srgb_to_lab(tiny_linear[:, 2:].mean(axis=(0, 1))))),
+        ))
+        np.testing.assert_allclose(direct.target_descriptors[0][0], [[expected_1x1]],
+                                   rtol=0, atol=1e-12)
+        np.testing.assert_allclose(direct.target_descriptors[1][0], expected_2x2,
+                                   rtol=0, atol=1e-12)
+        np.testing.assert_array_equal(from_item.costs, direct.costs)
+        np.testing.assert_array_equal(from_item.crop_indices, direct.crop_indices)
+        for item_scale, direct_scale in zip(from_item.target_descriptors,
+                                            direct.target_descriptors):
+            np.testing.assert_array_equal(item_scale, direct_scale)
+
+    def test_multiscale_weighted_cost_ties_and_solver_compatibility(self):
+        target = np.zeros((8, 8, 3), dtype=np.uint8)
+        target[:4, :4] = (255, 0, 0)
+        target[:4, 4:] = (0, 255, 0)
+        target[4:, :4] = (0, 0, 255)
+        target[4:, 4:] = (255, 255, 0)
+        source = np.flip(target, axis=1).copy()
+        sources = [photomosaic.SourceImage("a", source),
+                   photomosaic.SourceImage("b", source.copy())]
+        layout = self.make_layout(target, [source, source])
+        calculation = photomosaic.calculate_costs(
+            layout, target, sources,
+            photomosaic.AssignmentSettings(descriptor_mode="multiscale"),
+        )
+        exact_4x4 = photomosaic.calculate_costs(layout, target, sources)
+        explicit_4x4 = photomosaic.calculate_costs(
+            layout, target, sources, photomosaic.AssignmentSettings(descriptor_mode="4x4"),
+        )
+
+        self.assertEqual(calculation.descriptor_mode, "multiscale")
+        self.assertEqual(tuple(item.shape for item in calculation.target_descriptors),
+                         ((1, 1, 1, 3), (1, 2, 2, 3), (1, 4, 4, 3)))
+        self.assertFalse(any(item.flags.writeable for item in calculation.target_descriptors))
+        np.testing.assert_array_equal(exact_4x4.costs, explicit_4x4.costs)
+        np.testing.assert_array_equal(exact_4x4.target_descriptors,
+                                      explicit_4x4.target_descriptors)
+
+        crop = calculation.crop_options[0][int(calculation.crop_indices[0, 0])]
+        source_descriptor = photomosaic.assignment._actual_crop_descriptor(
+            source, crop, calculation.cell_bounds[0], None, 0.0,
+            photomosaic.DEFAULT_DESCRIPTOR_CHUNK_PIXELS,
+            layout.tile_fit_mode, layout.grid.nominal_aspect,
+            descriptor_mode="multiscale",
+        )
+        target_descriptor = tuple(scale[0] for scale in calculation.target_descriptors)
+        expected = sum(
+            weight * photomosaic.assignment._cost(target_scale, source_scale)
+            for weight, target_scale, source_scale in zip(
+                (0.50, 0.30, 0.20), target_descriptor, source_descriptor,
+            )
+        )
+        self.assertAlmostEqual(calculation.costs[0, 0], expected, places=10)
+        self.assertEqual(calculation.costs[0, 0], calculation.costs[0, 1])
+
+        exact = photomosaic.solve_assignment(layout, "target", calculation)
+        greedy = photomosaic.solve_assignment(
+            layout, "target", calculation, matching_algorithm="greedy",
+        )
+        self.assertEqual(exact.descriptor_mode, "multiscale")
+        self.assertEqual(greedy.descriptor_mode, "multiscale")
+        self.assertEqual(exact.total_cost, greedy.total_cost)
+        self.assertNotEqual(exact.assignment_id, photomosaic.solve_assignment(
+            layout, "target", exact_4x4,
+        ).assignment_id)
+
+    def test_descriptor_cache_separates_4x4_and_multiscale(self):
+        target = np.arange(8 * 8 * 3, dtype=np.uint8).reshape(8, 8, 3)
+        source = np.flip(target, axis=1).copy()
+        layout = self.make_layout(target, [source])
+        cache = OrderedDict()
+        item = SimpleNamespace(
+            record=SimpleNamespace(success=True, rgb_srgb=source,
+                                   path="/tmp/multiscale-cache-source.jpg"),
+            content_hash="multiscale-cache-hash",
+            included=True,
+        )
+
+        def calculate(mode):
+            stats = {"hits": 0, "misses": 0, "entries": 0, "bytes": 0}
+            result = photomosaic.calculate_costs_from_items(
+                layout, target, [item],
+                photomosaic.AssignmentSettings(descriptor_mode=mode),
+                descriptor_cache=cache, descriptor_cache_stats=stats,
+            )
+            return result, stats
+
+        regular, regular_stats = calculate("4x4")
+        multiscale, multiscale_stats = calculate("multiscale")
+        self.assertGreater(regular_stats["misses"], 0)
+        self.assertGreater(multiscale_stats["misses"], 0)
+        self.assertEqual(regular.descriptor_mode, "4x4")
+        self.assertEqual(multiscale.descriptor_mode, "multiscale")
+        self.assertTrue(all(isinstance(value, bytes) for value in cache.values()))
+        self.assertTrue(any(key[2] == "4x4" for key in cache))
+        self.assertTrue(any(key[2] == "multiscale" for key in cache))
+        self.assertIn(16 * 3 * 8, {len(value) for value in cache.values()})
+        self.assertIn((1 + 4 + 16) * 3 * 8,
+                  {len(value) for value in cache.values()})
+        self.assertEqual(multiscale_stats["bytes"], sum(map(len, cache.values())))
+        np.testing.assert_array_equal(regular.costs, photomosaic.calculate_costs(
+            layout, target, [photomosaic.SourceImage(photomosaic.source_item_id(item), source)],
+        ).costs)
+        np.testing.assert_array_equal(multiscale.costs, photomosaic.calculate_costs(
+            layout, target, [photomosaic.SourceImage(photomosaic.source_item_id(item), source)],
+            photomosaic.AssignmentSettings(descriptor_mode="multiscale"),
+        ).costs)
 
     def test_start_and_end_crop_candidates_can_win(self):
         for expected_position, target_value in (("start", 20), ("end", 200)):
