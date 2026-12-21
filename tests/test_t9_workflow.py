@@ -263,7 +263,7 @@ class T9WorkflowTests(unittest.TestCase):
         self.assertIn("source verification failed", stale_source["error"].lower())
 
     def test_comparison_cancellation_is_cooperative_and_terminal(self):
-        original = server_module.build_preview_data
+        original = server_module.build_preview_data_from_items
 
         def delayed(*args, **kwargs):
             cancellation = kwargs.get("cancel_event")
@@ -273,7 +273,7 @@ class T9WorkflowTests(unittest.TestCase):
                 time.sleep(0.005)
             return original(*args, **kwargs)
 
-        with patch.object(server_module, "build_preview_data", side_effect=delayed):
+        with patch.object(server_module, "build_preview_data_from_items", side_effect=delayed):
             status, started = self.request("POST", "/api/compare", {
                 "candidate_ids": self.candidate_ids[:3], "width": 12, "height": 12,
                 "tile_shape": "square", "cell_limit": 1,

@@ -179,6 +179,43 @@ def _validate_rgb(rgb: np.ndarray, name: str) -> np.ndarray:
     return pixels
 
 
+def _prepared_tile_shape(width: int, height: int, nominal_aspect: float,
+                         tile_fit_mode: str) -> tuple[int, int]:
+    source_aspect = width / height
+    if ((nominal_aspect < 1.0 and source_aspect > 1.0)
+            or (nominal_aspect > 1.0 and source_aspect < 1.0)):
+        width, height = height, width
+        source_aspect = width / height
+    if tile_fit_mode == "pad" and abs(source_aspect - nominal_aspect) > 1e-12:
+        if source_aspect > nominal_aspect:
+            height = max(height, int(round(width / nominal_aspect)))
+        else:
+            width = max(width, int(round(height * nominal_aspect)))
+    return width, height
+
+
+def _source_working_bytes(width: int, height: int, layout: LayoutResult,
+                          *, include_rgb: bool) -> int:
+    prepared_width, prepared_height = _prepared_tile_shape(
+        width, height, layout.grid.nominal_aspect, layout.tile_fit_mode,
+    )
+    prepared_bytes = prepared_width * prepared_height * 3
+    largest_cell_pixels = max(cell.width * cell.height for cell in layout.cells)
+    # Prepared pixels, a contiguous crop, and Pillow/resize buffers are live together.
+    resize_bytes = largest_cell_pixels * 3 * 4
+    raw_bytes = width * height * 3 if include_rgb else 0
+    return raw_bytes + prepared_bytes * 2 + resize_bytes
+
+
+def _base_cost_working_bytes(cell_count: int, source_count: int,
+                             settings: AssignmentSettings) -> int:
+    descriptor_transients = int(settings.descriptor_chunk_pixels) * 3 * 8 * 16
+    target_arrays = cell_count * (4 * 4 * 3 * 8 + 3 * 8) * 2
+    cost_assignment = cell_count * source_count * (8 + 1 + 8 + 8)
+    metadata_allowance = cell_count * 256 + source_count * 2048
+    return cost_assignment + target_arrays + descriptor_transients + metadata_allowance
+
+
 def _validate_inputs(layout: LayoutResult, target: np.ndarray,
                      sources: Sequence[SourceImage], settings: AssignmentSettings):
     target_pixels = _validate_rgb(target, "Target")
@@ -204,11 +241,13 @@ def _validate_inputs(layout: LayoutResult, target: np.ndarray,
         _validate_rgb(source.rgb, f"Source {source.source_id}")
     cell_count = len(layout.cells)
     source_count = len(sources)
-    descriptor_transients = int(settings.descriptor_chunk_pixels) * 3 * 8 * 16
-    target_arrays = cell_count * (4 * 4 * 3 * 8 + 3 * 8) * 2
-    cost_assignment = cell_count * source_count * (8 + 1 + 8 + 8)
-    metadata_allowance = cell_count * 256 + source_count * 2048
-    working_bytes = cost_assignment + target_arrays + descriptor_transients + metadata_allowance
+    source_working_bytes = max(
+        _source_working_bytes(source.rgb.shape[1], source.rgb.shape[0], layout,
+                              include_rgb=False)
+        for source in sources
+    )
+    working_bytes = (_base_cost_working_bytes(cell_count, source_count, settings)
+                     + source_working_bytes)
     if working_bytes > settings.max_cost_matrix_bytes:
         raise LayoutError(
             f"Cost and assignment working set requires {working_bytes:,} bytes, exceeding the configured "
@@ -324,6 +363,43 @@ def _cost(target_descriptor: np.ndarray, source_descriptor: np.ndarray) -> float
     return float(np.mean(values, dtype=np.float64))
 
 
+def _descriptor_cache_bytes(cache: dict) -> int:
+    return sum(len(value) for value in cache.values())
+
+
+def _normalize_descriptor_cache(cache: dict) -> None:
+    for key, value in tuple(cache.items()):
+        if isinstance(value, np.ndarray):
+            if (value.shape != (4, 4, 3) or value.dtype != np.float64
+                    or not np.isfinite(value).all()):
+                raise LayoutError("Descriptor cache contains an invalid descriptor")
+            cache[key] = np.ascontiguousarray(value).tobytes()
+        elif isinstance(value, bytes) and len(value) == 4 * 4 * 3 * 8:
+            if not np.isfinite(np.frombuffer(value, dtype=np.float64)).all():
+                raise LayoutError("Descriptor cache contains an invalid descriptor")
+        else:
+            raise LayoutError("Descriptor cache contains an invalid descriptor")
+
+
+def _insert_descriptor_cache(cache: dict, key: tuple, descriptor: np.ndarray,
+                             limit: int, stats: dict | None) -> None:
+    if key in cache:
+        return
+    while len(cache) >= limit:
+        if isinstance(cache, OrderedDict):
+            _, evicted_descriptor = cache.popitem(last=False)
+        else:
+            evicted_key = next(iter(cache))
+            evicted_descriptor = cache.pop(evicted_key)
+        if stats is not None:
+            stats["bytes"] = max(0, stats.get("bytes", 0) - len(evicted_descriptor))
+    payload = np.ascontiguousarray(descriptor).tobytes()
+    cache[key] = payload
+    if stats is not None:
+        stats["bytes"] = stats.get("bytes", 0) + len(payload)
+        stats["entries"] = len(cache)
+
+
 def calculate_costs(layout: LayoutResult, target: np.ndarray,
                     sources: Sequence[SourceImage],
                     settings: AssignmentSettings | None = None,
@@ -338,7 +414,6 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
         raise LayoutError("cancel_event must provide is_set()")
     if progress_callback is not None and not callable(progress_callback):
         raise LayoutError("progress_callback must be callable")
-
     def cancelled() -> bool:
         return cancel_event is not None and bool(cancel_event.is_set())
 
@@ -359,70 +434,63 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
         _mean_linear(target_pixels[cell.y0:cell.y1, cell.x0:cell.x1], settings.descriptor_chunk_pixels)
         for cell in bounds
     ))
-    crop_options = tuple(
-        tuple(
-            (Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
-                  prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect,
-                  position)
-             if layout.tile_fit_mode == "pad"
-             else next(crop for crop in all_crop_positions(prepared.shape[1], prepared.shape[0],
-                                                           layout.grid.nominal_aspect)
-                       if crop.position == position))
-            for position in _CROP_TIE_ORDER
-        )
-        for prepared in (
-            (pad_tile_rgb(source.rgb, layout.grid.nominal_aspect)
-             if layout.tile_fit_mode == "pad"
-             else rotate_tile_for_shape(source.rgb, layout.grid.nominal_aspect))
-            for source in sorted_sources
-        )
-    )
     costs = np.empty((len(bounds), len(sorted_sources)), dtype=np.float64)
     crop_indices = np.empty((len(bounds), len(sorted_sources)), dtype=np.uint8)
     strength = float(settings.blend_strength)
-    zero_blend_cache: dict[tuple[int, int, int, int], np.ndarray] = {}
-    for cell_start in range(0, len(bounds), settings.cell_chunk_size):
-        cell_end = min(cell_start + settings.cell_chunk_size, len(bounds))
-        for photo_start in range(0, len(sorted_sources), settings.photo_chunk_size):
-            photo_end = min(photo_start + settings.photo_chunk_size, len(sorted_sources))
-            for cell_index in range(cell_start, cell_end):
-                for source_index in range(photo_start, photo_end):
+    crop_options = []
+    for photo_start in range(0, len(sorted_sources), settings.photo_chunk_size):
+        photo_end = min(photo_start + settings.photo_chunk_size, len(sorted_sources))
+        for source_index in range(photo_start, photo_end):
+            source = sorted_sources[source_index]
+            prepared = (pad_tile_rgb(source.rgb, layout.grid.nominal_aspect)
+                        if layout.tile_fit_mode == "pad"
+                        else rotate_tile_for_shape(source.rgb, layout.grid.nominal_aspect))
+            options = tuple(
+                (Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
+                      prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect,
+                      position)
+                 if layout.tile_fit_mode == "pad"
+                 else next(crop for crop in all_crop_positions(prepared.shape[1], prepared.shape[0],
+                                                               layout.grid.nominal_aspect)
+                           if crop.position == position))
+                for position in _CROP_TIE_ORDER
+            )
+            crop_options.append(options)
+            zero_blend_cache: dict[tuple[int, int, int, int], np.ndarray] = {}
+            for cell_start in range(0, len(bounds), settings.cell_chunk_size):
+                cell_end = min(cell_start + settings.cell_chunk_size, len(bounds))
+                for cell_index in range(cell_start, cell_end):
                     if cancelled():
                         raise LayoutError("Cost construction cancelled")
                     best_cost = math.inf
                     best_crop = 0
                     cell = bounds[cell_index]
-                    for crop_index, crop in enumerate(crop_options[source_index]):
+                    for crop_index, crop in enumerate(options):
                         if strength == 0.0:
                             cache_key = (source_index, crop_index, cell.width, cell.height)
                             descriptor = zero_blend_cache.get(cache_key)
                             if descriptor is None:
-                                # Preserve the accepted T4 helper/call contract. The
-                                # return value is discarded here; actual scoring uses
-                                # the same resize-to-cell geometry as the renderer.
-                                _blended_descriptor(
-                                    sorted_sources[source_index].rgb, crop,
-                                    None,
-                                    0.0, settings.descriptor_chunk_pixels,
-                                )
                                 descriptor = _actual_crop_descriptor(
-                                    sorted_sources[source_index].rgb, crop, cell,
+                                    source.rgb, crop, cell,
                                     None, 0.0, settings.descriptor_chunk_pixels,
                                     layout.tile_fit_mode, layout.grid.nominal_aspect,
+                                    prepared_source=prepared,
                                 )
                                 zero_blend_cache[cache_key] = descriptor
                         else:
                             descriptor = _actual_crop_descriptor(
-                                sorted_sources[source_index].rgb, crop, cell,
+                                source.rgb, crop, cell,
                                 target_means[cell_index], strength,
                                 settings.descriptor_chunk_pixels,
                                 layout.tile_fit_mode, layout.grid.nominal_aspect,
+                                prepared_source=prepared,
                             )
                         candidate = _cost(target_descriptors[cell_index], descriptor)
                         if candidate < best_cost:
                             best_cost, best_crop = candidate, crop_index
                     costs[cell_index, source_index] = best_cost
                     crop_indices[cell_index, source_index] = best_crop
+                    prepared = None
     for array in (target_descriptors, target_means, costs, crop_indices):
         array.setflags(write=False)
     return CostCalculation(ids, bounds, target_descriptors, target_means, costs,
@@ -583,9 +651,6 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                               descriptor_cache: dict | None = None,
                               descriptor_cache_limit: int = 262144,
                               descriptor_cache_stats: dict | None = None,
-                              source_cache: OrderedDict | None = None,
-                              source_cache_limit_bytes: int = 512 * 1024 * 1024,
-                              source_cache_stats: dict | None = None,
                               cost_profile: dict | None = None) -> CostCalculation:
     """Build exact costs without retaining every pool item's full RGB array."""
     if settings is None:
@@ -596,6 +661,8 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
         raise LayoutError("cancel_event must provide is_set()")
     if progress_callback is not None and not callable(progress_callback):
         raise LayoutError("progress_callback must be callable")
+    if descriptor_cache_stats is not None and not isinstance(descriptor_cache_stats, dict):
+        raise LayoutError("descriptor_cache_stats must be a dictionary")
 
     def cancelled() -> bool:
         return cancel_event is not None and bool(cancel_event.is_set())
@@ -626,11 +693,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
     bounds = target_cell_bounds(layout, target_pixels)
     if any(cell.width < 1 or cell.height < 1 for cell in bounds):
         raise LayoutError("Target crop is too small for the layout: a target cell has zero pixels")
-    descriptor_transients = int(settings.descriptor_chunk_pixels) * 3 * 8 * 16
-    target_arrays = len(bounds) * (4 * 4 * 3 * 8 + 3 * 8) * 2
-    cost_assignment = len(bounds) * len(ordered) * (8 + 1 + 8 + 8)
-    metadata_allowance = len(bounds) * 256 + len(ordered) * 2048
-    working_bytes = cost_assignment + target_arrays + descriptor_transients + metadata_allowance
+    working_bytes = _base_cost_working_bytes(len(bounds), len(ordered), settings)
     if working_bytes > settings.max_cost_matrix_bytes:
         raise LayoutError(
             f"Cost and assignment working set requires {working_bytes:,} bytes, exceeding the configured "
@@ -653,7 +716,17 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
     crop_indices = np.empty((len(bounds), len(ordered)), dtype=np.uint8)
     crop_options = []
     strength = float(settings.blend_strength)
-
+    if descriptor_cache is not None:
+        if not isinstance(descriptor_cache, dict):
+            raise LayoutError("descriptor_cache must be a dictionary")
+        if (isinstance(descriptor_cache_limit, bool)
+                or not isinstance(descriptor_cache_limit, Integral)
+                or descriptor_cache_limit < 1):
+            raise LayoutError("descriptor_cache_limit must be an integer of at least 1")
+        _normalize_descriptor_cache(descriptor_cache)
+        if descriptor_cache_stats is not None:
+            descriptor_cache_stats["bytes"] = _descriptor_cache_bytes(descriptor_cache)
+            descriptor_cache_stats["entries"] = len(descriptor_cache)
     for source_index, item in enumerate(ordered):
         if cancelled():
             raise LayoutError("Cost construction cancelled")
@@ -663,46 +736,19 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             metadata = getattr(record, "metadata", None)
             normalization = getattr(item, "normalization", None)
             normalization_key = tuple(sorted(vars(normalization).items())) if normalization is not None else None
-            source_cache_key = (
-                DESCRIPTOR_CACHE_VERSION, COST_VERSION, ids[source_index],
-                getattr(item, "content_hash", None), normalization_key,
-                getattr(metadata, "exif_orientation", None),
-                getattr(metadata, "original_size", None), getattr(record, "size", None),
-                layout.tile_fit_mode, float(layout.grid.nominal_aspect).hex(),
+            rgb = source_from_pool_item(item).rgb
+            source_working_bytes = _source_working_bytes(
+                rgb.shape[1], rgb.shape[0], layout, include_rgb=True,
             )
-            cached_representation = source_cache.get(source_cache_key) if source_cache is not None else None
-            if cached_representation is not None:
-                rgb, prepared = cached_representation
-                verify_source = getattr(item, "verify", None)
-                if callable(verify_source):
-                    try:
-                        verify_source()
-                    except Exception as exc:
-                        raise LayoutError(str(exc)) from exc
-                source_cache.move_to_end(source_cache_key)
-                if source_cache_stats is not None:
-                    source_cache_stats["hits"] = source_cache_stats.get("hits", 0) + 1
-            else:
-                rgb = source_from_pool_item(item).rgb
-                prepared = (pad_tile_rgb(rgb, layout.grid.nominal_aspect)
-                            if layout.tile_fit_mode == "pad"
-                            else rotate_tile_for_shape(rgb, layout.grid.nominal_aspect))
-                representation_bytes = int(rgb.nbytes + prepared.nbytes)
-                if source_cache is not None and representation_bytes <= source_cache_limit_bytes:
-                    cached_bytes = source_cache_stats.get("bytes", 0) if source_cache_stats is not None else sum(
-                        int(cached_rgb.nbytes + cached_prepared.nbytes)
-                        for cached_rgb, cached_prepared in source_cache.values()
-                    )
-                    while source_cache and cached_bytes + representation_bytes > source_cache_limit_bytes:
-                        _, (evicted_rgb, evicted_prepared) = source_cache.popitem(last=False)
-                        cached_bytes -= int(evicted_rgb.nbytes + evicted_prepared.nbytes)
-                    prepared.setflags(write=False)
-                    source_cache[source_cache_key] = (rgb, prepared)
-                    cached_bytes += representation_bytes
-                    if source_cache_stats is not None:
-                        source_cache_stats["bytes"] = cached_bytes
-                if source_cache_stats is not None:
-                    source_cache_stats["misses"] = source_cache_stats.get("misses", 0) + 1
+            required_bytes = working_bytes + source_working_bytes
+            if required_bytes > settings.max_cost_matrix_bytes:
+                raise LayoutError(
+                    f"Cost and assignment working set requires {required_bytes:,} bytes, exceeding the configured "
+                    f"limit of {settings.max_cost_matrix_bytes:,} bytes"
+                )
+            prepared = (pad_tile_rgb(rgb, layout.grid.nominal_aspect)
+                        if layout.tile_fit_mode == "pad"
+                        else rotate_tile_for_shape(rgb, layout.grid.nominal_aspect))
             if cost_profile is not None:
                 cost_profile["source_load_seconds"] += time.perf_counter() - source_load_started
             options = tuple(
@@ -738,10 +784,14 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                             layout.tile_fit_mode, float(layout.grid.nominal_aspect).hex(),
                             strength.hex(), int(settings.descriptor_chunk_pixels), mean_key,
                         )
-                        descriptor = descriptor_cache.get(descriptor_key)
+                        payload = descriptor_cache.get(descriptor_key)
+                        descriptor = (None if payload is None else
+                                      np.frombuffer(payload, dtype=np.float64).reshape(4, 4, 3))
                         if descriptor_cache_stats is not None:
                             descriptor_cache_stats["hits"] = descriptor_cache_stats.get("hits", 0) + (descriptor is not None)
                             descriptor_cache_stats["misses"] = descriptor_cache_stats.get("misses", 0) + (descriptor is None)
+                        if descriptor is not None and isinstance(descriptor_cache, OrderedDict):
+                            descriptor_cache.move_to_end(descriptor_key)
                     else:
                         descriptor = None
                     if descriptor is None:
@@ -754,8 +804,10 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                         )
                         if cost_profile is not None:
                             cost_profile["source_descriptor_seconds"] += time.perf_counter() - descriptor_started
-                        if descriptor_cache is not None and len(descriptor_cache) < descriptor_cache_limit:
-                            descriptor_cache[descriptor_key] = descriptor
+                        if descriptor_cache is not None:
+                            _insert_descriptor_cache(descriptor_cache, descriptor_key, descriptor,
+                                                     int(descriptor_cache_limit),
+                                                     descriptor_cache_stats)
                     cost_started = time.perf_counter()
                     candidate = _cost(target_descriptors[cell_index], descriptor)
                     if cost_profile is not None:
@@ -768,6 +820,8 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             release_full_resolution = getattr(item, "release_full_resolution", None)
             if callable(release_full_resolution):
                 release_full_resolution()
+            rgb = None
+            prepared = None
 
     crop_option_tuple = tuple(crop_options)
     if cost_profile is not None:
@@ -788,9 +842,6 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                   descriptor_cache: dict | None = None,
                                   descriptor_cache_limit: int = 262144,
                                   descriptor_cache_stats: dict | None = None,
-                                  source_cache: OrderedDict | None = None,
-                                  source_cache_limit_bytes: int = 512 * 1024 * 1024,
-                                  source_cache_stats: dict | None = None,
                                   cost_profile: dict | None = None) -> PreviewData:
     calculation = calculate_costs_from_items(layout, target, items, settings,
                                              cancel_event=cancel_event,
@@ -798,9 +849,6 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                              descriptor_cache=descriptor_cache,
                                              descriptor_cache_limit=descriptor_cache_limit,
                                              descriptor_cache_stats=descriptor_cache_stats,
-                                             source_cache=source_cache,
-                                             source_cache_limit_bytes=source_cache_limit_bytes,
-                                             source_cache_stats=source_cache_stats,
                                              cost_profile=cost_profile)
     assignment_started = time.perf_counter()
     assignment = solve_assignment(layout, target_id, calculation,

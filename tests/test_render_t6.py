@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 import photomosaic
+from photomosaic.layout import resize_fitted_tile
 
 
 class T6RenderTests(unittest.TestCase):
@@ -116,6 +117,43 @@ class T6RenderTests(unittest.TestCase):
                 expected = blended[0, 0]
                 rendered = output[cell.y0:cell.y1, cell.x0:cell.x1]
                 self.assertLess(np.max(np.abs(rendered.mean(axis=(0, 1)) - expected)), 8)
+
+    def test_resized_random_blend_preserves_exact_render_pixels(self):
+        rng = np.random.default_rng(20261221)
+        target = rng.integers(0, 256, (8, 8, 3), dtype=np.uint8)
+        source = rng.integers(0, 256, (12, 20, 3), dtype=np.uint8)
+        for fit_mode in ("fill", "pad"):
+            for blend in (0.25, 0.5):
+                with self.subTest(fit_mode=fit_mode, blend=blend):
+                    layout = photomosaic.build_layout(
+                        target, [(20, 12)], 8, 8,
+                        photomosaic.LayoutSettings(tile_shape="square",
+                                                   tile_fit_mode=fit_mode,
+                                                   cell_limit=1),
+                    )
+                    sources = [photomosaic.SourceImage("source", source)]
+                    preview = photomosaic.build_preview_data(
+                        layout, "target", target, sources,
+                        photomosaic.AssignmentSettings(blend_strength=blend),
+                    )
+                    assignment = preview.cell_assignments[0]
+                    prepared = (photomosaic.pad_tile_rgb(source, layout.grid.nominal_aspect)
+                                if fit_mode == "pad"
+                                else photomosaic.rotate_tile_for_shape(source, layout.grid.nominal_aspect))
+                    bounds = assignment.crop.bounds
+                    crop = prepared[bounds.y0:bounds.y1, bounds.x0:bounds.x1]
+                    expected = resize_fitted_tile(
+                        photomosaic.blend_rgb(crop, assignment.target_cell_mean_linear, blend),
+                        layout.cells[0].width, layout.cells[0].height, fit_mode,
+                    )
+                    with tempfile.TemporaryDirectory() as directory:
+                        destination = Path(directory) / "mosaic.png"
+                        photomosaic.render_print(
+                            preview, sources, destination,
+                            settings=photomosaic.RenderSettings(strip_height=8),
+                        )
+                        actual = np.asarray(Image.open(destination).convert("RGB"))
+                    np.testing.assert_array_equal(actual, expected)
 
     def test_existing_destination_requires_no_replace_and_replace_is_disabled(self):
         preview, _, sources = self.make_preview()

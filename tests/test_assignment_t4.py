@@ -9,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 import photomosaic
+from photomosaic.layout import resize_fitted_tile
 
 
 class T4AssignmentTests(unittest.TestCase):
@@ -61,30 +62,25 @@ class T4AssignmentTests(unittest.TestCase):
                 np.testing.assert_array_equal(lazy.target_descriptors, canonical.target_descriptors)
                 np.testing.assert_array_equal(lazy.target_cell_mean_linear, canonical.target_cell_mean_linear)
                 self.assertEqual(lazy.source_ids, canonical.source_ids)
+                self.assertTrue(all(item.record.rgb_srgb is None for item in items))
 
                 descriptor_cache = {}
+                cache_stats = {"hits": 0, "misses": 0, "entries": 0, "bytes": 0}
                 first_items = [Item(index, rgb.copy()) for index, rgb in enumerate(rgb_sources)]
                 photomosaic.calculate_costs_from_items(layout, target, first_items, settings,
-                                                       descriptor_cache=descriptor_cache)
+                                                       descriptor_cache=descriptor_cache,
+                                                       descriptor_cache_stats=cache_stats)
                 cached_items = [Item(index, rgb.copy()) for index, rgb in enumerate(rgb_sources)]
-                photomosaic.calculate_costs_from_items(layout, target, cached_items, settings,
-                                                       descriptor_cache=descriptor_cache)
+                cached = photomosaic.calculate_costs_from_items(
+                    layout, target, cached_items, settings,
+                    descriptor_cache=descriptor_cache,
+                    descriptor_cache_stats=cache_stats,
+                )
                 self.assertGreater(len(descriptor_cache), 0)
-
-                source_cache = OrderedDict()
-                first_items = [Item(index, rgb.copy()) for index, rgb in enumerate(rgb_sources)]
-                first_cached = photomosaic.calculate_costs_from_items(
-                    layout, target, first_items, settings, source_cache=source_cache,
-                )
-                source_cache_stats = {}
-                cached_items = [Item(index, rgb.copy()) for index, rgb in enumerate(rgb_sources)]
-                second_cached = photomosaic.calculate_costs_from_items(
-                    layout, target, cached_items, settings, source_cache=source_cache,
-                    source_cache_stats=source_cache_stats,
-                )
-                np.testing.assert_array_equal(second_cached.costs, first_cached.costs)
-                np.testing.assert_array_equal(second_cached.crop_indices, first_cached.crop_indices)
-                self.assertEqual(source_cache_stats["hits"], len(rgb_sources))
+                np.testing.assert_array_equal(cached.costs, canonical.costs)
+                self.assertGreater(cache_stats["hits"], 0)
+                self.assertEqual(cache_stats["bytes"], sum(map(len, descriptor_cache.values())))
+                self.assertTrue(all(isinstance(value, bytes) for value in descriptor_cache.values()))
 
     def test_perfect_solid_color_match_scores_one_hundred(self):
         target = np.full((8, 8, 3), (30, 120, 220), dtype=np.uint8)
@@ -193,12 +189,11 @@ class T4AssignmentTests(unittest.TestCase):
                         photomosaic.source_item_id(item), item.record.rgb_srgb,
                     ) for item in ordered]
                     canonical = photomosaic.calculate_costs(layout, target, source_images, settings)
-                    source_cache = OrderedDict()
                     descriptor_cache = {}
                     items = [Item(index, rgb.copy()) for index, rgb in enumerate(pixels)]
                     cached = photomosaic.calculate_costs_from_items(
                         layout, target, items, settings,
-                        source_cache=source_cache, descriptor_cache=descriptor_cache,
+                        descriptor_cache=descriptor_cache,
                     )
                     np.testing.assert_array_equal(cached.costs, canonical.costs)
                     np.testing.assert_array_equal(cached.crop_indices, canonical.crop_indices)
@@ -337,7 +332,7 @@ class T4AssignmentTests(unittest.TestCase):
                 photomosaic.AssignmentSettings(max_cost_matrix_bytes=1),
             )
 
-    def test_zero_blend_descriptor_cache_preserves_exact_costs_and_crops(self):
+    def test_zero_blend_prepared_source_reuse_preserves_exact_costs_and_crops(self):
         target = np.full((8, 16, 3), 90, dtype=np.uint8)
         pixels = [np.full((8, 16, 3), value, dtype=np.uint8)
                   for value in (10, 70, 150, 230)]
@@ -347,14 +342,14 @@ class T4AssignmentTests(unittest.TestCase):
             target, [(16, 8)] * len(sources), 16, 8,
             photomosaic.LayoutSettings(tile_shape="square", cell_limit=2),
         )
-        original_descriptor = photomosaic.assignment._blended_descriptor
+        original_descriptor = photomosaic.assignment._actual_crop_descriptor
         calls = []
 
         def count_descriptor(*arguments, **options):
             calls.append(arguments[0])
             return original_descriptor(*arguments, **options)
 
-        with patch("photomosaic.assignment._blended_descriptor", side_effect=count_descriptor):
+        with patch("photomosaic.assignment._actual_crop_descriptor", side_effect=count_descriptor):
             calculation = photomosaic.calculate_costs(layout, target, sources)
 
         expected_costs = np.empty_like(calculation.costs)
@@ -365,8 +360,10 @@ class T4AssignmentTests(unittest.TestCase):
                     photomosaic.assignment._cost(
                         calculation.target_descriptors[cell_index],
                         original_descriptor(source.rgb, crop,
-                                            calculation.target_cell_mean_linear[cell_index],
-                                            0.0, photomosaic.DEFAULT_DESCRIPTOR_CHUNK_PIXELS),
+                                            layout.cells[cell_index] and calculation.cell_bounds[cell_index],
+                                            None, 0.0,
+                                            photomosaic.DEFAULT_DESCRIPTOR_CHUNK_PIXELS,
+                                            layout.tile_fit_mode, layout.grid.nominal_aspect),
                     )
                     for crop in calculation.crop_options[source_index]
                 ]
@@ -377,6 +374,195 @@ class T4AssignmentTests(unittest.TestCase):
         self.assertEqual(len(calls), len(sources) * 3)
         np.testing.assert_array_equal(calculation.costs, expected_costs)
         np.testing.assert_array_equal(calculation.crop_indices, expected_crops)
+
+    def test_descriptor_cache_hits_misses_invalidation_and_bounded_eviction(self):
+        target = np.arange(8 * 8 * 3, dtype=np.uint8).reshape(8, 8, 3)
+        source = np.flip(target, axis=1).copy()
+
+        class Item:
+            def __init__(self, rgb, content_hash):
+                self.record = SimpleNamespace(success=True, rgb_srgb=rgb,
+                                              path="/tmp/cache-source.jpg")
+                self.content_hash = content_hash
+                self.included = True
+
+            def release_full_resolution(self):
+                pass
+
+        layout = photomosaic.build_layout(
+            target, [(8, 8)], 8, 8,
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=1),
+        )
+        cache = OrderedDict()
+
+        first_stats = {"hits": 0, "misses": 0, "bytes": 0}
+        photomosaic.calculate_costs_from_items(
+            layout, target, [Item(source, "hash-a")],
+            photomosaic.AssignmentSettings(), descriptor_cache=cache,
+            descriptor_cache_limit=3, descriptor_cache_stats=first_stats,
+        )
+        self.assertGreater(first_stats["misses"], 0)
+        self.assertEqual(first_stats["hits"], 0)
+        self.assertLessEqual(len(cache), 3)
+        self.assertEqual(first_stats["bytes"], sum(map(len, cache.values())))
+        self.assertTrue(all(isinstance(value, bytes) for value in cache.values()))
+
+        hit_stats = {"hits": 0, "misses": 0, "bytes": 0}
+        photomosaic.calculate_costs_from_items(
+            layout, target, [Item(source, "hash-a")],
+            photomosaic.AssignmentSettings(), descriptor_cache=cache,
+            descriptor_cache_limit=3, descriptor_cache_stats=hit_stats,
+        )
+        self.assertGreater(hit_stats["hits"], 0)
+        self.assertEqual(hit_stats["bytes"], sum(map(len, cache.values())))
+        self.assertEqual(hit_stats["entries"], len(cache))
+
+        changed_stats = {"hits": 0, "misses": 0, "bytes": 0}
+        photomosaic.calculate_costs_from_items(
+            layout, target, [Item(source, "hash-b")],
+            photomosaic.AssignmentSettings(), descriptor_cache=cache,
+            descriptor_cache_limit=1, descriptor_cache_stats=changed_stats,
+        )
+        self.assertGreater(changed_stats["misses"], 0)
+        self.assertLessEqual(len(cache), 1)
+        blended_stats = {"hits": 0, "misses": 0, "bytes": 0}
+        photomosaic.calculate_costs_from_items(
+            layout, target, [Item(source, "hash-b")],
+            photomosaic.AssignmentSettings(blend_strength=0.25),
+            descriptor_cache=cache, descriptor_cache_limit=1,
+            descriptor_cache_stats=blended_stats,
+        )
+        self.assertGreater(blended_stats["misses"], 0)
+        self.assertEqual(blended_stats["bytes"], sum(map(len, cache.values())))
+
+    def test_descriptor_cache_entries_cannot_mutate_future_costs(self):
+        target = np.zeros((8, 8, 3), dtype=np.uint8)
+        source = np.random.default_rng(20261221).integers(0, 256, (8, 8, 3), dtype=np.uint8)
+        layout = self.make_layout(target, [source])
+        cache = {}
+        item = SimpleNamespace(
+            record=SimpleNamespace(success=True, rgb_srgb=source,
+                                   path="/tmp/immutable-cache-source.jpg"),
+            content_hash="immutable-cache-hash",
+            included=True,
+        )
+        first = photomosaic.calculate_costs_from_items(
+            layout, target, [item],
+            descriptor_cache=cache,
+        )
+        item.record.rgb_srgb = source
+        second = photomosaic.calculate_costs_from_items(
+            layout, target, [item],
+            descriptor_cache=cache,
+        )
+        np.testing.assert_array_equal(second.costs, first.costs)
+        with self.assertRaises(TypeError):
+            cache[next(iter(cache))][0] = 0
+
+    def test_descriptor_cache_invalidates_fit_and_chunk_settings(self):
+        target = np.arange(8 * 8 * 3, dtype=np.uint8).reshape(8, 8, 3)
+        source = np.flip(target, axis=1).copy()
+        cache = {}
+
+        class Item:
+            def __init__(self):
+                self.record = SimpleNamespace(success=True, rgb_srgb=source,
+                                              path="/tmp/geometry-cache-source.jpg")
+                self.content_hash = "geometry-cache-hash"
+                self.included = True
+
+            def release_full_resolution(self):
+                pass
+
+        def calculate(fit_mode, chunk_pixels):
+            layout = photomosaic.build_layout(
+                target, [(8, 8)], 8, 8,
+                photomosaic.LayoutSettings(tile_shape="square", tile_fit_mode=fit_mode,
+                                           cell_limit=1),
+            )
+            stats = {"hits": 0, "misses": 0, "entries": 0, "bytes": 0}
+            result = photomosaic.calculate_costs_from_items(
+                layout, target, [Item()],
+                photomosaic.AssignmentSettings(descriptor_chunk_pixels=chunk_pixels),
+                descriptor_cache=cache, descriptor_cache_stats=stats,
+            )
+            return result, stats
+
+        _, initial = calculate("fill", 8)
+        _, changed_fit = calculate("pad", 8)
+        _, changed_chunk = calculate("pad", 3)
+        self.assertGreater(initial["misses"], 0)
+        self.assertGreater(changed_fit["misses"], 0)
+        self.assertGreater(changed_chunk["misses"], 0)
+        self.assertEqual(changed_chunk["bytes"], sum(map(len, cache.values())))
+
+    def test_prepared_source_memory_is_included_in_cost_limit(self):
+        target = np.zeros((8, 8, 3), dtype=np.uint8)
+        source = np.zeros((200, 200, 3), dtype=np.uint8)
+        layout = photomosaic.build_layout(
+            target, [(200, 200)], 8, 8,
+            photomosaic.LayoutSettings(tile_shape="square", tile_fit_mode="pad",
+                                       cell_limit=1),
+        )
+        with self.assertRaisesRegex(photomosaic.LayoutError, "working set requires"):
+            photomosaic.calculate_costs(
+                layout, target, [photomosaic.SourceImage("source", source)],
+                photomosaic.AssignmentSettings(descriptor_chunk_pixels=1,
+                                               max_cost_matrix_bytes=100_000),
+            )
+
+        item = SimpleNamespace(
+            record=SimpleNamespace(success=True, rgb_srgb=source,
+                                   path="/tmp/large-cache-source.jpg"),
+            content_hash="large-cache-source-hash",
+            included=True,
+        )
+        with self.assertRaisesRegex(photomosaic.LayoutError, "working set requires"):
+            photomosaic.calculate_costs_from_items(
+                layout, target, [item],
+                photomosaic.AssignmentSettings(descriptor_chunk_pixels=1,
+                                               max_cost_matrix_bytes=100_000),
+            )
+
+    def test_resized_blend_costs_preserve_historical_exact_order(self):
+        rng = np.random.default_rng(20261221)
+        target = rng.integers(0, 256, (8, 8, 3), dtype=np.uint8)
+        source = rng.integers(0, 256, (12, 20, 3), dtype=np.uint8)
+        for fit_mode in ("fill", "pad"):
+            for strength in (0.25, 0.5):
+                with self.subTest(fit_mode=fit_mode, strength=strength):
+                    layout = photomosaic.build_layout(
+                        target, [(20, 12)], 8, 8,
+                        photomosaic.LayoutSettings(tile_shape="square",
+                                                   tile_fit_mode=fit_mode,
+                                                   cell_limit=1),
+                    )
+                    calculation = photomosaic.calculate_costs(
+                        layout, target, [photomosaic.SourceImage("source", source)],
+                        photomosaic.AssignmentSettings(blend_strength=strength),
+                    )
+                    prepared = (photomosaic.pad_tile_rgb(source, layout.grid.nominal_aspect)
+                                if fit_mode == "pad"
+                                else photomosaic.rotate_tile_for_shape(source, layout.grid.nominal_aspect))
+                    cell = layout.cells[0]
+                    expected_costs = []
+                    for crop in calculation.crop_options[0]:
+                        bounds = crop.bounds
+                        pixels = prepared[bounds.y0:bounds.y1, bounds.x0:bounds.x1]
+                        resized = resize_fitted_tile(pixels, cell.width, cell.height, fit_mode)
+                        quantized = photomosaic.blend_rgb(
+                            resized, calculation.target_cell_mean_linear[0], strength,
+                        )
+                        descriptor = photomosaic.spatial_descriptor(quantized)
+                        expected_costs.append(photomosaic.assignment._cost(
+                            calculation.target_descriptors[0], descriptor,
+                        ))
+                    np.testing.assert_allclose(
+                        calculation.costs[0, 0], min(expected_costs),
+                        rtol=0, atol=1e-10,
+                    )
+                    self.assertEqual(int(calculation.crop_indices[0, 0]),
+                                     int(np.argmin(expected_costs)))
 
     def test_empty_zero_extreme_and_invalid_inputs_fail_clearly(self):
         target = np.zeros((8, 8, 3), dtype=np.uint8)

@@ -77,6 +77,8 @@ Reduce repeated per-source/per-slot image work while preserving exact mode. Insp
 
 Precompute target descriptors and target linear means once per target candidate/cell. Reuse prepared source RGB and crop/fit representations. Where source descriptors can be reused across cells, key them by all geometry and matching inputs. Keep memory bounded by chunks or a documented cache limit; do not allocate an unbounded `(slots, sources, crops, pixels, channels)` array.
 
+Prepared full-resolution source representations are transient and processed one source at a time; persistent matching caches retain immutable descriptor payloads only. Cache `bytes` reports descriptor payload bytes, with entry count reported separately; Python key/container overhead is not included. Include the per-source prepared/crop/resize working set in the cost memory estimate. Preserve the historical exact blend order: matching resizes the selected crop to cell geometry before blending and quantizing for its descriptor, while rendering blends and quantizes the selected source crop before resizing. Do not silently align these operations in Stage 1; changing the cost order requires a new cost version and a differential reference fixture.
+
 The existing blend path quantizes blended pixels before describing them. Do not replace it with a blend of averaged descriptors unless a differential test proves equivalence for the supported inputs. If exact equivalence is impossible, keep the current path for exact mode and make the shortcut a separately versioned approximation.
 
 ### Tests and done criteria

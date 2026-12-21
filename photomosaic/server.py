@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
-from collections import OrderedDict
 import hashlib
 from io import BytesIO
 import json
@@ -26,8 +25,8 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
-from .assignment import (AssignmentSettings, build_preview_data,
-                         build_preview_data_from_items, source_from_pool_item,
+from .assignment import (AssignmentSettings, build_preview_data_from_items,
+                         source_from_pool_item,
                          source_item_id)
 from .cli import (PROVISIONAL_RMSE_WARNING_THRESHOLD, _preview_warnings,
                   _rmse_warning_for, _small_preview)
@@ -850,9 +849,7 @@ class LocalAppBackend:
                "comparison_generation": session.comparison_generation,
                "sources": sources, "previews": {},
                "descriptor_cache": {},
-               "descriptor_cache_stats": {"hits": 0, "misses": 0, "entries": 0},
-               "source_cache": OrderedDict() if len(candidates) > 1 else None,
-               "source_cache_stats": {"hits": 0, "misses": 0, "entries": 0, "bytes": 0},
+               "descriptor_cache_stats": {"hits": 0, "misses": 0, "entries": 0, "bytes": 0},
                "cost_profile": {"source_load_seconds": 0.0, "cost_calculation_seconds": 0.0,
                                 "stable_assignment_seconds": 0.0},
                "pool_inventory": pool_inventory,
@@ -909,8 +906,6 @@ class LocalAppBackend:
                                                         assignment_settings, cancel_event=cancel,
                                                         descriptor_cache=job["descriptor_cache"],
                                                         descriptor_cache_stats=job["descriptor_cache_stats"],
-                                                        source_cache=job["source_cache"],
-                                                        source_cache_stats=job["source_cache_stats"],
                                                         cost_profile=job["cost_profile"])
                 job["previews"][target.source_id] = replace(preview, cost_calculation=None)
                 assignment = preview.assignment
@@ -934,8 +929,9 @@ class LocalAppBackend:
             complete = len(results) == len(candidates)
             descriptor_stats = job.get("descriptor_cache_stats", {})
             descriptor_stats["entries"] = len(job.get("descriptor_cache", {}))
-            source_stats = job.get("source_cache_stats", {})
-            source_stats["entries"] = len(job.get("source_cache") or {})
+            descriptor_stats["bytes"] = sum(
+                len(value) for value in job.get("descriptor_cache", {}).values()
+            )
             job["result"] = {
                 "status": "complete" if complete else "cancelled",
                 "candidate_count": len(candidates),
@@ -944,7 +940,6 @@ class LocalAppBackend:
                 "results": results,
                 "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
                 "descriptor_cache": descriptor_stats,
-                "source_cache": source_stats,
                 "cost_profile": dict(job.get("cost_profile", {})),
                 "rmse_warning_state": "provisional",
             }
@@ -961,7 +956,6 @@ class LocalAppBackend:
                 job["stage"] = "failed"
         finally:
             job.pop("descriptor_cache", None)
-            job.pop("source_cache", None)
             self.job_slots.release()
 
     def status(self, session: Session, job_id: str) -> dict:
