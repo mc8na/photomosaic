@@ -13,7 +13,8 @@ import photomosaic
 
 
 class T6RenderTests(unittest.TestCase):
-    def make_preview(self, width=12, height=8, blend=0.0, source_colors=((20, 40, 60), (180, 100, 40))):
+    def make_preview(self, width=12, height=8, blend=0.0, source_colors=((20, 40, 60), (180, 100, 40)),
+                     tile_fit_mode="fill"):
         target = np.empty((height, width, 3), dtype=np.uint8)
         target[:, :, 0] = 100
         target[:, :, 1] = 120
@@ -30,7 +31,7 @@ class T6RenderTests(unittest.TestCase):
             [(item.rgb.shape[1], item.rgb.shape[0]) for item in sources],
             width,
             height,
-            settings=photomosaic.LayoutSettings(tile_shape="square"),
+            settings=photomosaic.LayoutSettings(tile_shape="square", tile_fit_mode=tile_fit_mode),
         )
         preview = photomosaic.build_preview_data(
             layout,
@@ -65,6 +66,35 @@ class T6RenderTests(unittest.TestCase):
             self.assertEqual(result.width, 13)
             self.assertEqual(result.height, 9)
             self.assertGreater(result.png_bytes, 0)
+
+    def test_strip_height_and_compression_variants_preserve_exact_pixels(self):
+        for fit_mode in ("fill", "pad"):
+            for blend in (0.0, 0.25):
+                with self.subTest(fit_mode=fit_mode, blend=blend):
+                    preview, _, sources = self.make_preview(
+                        13, 9, blend=blend, tile_fit_mode=fit_mode,
+                        source_colors=((20, 40, 60), (180, 100, 40)),
+                    )
+                    with tempfile.TemporaryDirectory() as directory:
+                        baseline_path = Path(directory) / "baseline.png"
+                        photomosaic.render_print(
+                            preview, sources, baseline_path,
+                            settings=photomosaic.RenderSettings(strip_height=9,
+                                                               compression_level=6),
+                        )
+                        baseline = np.asarray(Image.open(baseline_path).convert("RGB"))
+                        for strip_height in (1, 3, 6):
+                            for compression_level in (0, 1, 9):
+                                destination = Path(directory) / f"render-{strip_height}-{compression_level}.png"
+                                photomosaic.render_print(
+                                    preview, sources, destination,
+                                    settings=photomosaic.RenderSettings(
+                                        strip_height=strip_height,
+                                        compression_level=compression_level,
+                                    ),
+                                )
+                                output = np.asarray(Image.open(destination).convert("RGB"))
+                                np.testing.assert_array_equal(output, baseline)
 
     def test_solid_tiles_match_preview_blending_with_declared_tolerance(self):
         preview, _, sources = self.make_preview(10, 8, blend=0.25)

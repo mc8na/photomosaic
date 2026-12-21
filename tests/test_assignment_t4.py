@@ -1,6 +1,8 @@
 import itertools
 import unittest
+from collections import OrderedDict
 from dataclasses import replace
+from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -69,6 +71,21 @@ class T4AssignmentTests(unittest.TestCase):
                                                        descriptor_cache=descriptor_cache)
                 self.assertGreater(len(descriptor_cache), 0)
 
+                source_cache = OrderedDict()
+                first_items = [Item(index, rgb.copy()) for index, rgb in enumerate(rgb_sources)]
+                first_cached = photomosaic.calculate_costs_from_items(
+                    layout, target, first_items, settings, source_cache=source_cache,
+                )
+                source_cache_stats = {}
+                cached_items = [Item(index, rgb.copy()) for index, rgb in enumerate(rgb_sources)]
+                second_cached = photomosaic.calculate_costs_from_items(
+                    layout, target, cached_items, settings, source_cache=source_cache,
+                    source_cache_stats=source_cache_stats,
+                )
+                np.testing.assert_array_equal(second_cached.costs, first_cached.costs)
+                np.testing.assert_array_equal(second_cached.crop_indices, first_cached.crop_indices)
+                self.assertEqual(source_cache_stats["hits"], len(rgb_sources))
+
     def test_perfect_solid_color_match_scores_one_hundred(self):
         target = np.full((8, 8, 3), (30, 120, 220), dtype=np.uint8)
         sources = [photomosaic.SourceImage(f"source-{index}", target.copy()) for index in range(4)]
@@ -116,6 +133,78 @@ class T4AssignmentTests(unittest.TestCase):
         self.assertLessEqual(result.relaxed_total_cost, result.total_cost + 1e-12)
         self.assertGreaterEqual(result.relaxed_relative_match_score,
                                 result.relative_match_score)
+
+    def test_random_rectangular_optima_match_brute_force_exactly(self):
+        rng = np.random.default_rng(20261220)
+        for case in range(20):
+            row_count = int(rng.integers(1, 5))
+            column_count = int(rng.integers(row_count, 7))
+            if case % 2:
+                costs = rng.integers(0, 5, (row_count, column_count)).astype(np.float64)
+            else:
+                costs = rng.random((row_count, column_count), dtype=np.float64)
+            source_ids = tuple(f"source-{index:02d}" for index in rng.permutation(column_count))
+            selected = photomosaic.assignment._stable_assignment(costs, source_ids)
+            optimum = min(
+                (sum((Fraction.from_float(float(costs[row, column]))
+                      for row, column in enumerate(columns)), Fraction()),
+                 tuple(source_ids[column] for column in columns))
+                for columns in itertools.permutations(range(column_count), row_count)
+            )
+            actual = (
+                sum((Fraction.from_float(float(costs[row, column]))
+                     for row, column in enumerate(selected)), Fraction()),
+                tuple(source_ids[column] for column in selected),
+            )
+            self.assertEqual(actual, optimum)
+
+    def test_lazy_cache_differential_across_fit_blend_and_chunk_settings(self):
+        rng = np.random.default_rng(12062026)
+        target = rng.integers(0, 256, (6, 8, 3), dtype=np.uint8)
+        pixels = [rng.integers(0, 256, (5 + index, 7 + index, 3), dtype=np.uint8)
+                  for index in range(3)]
+
+        class Item:
+            def __init__(self, index, rgb):
+                self.record = SimpleNamespace(success=True, rgb_srgb=rgb,
+                                              path=f"/tmp/differential-{index}.jpg")
+                self.content_hash = f"differential-hash-{index}"
+                self.included = True
+
+            def release_full_resolution(self):
+                self.record.rgb_srgb = None
+
+        for fit_mode in ("fill", "pad"):
+            layout = photomosaic.build_layout(
+                target, [(rgb.shape[1], rgb.shape[0]) for rgb in pixels], 8, 8,
+                photomosaic.LayoutSettings(tile_shape="square", tile_fit_mode=fit_mode,
+                                           cell_limit=1),
+            )
+            for blend in (0.0, 0.25, 0.5):
+                for chunk_size in (1, 3, 32, photomosaic.DEFAULT_DESCRIPTOR_CHUNK_PIXELS):
+                    settings = photomosaic.AssignmentSettings(
+                        blend_strength=blend, descriptor_chunk_pixels=chunk_size,
+                    )
+                    ordered = sorted(
+                        [Item(index, rgb.copy()) for index, rgb in enumerate(pixels)],
+                        key=photomosaic.source_item_id,
+                    )
+                    source_images = [photomosaic.SourceImage(
+                        photomosaic.source_item_id(item), item.record.rgb_srgb,
+                    ) for item in ordered]
+                    canonical = photomosaic.calculate_costs(layout, target, source_images, settings)
+                    source_cache = OrderedDict()
+                    descriptor_cache = {}
+                    items = [Item(index, rgb.copy()) for index, rgb in enumerate(pixels)]
+                    cached = photomosaic.calculate_costs_from_items(
+                        layout, target, items, settings,
+                        source_cache=source_cache, descriptor_cache=descriptor_cache,
+                    )
+                    np.testing.assert_array_equal(cached.costs, canonical.costs)
+                    np.testing.assert_array_equal(cached.crop_indices, canonical.crop_indices)
+                    np.testing.assert_array_equal(cached.target_descriptors,
+                                                  canonical.target_descriptors)
+                    self.assertEqual(cached.source_ids, canonical.source_ids)
 
     def test_crop_and_assignment_ties_are_stable(self):
         target = np.full((8, 8, 3), 90, dtype=np.uint8)

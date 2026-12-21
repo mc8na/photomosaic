@@ -1,4 +1,6 @@
+import hashlib
 import os
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 import photomosaic
+import photomosaic.pool as pool_module
 
 
 class T2PoolAndCacheTests(unittest.TestCase):
@@ -30,7 +33,9 @@ class T2PoolAndCacheTests(unittest.TestCase):
 
         excluded = photomosaic.ImagePool()
         try:
-            items = excluded.import_files([first, second])
+            with patch("photomosaic.pool.decode_image", wraps=photomosaic.decode_image) as decode:
+                items = excluded.import_files([first, second])
+            decode.assert_called_once()
             self.assertEqual(len(excluded.duplicate_groups), 1)
             self.assertTrue(items[0].duplicate is False)
             self.assertTrue(items[1].duplicate)
@@ -107,6 +112,102 @@ class T2PoolAndCacheTests(unittest.TestCase):
         finally:
             pool.cache.cleanup()
 
+    def test_jpeg_and_mpo_import_keep_first_frame_and_cache_metadata(self):
+        jpeg = self.root / "ordinary.jpg"
+        Image.new("RGB", (12, 8), (20, 120, 220)).save(jpeg, format="JPEG")
+        mpo = self.root / "stereo-cache.mpo"
+        Image.new("RGB", (8, 6), (240, 10, 10)).save(
+            mpo, format="MPO", save_all=True,
+            append_images=[Image.new("RGB", (8, 6), (10, 10, 240))],
+        )
+        cache = photomosaic.PrivateAnalysisCache(storage_limit=1024 * 1024)
+        settings = photomosaic.NormalizationSettings()
+        first = photomosaic.ImagePool(cache=cache, settings=settings)
+        second = photomosaic.ImagePool(cache=cache, settings=settings)
+        try:
+            first_items = first.import_files([jpeg, mpo])
+            with patch("photomosaic.pool.decode_image") as decode:
+                second_items = second.import_files([jpeg, mpo])
+            decode.assert_not_called()
+            self.assertTrue(all(item.record.success for item in first_items + second_items))
+            self.assertEqual(second_items[0].record.format, "jpeg")
+            self.assertEqual(second_items[1].record.format, "mpo")
+            self.assertEqual(second_items[1].record.metadata.frame_count, 2)
+            self.assertEqual([item.thumbnail.tolist() for item in first_items],
+                             [item.thumbnail.tolist() for item in second_items])
+        finally:
+            cache.cleanup()
+
+    def test_source_change_during_hash_probe_or_decode_is_rejected(self):
+        real_sha256 = hashlib.sha256
+
+        def mutate(source):
+            state = source.stat()
+            os.utime(source, ns=(state.st_atime_ns, state.st_mtime_ns + 1_000_000_000))
+
+        for stage in ("hash", "probe", "decode"):
+            with self.subTest(stage=stage):
+                source = self.save_image(f"changed-{stage}.png")
+                pool = photomosaic.ImagePool()
+                try:
+                    if stage == "hash":
+                        class MutatingDigest:
+                            def __init__(self):
+                                self.digest = real_sha256()
+                                self.changed = False
+
+                            def update(self, value):
+                                self.digest.update(value)
+                                if not self.changed:
+                                    self.changed = True
+                                    mutate(source)
+
+                            def hexdigest(self):
+                                return self.digest.hexdigest()
+
+                        context = patch("photomosaic.pool.hashlib.sha256", side_effect=MutatingDigest)
+                    elif stage == "probe":
+                        original = pool_module.probe_image
+
+                        def changing_probe(*args, **kwargs):
+                            mutate(source)
+                            return original(*args, **kwargs)
+
+                        context = patch("photomosaic.pool.probe_image", side_effect=changing_probe)
+                    else:
+                        original = pool_module.decode_image
+
+                        def changing_decode(*args, **kwargs):
+                            mutate(source)
+                            return original(*args, **kwargs)
+
+                        context = patch("photomosaic.pool.decode_image", side_effect=changing_decode)
+                    with context:
+                        item = pool.import_files([source])[0]
+                    self.assertFalse(item.record.success)
+                    self.assertEqual(item.record.error.code, "corrupt_input")
+                finally:
+                    pool.cache.cleanup()
+
+    def test_import_cancellation_stops_before_next_source(self):
+        first = self.save_image("cancel-first.png")
+        second = self.save_image("cancel-second.png")
+        cancellation = threading.Event()
+        progress = []
+        pool = photomosaic.ImagePool()
+        try:
+            def on_progress(update):
+                progress.append(update)
+                if update.get("stage") == "importing" and update.get("completed") == 1:
+                    cancellation.set()
+
+            items = pool.import_files([first, second], cancel_event=cancellation,
+                                      progress_callback=on_progress)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(progress[-1]["stage"], "cancelled")
+        finally:
+            pool.cache.cleanup()
+
     def test_private_permissions_and_cleanup(self):
         cache = photomosaic.PrivateAnalysisCache(session_dir=self.root / "private")
         source = self.save_image("private-image.png")
@@ -180,6 +281,29 @@ class T2PoolAndCacheTests(unittest.TestCase):
                 items = pool.import_files([source])
             decode.assert_not_called()
             self.assertEqual(items[0].record.error.code, "analysis_resource_limit")
+        finally:
+            pool.cache.cleanup()
+
+    def test_import_probes_snapshot_only_once_before_decode(self):
+        source = self.save_image("single-probe.png")
+        pool = photomosaic.ImagePool()
+        try:
+            with patch("photomosaic.pool.probe_image", wraps=photomosaic.probe_image) as probe:
+                items = pool.import_files([source])
+            self.assertTrue(items[0].record.success, items[0].record.error)
+            probe.assert_called_once()
+        finally:
+            pool.cache.cleanup()
+
+    def test_source_reload_reuses_import_probe_metadata(self):
+        source = self.save_image("reload-probe.png", color=(25, 100, 210))
+        pool = photomosaic.ImagePool()
+        try:
+            item = pool.import_files([source])[0]
+            with patch("photomosaic.images.probe_image") as probe:
+                rgb = item.load_full_resolution()
+            probe.assert_not_called()
+            np.testing.assert_array_equal(rgb[0, 0], np.array((25, 100, 210), dtype=np.uint8))
         finally:
             pool.cache.cleanup()
 

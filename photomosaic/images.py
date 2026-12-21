@@ -307,6 +307,7 @@ def decode_image(
     *,
     decoded_pixel_limit: int = DEFAULT_DECODED_PIXEL_LIMIT,
     approved_color_fallback: bool = False,
+    probe_record: ImageRecord | None = None,
 ) -> ImageRecord:
     """Decode the first frame and return an RGB/sRGB-normalized image record.
 
@@ -315,7 +316,8 @@ def decode_image(
     true, in which case the record discloses the exact fallback in its policy.
     """
     source = Path(path)
-    probe = probe_image(source, decoded_pixel_limit)
+    probe = (probe_record if probe_record is not None
+             else probe_image(source, decoded_pixel_limit))
     if not probe.success:
         return probe
 

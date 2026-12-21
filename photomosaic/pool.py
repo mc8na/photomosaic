@@ -17,7 +17,9 @@ from PIL import Image
 from .images import (
     DEFAULT_DECODED_PIXEL_LIMIT,
     ImageError,
+    ImageMetadata,
     ImageRecord,
+    NormalizationPolicy,
     decode_image,
     probe_image,
 )
@@ -125,8 +127,16 @@ class PoolItem:
             if current != self.snapshot:
                 raise ImageError("corrupt_input", f"Source changed after import: {source}")
             settings = self.normalization or NormalizationSettings()
+            probe_record = ImageRecord(
+                path=copy.name,
+                success=True,
+                format=self.record.format,
+                size=(self.record.metadata.original_size or self.record.size),
+                metadata=self.record.metadata,
+            )
             record = decode_image(copy.name, decoded_pixel_limit=settings.decoded_pixel_limit,
-                                  approved_color_fallback=settings.approved_color_fallback)
+                                  approved_color_fallback=settings.approved_color_fallback,
+                                  probe_record=probe_record)
         if not record.success:
             raise record.error or ImageError("corrupt_input", f"Could not reload source: {source}")
         if record.rgb_srgb is None:
@@ -279,7 +289,10 @@ class PrivateAnalysisCache:
                 expected_record.pop("path", None)
                 if (cached_record != expected_record
                         or metadata.get("cache_key") != key
-                        or thumbnail.shape != _thumbnail(record.rgb_srgb, settings.thumbnail_size).shape):
+                        or thumbnail.shape != _thumbnail_shape(
+                            (record.rgb_srgb.shape[1], record.rgb_srgb.shape[0]),
+                            settings.thumbnail_size,
+                        )):
                     raise ValueError("cached record is stale")
                 return thumbnail, record, key
             except (OSError, ValueError, MemoryError, json.JSONDecodeError):
@@ -312,6 +325,36 @@ class PrivateAnalysisCache:
         except (OSError, ValueError, MemoryError) as exc:
             self._remove_entry(entry)
             return None, record, "cache_error"
+
+    def get_cached(
+        self,
+        content_hash: str,
+        settings: NormalizationSettings,
+        path: str,
+    ) -> tuple[np.ndarray, ImageRecord, str] | None:
+        key = self.cache_key(content_hash, settings)
+        entry = self.entries_dir / key
+        thumbnail_path = entry / "thumbnail.png"
+        metadata_path = entry / "metadata.json"
+        if not thumbnail_path.is_file() or not metadata_path.is_file():
+            return None
+        try:
+            payload = json.loads(metadata_path.read_text("utf-8"))
+            record_data = payload.get("record")
+            if (payload.get("cache_key") != key
+                    or not isinstance(record_data, dict)
+                    or record_data.get("content_hash") != content_hash
+                    or record_data.get("success") is not True):
+                raise ValueError("cached metadata is stale")
+            record = _restore_record(record_data, path)
+            with Image.open(thumbnail_path) as image:
+                thumbnail = np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
+            if thumbnail.shape != _thumbnail_shape(record.size, settings.thumbnail_size):
+                raise ValueError("cached thumbnail dimensions are stale")
+            return thumbnail, record, key
+        except (OSError, ValueError, TypeError, KeyError, MemoryError, json.JSONDecodeError):
+            self._remove_entry(entry)
+            return None
 
     def invalidate(self, content_hash: str | None = None) -> int:
         if content_hash is None:
@@ -376,6 +419,33 @@ def _thumbnail(rgb: np.ndarray, size: int) -> np.ndarray:
         thumb_width = max(1, round(thumb_width * scale))
         thumb_height = max(1, round(thumb_height * scale))
     return np.asarray(Image.fromarray(rgb).resize((thumb_width, thumb_height), Image.Resampling.LANCZOS), dtype=np.uint8)
+
+
+def _thumbnail_shape(size: tuple[int, int] | None, bound: int) -> tuple[int, int, int]:
+    if size is None:
+        return (0, 0, 3)
+    width, height = size
+    scale = min(bound / width, bound / height)
+    thumb_width = max(1, round(width * scale))
+    thumb_height = max(1, round(height * scale))
+    return thumb_height, thumb_width, 3
+
+
+def _restore_record(data: dict, path: str) -> ImageRecord:
+    metadata_data = dict(data["metadata"])
+    original_size = metadata_data.get("original_size")
+    if original_size is not None:
+        metadata_data["original_size"] = tuple(original_size)
+    metadata = ImageMetadata(**metadata_data)
+    size = data.get("size")
+    if size is not None:
+        size = tuple(size)
+    policy_data = data.get("policy")
+    policy = NormalizationPolicy(**policy_data) if policy_data is not None else None
+    error_data = data.get("error")
+    error = ImageError(error_data["code"], error_data["message"]) if error_data else None
+    return ImageRecord(path=path, success=True, format=data.get("format"), size=size,
+                       metadata=metadata, policy=policy, error=error)
 
 
 def _serializable_record(record: ImageRecord, content_hash: str | None = None) -> dict:
@@ -501,6 +571,8 @@ class ImagePool:
                 imported.append(item)
                 continue
 
+            cached_thumbnail = None
+            cache_reused = False
             try:
                 if not source.is_file():
                     record = probe_image(source, decoded_pixel_limit=self.settings.decoded_pixel_limit)
@@ -531,34 +603,46 @@ class ImagePool:
                                 digest = None
                             else:
                                 digest = digest_engine.hexdigest()
-                                record = probe_image(copy.name, decoded_pixel_limit=self.settings.decoded_pixel_limit)
+                                cached = self.cache.get_cached(digest, self.settings, str(source))
+                                if cached is not None:
+                                    cached_thumbnail, record, _ = cached
+                                    cache_reused = True
+                                else:
+                                    record = probe_image(copy.name, decoded_pixel_limit=self.settings.decoded_pixel_limit)
+                                    if record.success:
+                                        analysis_pixels = record.size[0] * record.size[1] if record.size else 0
+                                        if (analysis_pixels > self.limits.analysis_resource_pixels
+                                                or self._analysis_resource_pixels_used + analysis_pixels > self.limits.analysis_resource_pixels):
+                                            record.success = False
+                                            record.error = ImageError("analysis_resource_limit", f"Analysis-resource limit of {self.limits.analysis_resource_pixels} pixels reached")
+                                        else:
+                                            record = decode_image(copy.name, decoded_pixel_limit=self.settings.decoded_pixel_limit,
+                                                                  approved_color_fallback=self.settings.approved_color_fallback,
+                                                                  probe_record=record)
+                                    record.path = str(source)
+                                    if record.error:
+                                        record.error = ImageError(
+                                            record.error.code,
+                                            record.error.message.replace(copy.name, str(source)),
+                                        )
                                 if record.success:
-                                    analysis_pixels = record.size[0] * record.size[1] if record.size else 0
-                                    if (analysis_pixels > self.limits.analysis_resource_pixels
-                                            or self._analysis_resource_pixels_used + analysis_pixels > self.limits.analysis_resource_pixels):
-                                        record.success = False
-                                        record.error = ImageError("analysis_resource_limit", f"Analysis-resource limit of {self.limits.analysis_resource_pixels} pixels reached")
-                                    else:
-                                        record = decode_image(copy.name, decoded_pixel_limit=self.settings.decoded_pixel_limit,
-                                                              approved_color_fallback=self.settings.approved_color_fallback)
-                                        if record.success:
-                                            record.path = str(source)
-                                            final_state = source.stat()
-                                            final_key = (final_state.st_dev, final_state.st_ino,
-                                                         final_state.st_size, final_state.st_mtime_ns)
-                                            if final_key != before_key:
-                                                record = ImageRecord(path=str(source), success=False,
-                                                                     error=ImageError("corrupt_input", "Source changed while it was being imported"))
-                                                digest = None
-                                record.path = str(source)
-                                if record.error:
-                                    record.error = ImageError(
-                                        record.error.code,
-                                        record.error.message.replace(copy.name, str(source)),
-                                    )
+                                    final_state = source.stat()
+                                    final_key = (final_state.st_dev, final_state.st_ino,
+                                                 final_state.st_size, final_state.st_mtime_ns)
+                                    if final_key != before_key:
+                                        record = ImageRecord(path=str(source), success=False,
+                                                             error=ImageError("corrupt_input", "Source changed while it was being imported"))
+                                        digest = None
             except (OSError, MemoryError) as exc:
                 record = ImageRecord(path=str(source), success=False, error=ImageError("memory_error" if isinstance(exc, MemoryError) else "corrupt_input", str(exc)))
                 digest = None
+
+            if record.success:
+                analysis_pixels = record.size[0] * record.size[1] if record.size else 0
+                if (analysis_pixels > self.limits.analysis_resource_pixels
+                        or self._analysis_resource_pixels_used + analysis_pixels > self.limits.analysis_resource_pixels):
+                    record.success = False
+                    record.error = ImageError("analysis_resource_limit", f"Analysis-resource limit of {self.limits.analysis_resource_pixels} pixels reached")
 
             snapshot = None
             if record.success and digest:
@@ -584,7 +668,10 @@ class ImagePool:
 
             if record.success and digest:
                 analysis_pixels = record.size[0] * record.size[1] if record.size else 0
-                thumbnail, _, cache_error = self.cache.get_or_create(record, digest, self.settings)
+                if cache_reused:
+                    thumbnail, cache_error = cached_thumbnail, None
+                else:
+                    thumbnail, _, cache_error = self.cache.get_or_create(record, digest, self.settings)
                 if cache_error == "session_storage_limit":
                     record.success = False
                     record.error = ImageError("session_storage_limit", f"Session storage limit of {self.cache.storage_limit} bytes reached")

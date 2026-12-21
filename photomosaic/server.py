@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
+from collections import OrderedDict
 import hashlib
 from io import BytesIO
 import json
@@ -392,6 +393,7 @@ class LocalAppBackend:
                            include_duplicates: bool) -> None:
         batch = session.root / "uploads" / ("photos-" + secrets.token_hex(12))
         keep = False
+        exported_bytes = 0
         try:
             output = self._photos_script(PHOTOS_ALBUM_ITEMS, album_id,
                                          cancellation=job["cancellation"])
@@ -432,15 +434,19 @@ class LocalAppBackend:
                     if result != "OK" or len(files) != 1:
                         reason = {"VIDEO": "Videos are not photographs", "UNKNOWN_SIZE": "Photos did not report the original file size", "TOO_LARGE": "Photo exceeds the 100 MB per-file limit"}.get(result, "Photos did not export one original photo")
                         raise BackendError(reason)
-                    if (files[0].stat().st_size > MAX_UPLOAD_BYTES
-                            or self._session_storage_bytes(session) > MAX_SESSION_BYTES):
+                    exported_size = files[0].stat().st_size
+                    if (exported_size > MAX_UPLOAD_BYTES
+                            or self._session_storage_bytes(session) + exported_size > MAX_SESSION_BYTES):
                         raise BackendError("Photo exceeds the private storage limit")
                     for extra in destination.iterdir():
                         if extra != files[0] and extra.is_file():
                             extra.unlink()
                     source = files[0].resolve()
+                    source_bytes = exported_size
                     session.upload_original_names[str(source)] = source.name
                     paths.append(source)
+                    session.uploaded_bytes += source_bytes
+                    exported_bytes += source_bytes
                 except (BackendError, OSError) as exc:
                     shutil.rmtree(destination, ignore_errors=True)
                     failures.append({"path": f"Photos item {index}", "display_name": f"Photos item {index}",
@@ -459,6 +465,7 @@ class LocalAppBackend:
         finally:
             if not keep:
                 shutil.rmtree(batch, ignore_errors=True)
+                session.uploaded_bytes = max(0, session.uploaded_bytes - exported_bytes)
                 for name in list(session.upload_original_names):
                     if Path(name).is_relative_to(batch.resolve(strict=False)):
                         session.upload_original_names.pop(name, None)
@@ -597,14 +604,7 @@ class LocalAppBackend:
 
     @staticmethod
     def _session_storage_bytes(session: Session) -> int:
-        total = 0
-        for item in session.root.rglob("*"):
-            if item.is_file():
-                try:
-                    total += item.stat().st_size
-                except OSError:
-                    pass
-        return total
+        return session.cache.session_bytes + session.uploaded_bytes
 
     def import_pool(self, session: Session, payload: dict) -> dict:
         with session.lock:
@@ -833,6 +833,8 @@ class LocalAppBackend:
                "sources": sources, "previews": {},
                "descriptor_cache": {},
                "descriptor_cache_stats": {"hits": 0, "misses": 0, "entries": 0},
+               "source_cache": OrderedDict() if len(candidates) > 1 else None,
+               "source_cache_stats": {"hits": 0, "misses": 0, "entries": 0, "bytes": 0},
                "pool_inventory": pool_inventory,
                "settings": {"width": width, "height": height, "tile_shape": tile_shape,
                             "blend": float(blend), "cell_limit": cell_limit,
@@ -886,7 +888,10 @@ class LocalAppBackend:
                 preview = build_preview_data_from_items(layout, target.source_id, target.rgb, sources,
                                                         assignment_settings, cancel_event=cancel,
                                                         descriptor_cache=job["descriptor_cache"],
-                                                        descriptor_cache_stats=job["descriptor_cache_stats"])
+                                                        descriptor_cache_stats=job["descriptor_cache_stats"],
+                                                        source_cache=job["source_cache"],
+                                                        source_cache_stats=job["source_cache_stats"],
+                                                        )
                 job["previews"][target.source_id] = replace(preview, cost_calculation=None)
                 assignment = preview.assignment
                 results.append({
@@ -932,6 +937,7 @@ class LocalAppBackend:
                 job["stage"] = "failed"
         finally:
             job.pop("descriptor_cache", None)
+            job.pop("source_cache", None)
             self.job_slots.release()
 
     def status(self, session: Session, job_id: str) -> dict:
@@ -1182,7 +1188,7 @@ class LocalAppBackend:
                     job["stage"] = "failed"
                     job["error"] = {"type": "SubprocessError", "message": "Render worker returned no result"}
                 elif worker_result["ok"]:
-                    job["result"] = worker_result["result"]
+                    job["result"] = dict(worker_result["result"])
                     job["status"] = "complete"
                     job["stage"] = "complete"
                     job["completed"] = job["total"]
@@ -1258,7 +1264,8 @@ def _render_worker(preview, inventory, destination, session_root, dpi,
             queue.put({"kind": "progress", "progress": update})
         result = render_print(preview, inventory, destination, dpi=dpi,
                               replace=False, session_temp_dir=session_root,
-                              cancel_event=cancellation, progress_callback=progress)
+                              cancel_event=cancellation,
+                              progress_callback=progress)
         queue.put({"kind": "result", "ok": True, "result": asdict(result)})
     except Exception as exc:
         queue.put({"kind": "result", "ok": False,

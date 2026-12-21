@@ -15,6 +15,7 @@ Python/allocator overhead, and unbounded third-party native allocations.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
@@ -273,12 +274,15 @@ def _cover_resize_for_cell(rgb: np.ndarray, width: int, height: int,
 def _actual_crop_descriptor(source: np.ndarray, crop: Crop, cell: CropBounds,
                             target_mean: np.ndarray | None, strength: float,
                             chunk_pixels: int, tile_fit_mode: str = "fill",
-                            nominal_aspect: float | None = None) -> np.ndarray:
+                            nominal_aspect: float | None = None,
+                            prepared_source: np.ndarray | None = None) -> np.ndarray:
     if nominal_aspect is None:
         nominal_aspect = crop.nominal_aspect
-    prepared = (pad_tile_rgb(source, nominal_aspect)
-                if tile_fit_mode == "pad"
-                else rotate_tile_for_shape(source, nominal_aspect))
+    prepared = prepared_source
+    if prepared is None:
+        prepared = (pad_tile_rgb(source, nominal_aspect)
+                    if tile_fit_mode == "pad"
+                    else rotate_tile_for_shape(source, nominal_aspect))
     cropped = np.ascontiguousarray(prepared[crop.bounds.y0:crop.bounds.y1,
                                              crop.bounds.x0:crop.bounds.x1])
     rendered = _cover_resize_for_cell(cropped, cell.width, cell.height, tile_fit_mode)
@@ -577,7 +581,10 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                               progress_callback: object | None = None,
                               descriptor_cache: dict | None = None,
                               descriptor_cache_limit: int = 262144,
-                              descriptor_cache_stats: dict | None = None) -> CostCalculation:
+                              descriptor_cache_stats: dict | None = None,
+                              source_cache: OrderedDict | None = None,
+                              source_cache_limit_bytes: int = 512 * 1024 * 1024,
+                              source_cache_stats: dict | None = None) -> CostCalculation:
     """Build exact costs without retaining every pool item's full RGB array."""
     if settings is None:
         settings = AssignmentSettings()
@@ -639,10 +646,50 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
         if cancelled():
             raise LayoutError("Cost construction cancelled")
         try:
-            rgb = source_from_pool_item(item).rgb
-            prepared = (pad_tile_rgb(rgb, layout.grid.nominal_aspect)
-                        if layout.tile_fit_mode == "pad"
-                        else rotate_tile_for_shape(rgb, layout.grid.nominal_aspect))
+            record = getattr(item, "record", item)
+            metadata = getattr(record, "metadata", None)
+            normalization = getattr(item, "normalization", None)
+            normalization_key = tuple(sorted(vars(normalization).items())) if normalization is not None else None
+            source_cache_key = (
+                DESCRIPTOR_CACHE_VERSION, COST_VERSION, ids[source_index],
+                getattr(item, "content_hash", None), normalization_key,
+                getattr(metadata, "exif_orientation", None),
+                getattr(metadata, "original_size", None), getattr(record, "size", None),
+                layout.tile_fit_mode, float(layout.grid.nominal_aspect).hex(),
+            )
+            cached_representation = source_cache.get(source_cache_key) if source_cache is not None else None
+            if cached_representation is not None:
+                rgb, prepared = cached_representation
+                verify_source = getattr(item, "verify", None)
+                if callable(verify_source):
+                    try:
+                        verify_source()
+                    except Exception as exc:
+                        raise LayoutError(str(exc)) from exc
+                source_cache.move_to_end(source_cache_key)
+                if source_cache_stats is not None:
+                    source_cache_stats["hits"] = source_cache_stats.get("hits", 0) + 1
+            else:
+                rgb = source_from_pool_item(item).rgb
+                prepared = (pad_tile_rgb(rgb, layout.grid.nominal_aspect)
+                            if layout.tile_fit_mode == "pad"
+                            else rotate_tile_for_shape(rgb, layout.grid.nominal_aspect))
+                representation_bytes = int(rgb.nbytes + prepared.nbytes)
+                if source_cache is not None and representation_bytes <= source_cache_limit_bytes:
+                    cached_bytes = source_cache_stats.get("bytes", 0) if source_cache_stats is not None else sum(
+                        int(cached_rgb.nbytes + cached_prepared.nbytes)
+                        for cached_rgb, cached_prepared in source_cache.values()
+                    )
+                    while source_cache and cached_bytes + representation_bytes > source_cache_limit_bytes:
+                        _, (evicted_rgb, evicted_prepared) = source_cache.popitem(last=False)
+                        cached_bytes -= int(evicted_rgb.nbytes + evicted_prepared.nbytes)
+                    prepared.setflags(write=False)
+                    source_cache[source_cache_key] = (rgb, prepared)
+                    cached_bytes += representation_bytes
+                    if source_cache_stats is not None:
+                        source_cache_stats["bytes"] = cached_bytes
+                if source_cache_stats is not None:
+                    source_cache_stats["misses"] = source_cache_stats.get("misses", 0) + 1
             options = tuple(
                 (Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
                       prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect, position)
@@ -667,7 +714,12 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                         descriptor_key = (
                             DESCRIPTOR_CACHE_VERSION, COST_VERSION,
                             ids[source_index], getattr(ordered[source_index], "content_hash", None),
-                            crop_index, int(cell.width), int(cell.height),
+                            normalization_key,
+                            getattr(metadata, "exif_orientation", None),
+                            getattr(metadata, "original_size", None), tuple(int(value) for value in rgb.shape),
+                            crop_index, crop.position,
+                            crop.bounds.x0, crop.bounds.y0, crop.bounds.x1, crop.bounds.y1,
+                            int(cell.width), int(cell.height),
                             layout.tile_fit_mode, float(layout.grid.nominal_aspect).hex(),
                             strength.hex(), int(settings.descriptor_chunk_pixels), mean_key,
                         )
@@ -682,6 +734,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                             rgb, crop, cell, target_means[cell_index] if strength else None,
                             strength, settings.descriptor_chunk_pixels,
                             layout.tile_fit_mode, layout.grid.nominal_aspect,
+                            prepared_source=prepared,
                         )
                         if descriptor_cache is not None and len(descriptor_cache) < descriptor_cache_limit:
                             descriptor_cache[descriptor_key] = descriptor
@@ -709,13 +762,20 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                   progress_callback: object | None = None,
                                   descriptor_cache: dict | None = None,
                                   descriptor_cache_limit: int = 262144,
-                                  descriptor_cache_stats: dict | None = None) -> PreviewData:
+                                  descriptor_cache_stats: dict | None = None,
+                                  source_cache: OrderedDict | None = None,
+                                  source_cache_limit_bytes: int = 512 * 1024 * 1024,
+                                  source_cache_stats: dict | None = None) -> PreviewData:
     calculation = calculate_costs_from_items(layout, target, items, settings,
                                              cancel_event=cancel_event,
                                              progress_callback=progress_callback,
                                              descriptor_cache=descriptor_cache,
                                              descriptor_cache_limit=descriptor_cache_limit,
-                                             descriptor_cache_stats=descriptor_cache_stats)
+                                             descriptor_cache_stats=descriptor_cache_stats,
+                                             source_cache=source_cache,
+                                             source_cache_limit_bytes=source_cache_limit_bytes,
+                                             source_cache_stats=source_cache_stats,
+                                             )
     assignment = solve_assignment(layout, target_id, calculation,
                                   cancel_event=cancel_event)
     return PreviewData(target_id, layout, layout.target_crop, calculation.source_ids,
