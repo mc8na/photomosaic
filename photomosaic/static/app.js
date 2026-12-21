@@ -7,6 +7,8 @@ const state = {
   selectedFiles: [],
   selectedSource: null,
   importing: false,
+  previewBuilding: false,
+  poolDirty: false,
   uploadNames: new Map(),
   inventory: [],
   selectedCandidates: [],
@@ -105,6 +107,7 @@ function setDisabled(id, disabled, reason = "") {
 
 function selectPoolSource(source) {
   state.selectedSource = source;
+  if (source) state.poolDirty = true;
   const sources = {
     folder: "folderSource",
     photos: "photosSource",
@@ -122,22 +125,30 @@ function selectPoolSource(source) {
 
 function updateBuildPoolButton() {
   const connected = Boolean(state.session);
+  const busy = state.importing || state.comparisonRunning || state.previewBuilding || Boolean(state.renderJobId);
   const ready = state.selectedSource === "folder" ? Boolean(state.root)
     : state.selectedSource === "photos" ? Boolean(state.photosAlbum && byId("photosConsent").checked)
       : state.selectedSource === "files" ? state.selectedFiles.length > 0 : false;
   const tooManyFiles = state.selectedSource === "files" && state.selectedFiles.length > 1500;
-  const disabled = !connected || state.importing || !ready || tooManyFiles;
+  const disabled = !connected || busy || !ready || tooManyFiles;
   const reason = !connected ? "Start a private session to build a tile pool."
     : state.importing ? "Wait for the current pool build to finish."
-      : state.selectedSource === "photos" && state.photosAlbum && !byId("photosConsent").checked
-        ? "Allow temporary copies of album originals to continue."
-        : tooManyFiles ? "Choose no more than 1,500 files."
-          : "Choose a folder, Photos album, or photo files first.";
+      : state.comparisonRunning ? "Wait for the comparison to finish before rebuilding the pool."
+        : state.previewBuilding ? "Wait for the preview to finish before rebuilding the pool."
+          : state.renderJobId ? "Wait for the render to finish before rebuilding the pool."
+            : state.selectedSource === "photos" && state.photosAlbum && !byId("photosConsent").checked
+              ? "Allow temporary copies of album originals to continue."
+              : tooManyFiles ? "Choose no more than 1,500 files."
+                : "Choose a folder, Photos album, or photo files first.";
   setDisabled("buildPool", disabled, reason);
+  byId("buildPool").textContent = state.inventory.length
+    ? (state.poolDirty ? "Rebuild tile pool" : "Build tile pool")
+    : "Build tile pool";
 }
 
 function updatePoolControls() {
-  const blocked = !state.session || state.importing;
+  const blocked = !state.session || state.importing || state.comparisonRunning
+    || state.previewBuilding || Boolean(state.renderJobId);
   setDisabled("browseFolder", blocked, !state.session
     ? "Start a private session to choose a folder."
     : "Wait for the current pool build to finish.");
@@ -148,6 +159,7 @@ function updatePoolControls() {
     ? "Start a private session to choose or drop photos."
     : "Wait for the current pool build to finish.");
   byId("fileInput").disabled = blocked;
+  byId("includeDuplicates").disabled = blocked;
   updateBuildPoolButton();
 }
 
@@ -706,6 +718,7 @@ async function runImport(payload) {
   if (!job) return;
   state.inventory = job.result.inventory;
   state.selectedCandidates = [];
+  state.poolDirty = false;
   renderInventory();
   showNotice(`${job.result.usable_count} usable photographs imported; ${state.inventory.length - job.result.usable_count} file(s) need review.`, "success");
 }
@@ -768,6 +781,8 @@ async function uploadSelectedFiles(files) {
 
 async function buildPreview() {
   if (!state.comparisonJobId || !state.finalTargetId) return;
+  state.previewBuilding = true;
+  updatePoolControls();
   clearNotice();
   await discardPreview();
   const generation = state.generation;
@@ -801,6 +816,8 @@ async function buildPreview() {
     byId("previewProgress").hidden = true;
     showNotice(error.message, "error");
   } finally {
+    state.previewBuilding = false;
+    updatePoolControls();
     setDisabled("makePreview", !state.comparisonJobId || !state.finalTargetId,
       "Choose a final target after comparison.");
   }
@@ -865,6 +882,7 @@ async function startComparison() {
   }
   state.comparisonRunning = true;
   updateComparisonButton();
+  updatePoolControls();
   try {
     const generation = state.generation;
     clearComparison();
@@ -929,6 +947,7 @@ async function startComparison() {
     state.comparisonJobId = null;
     state.comparisonRunning = false;
     updateComparisonButton();
+    updatePoolControls();
   }
 }
 
@@ -949,6 +968,7 @@ async function renderPrint() {
       approve_grid_mismatch: byId("approveGrid").checked,
     });
     state.renderJobId = started.job_id;
+    updatePoolControls();
     const generation = state.generation;
     const job = await pollJob(started.job_id, "render", generation);
     if (!job) return;
@@ -963,6 +983,7 @@ async function renderPrint() {
     byId("renderResult").className = "render-result error";
     byId("renderResult").textContent = error.message;
   } finally {
+    updatePoolControls();
     updateRenderButton();
   }
 }
@@ -1062,7 +1083,10 @@ function bindEvents() {
       updatePoolControls();
     }
   });
-  byId("photosConsent").addEventListener("change", updateBuildPoolButton);
+  byId("photosConsent").addEventListener("change", () => {
+    state.poolDirty = true;
+    updateBuildPoolButton();
+  });
   byId("browseFolder").addEventListener("click", async () => {
     const session = state.session;
     if (!session) return;
@@ -1114,6 +1138,8 @@ function bindEvents() {
   });
   byId("buildPool").addEventListener("click", buildSelectedPool);
   byId("includeDuplicates").addEventListener("change", () => {
+    state.poolDirty = state.inventory.length > 0;
+    updateBuildPoolButton();
     if (state.inventory.length) showNotice("This setting applies to the next tile-pool build.");
   });
 

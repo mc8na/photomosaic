@@ -116,6 +116,7 @@ class Session:
         self.comparison_generation = 0
         self.import_cancellation = threading.Event()
         self.import_job: dict | None = None
+        self.preview_building = False
         self.lock = threading.RLock()
         self.closed = False
         self.closed_event = threading.Event()
@@ -180,6 +181,15 @@ class LocalAppBackend:
             "token": token,
             "session_root": str(root),
         }
+
+    def ensure_pool_mutation_allowed(self, session: Session) -> None:
+        if session.import_job is not None and session.import_job.get("status") == "running":
+            raise BackendError("A pool operation is already running")
+        if session.preview_building:
+            raise BackendError("A preview is being built")
+        running = [job for job in session.jobs.values() if job.get("status") == "running"]
+        if running:
+            raise BackendError("Wait for the current comparison or render operation to finish")
 
     def invalidate_comparisons(self, session: Session) -> dict:
         session.comparison_generation += 1
@@ -359,6 +369,7 @@ class LocalAppBackend:
         return result.stdout.removesuffix("\n")
 
     def import_photos_album(self, session: Session, payload: dict) -> dict:
+        self.ensure_pool_mutation_allowed(session)
         if sys.platform != "darwin":
             raise BackendError("Photos albums are available only on macOS")
         selected = session.photos_album
@@ -613,6 +624,7 @@ class LocalAppBackend:
             return self._start_import_pool(session, payload)
 
     def _start_import_pool(self, session: Session, payload: dict) -> dict:
+        self.ensure_pool_mutation_allowed(session)
         if session.import_job is not None and session.import_job.get("status") == "running":
             raise BackendError("A pool import is already running")
         paths_payload = payload.get("paths", [])
@@ -748,6 +760,10 @@ class LocalAppBackend:
             return False
 
     def create_comparison_job(self, session: Session, payload: dict) -> dict:
+        if session.import_job is not None and session.import_job.get("status") == "running":
+            raise BackendError("Wait for the pool import to finish")
+        if session.preview_building:
+            raise BackendError("A preview is being built")
         if session.pool is None:
             raise BackendError("Import a pool before comparison")
         candidates = payload.get("candidate_ids")
@@ -1088,6 +1104,8 @@ class LocalAppBackend:
         }
 
     def create_render_job(self, session: Session, payload: dict) -> dict:
+        if session.import_job is not None and session.import_job.get("status") == "running":
+            raise BackendError("Wait for the pool import to finish")
         preview_id = payload.get("preview_id")
         if preview_id not in session.results:
             raise BackendError("Preview is unknown or stale")
@@ -1446,7 +1464,11 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 self._json(202, self.backend.create_comparison_job(session, payload))
             elif path == "/api/preview":
                 payload = self._read_json()
-                self._json(200, self.backend.create_preview(session, payload))
+                session.preview_building = True
+                try:
+                    self._json(200, self.backend.create_preview(session, payload))
+                finally:
+                    session.preview_building = False
             elif path == "/api/render":
                 payload = self._read_json()
                 self._json(202, self.backend.create_render_job(session, payload))
