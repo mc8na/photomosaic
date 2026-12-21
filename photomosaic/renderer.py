@@ -458,8 +458,11 @@ def render_print(preview: PreviewData,
                              x_pixels_per_unit=pixels_per_meter,
                              y_pixels_per_unit=pixels_per_meter,
                              unit_is_meter=True, chunk_limit=PNG_CHUNK_LIMIT)
+        tile_cache: dict[tuple, np.ndarray] = {}
+        tile_cache_bytes = 0
         with staging.open("wb") as output:
             def rows():
+                nonlocal tile_cache_bytes
                 strip_count = math.ceil(height / settings.strip_height)
                 for strip_index, strip_y0 in enumerate(range(0, height, settings.strip_height), start=1):
                     if _is_cancelled(cancel_event):
@@ -479,23 +482,42 @@ def render_print(preview: PreviewData,
                         source = source_map.get(assignment.source_id)
                         if source is None:
                             raise RenderError(f"Missing source for assigned source ID {assignment.source_id}")
-                        prepared = (pad_tile_rgb(source, preview.layout.grid.nominal_aspect)
-                                    if preview.layout.tile_fit_mode == "pad"
-                                    else rotate_tile_for_shape(source, preview.layout.grid.nominal_aspect))
-                        crop_rgb = _rgb_crop(prepared, assignment.crop)
-                        if preview.blend_strength:
-                            crop_rgb = blend_rgb(crop_rgb,
-                                                 assignment.target_cell_mean_linear,
-                                                 preview.blend_strength,
-                                                 chunk_pixels=262_144)
-                        tile = _cover_resize(crop_rgb, cell.width, cell.height,
-                                             preview.layout.tile_fit_mode)
+                        crop = assignment.crop
+                        tile_key = (
+                            assignment.source_id,
+                            crop.position,
+                            crop.bounds.x0, crop.bounds.y0,
+                            crop.bounds.x1, crop.bounds.y1,
+                            cell.width, cell.height,
+                            preview.layout.tile_fit_mode,
+                            float(preview.layout.grid.nominal_aspect).hex(),
+                            float(preview.blend_strength).hex(),
+                            tuple(float(value).hex() for value in assignment.target_cell_mean_linear)
+                            if preview.blend_strength else None,
+                        )
+                        tile = tile_cache.get(tile_key)
+                        if tile is None:
+                            prepared = (pad_tile_rgb(source, preview.layout.grid.nominal_aspect)
+                                        if preview.layout.tile_fit_mode == "pad"
+                                        else rotate_tile_for_shape(source, preview.layout.grid.nominal_aspect))
+                            crop_rgb = _rgb_crop(prepared, assignment.crop)
+                            if preview.blend_strength:
+                                crop_rgb = blend_rgb(crop_rgb,
+                                                     assignment.target_cell_mean_linear,
+                                                     preview.blend_strength,
+                                                     chunk_pixels=262_144)
+                            tile = _cover_resize(crop_rgb, cell.width, cell.height,
+                                                 preview.layout.tile_fit_mode)
+                            tile_bytes = int(tile.nbytes)
+                            if tile_cache_bytes + tile_bytes <= settings.max_render_memory_bytes:
+                                tile_cache[tile_key] = tile
+                                tile_cache_bytes += tile_bytes
                         strip_x = x_overlap0
                         strip_y = y_overlap0 - strip_y0
                         strip[strip_y:strip_y + (y_overlap1 - y_overlap0),
                               strip_x:x_overlap1] = tile[y_overlap0-cell.y0:y_overlap1-cell.y0,
                                                          0:cell.width]
-                        del tile, crop_rgb
+                        del tile
                     for row in strip:
                         yield row.tobytes()
                     del strip

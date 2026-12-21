@@ -85,6 +85,7 @@ def main() -> int:
     parser.add_argument("--final", action="store_true")
     parser.add_argument("--import-only", action="store_true")
     parser.add_argument("--source-dir", type=Path)
+    parser.add_argument("--trial-type", choices=("cold", "warm"), default="cold")
     args = parser.parse_args()
 
     work = Path(tempfile.mkdtemp(prefix="photomosaic-benchmark-"))
@@ -101,8 +102,7 @@ def main() -> int:
 
     report = {
         "started_at_epoch": time.time(),
-        "trial_type": "cold_fresh_session",
-        "work_dir_private": str(work),
+        "trial_type": args.trial_type + "_fresh_session" if args.trial_type == "cold" else "warm_repeat_fresh_session",
         "machine": platform.platform(),
         "cpu": platform.processor(),
         "logical_cpus": os.cpu_count(),
@@ -110,7 +110,7 @@ def main() -> int:
         "numpy": np.__version__,
         "count_requested": args.count,
         "candidate_count_requested": args.candidate_count,
-        "dataset_format": "real JPEG files" if args.source_dir else "synthetic JPEG fixtures",
+        "dataset_format": "real JPEG/MPO files" if args.source_dir else "synthetic JPEG fixtures",
         "dataset_dimensions": "source-native" if args.source_dir else f"{args.width}x{args.height}",
         "dataset_bytes": sum(p.stat().st_size for p in paths),
         "stages": stages,
@@ -123,12 +123,15 @@ def main() -> int:
     _session_id, session = backend.get_session(token)
 
     with Timer("import", stages):
-        if args.source_dir:
-            backend.authorize_folder(session, str(args.source_dir.resolve()), recursive=True)
-        else:
-            backend.authorize_folder(session, str(dataset.resolve()), recursive=True)
-        import_job = backend.import_pool(session, {"paths": [str(p) for p in paths]})
-        import_status = wait_job(backend, session_id, token, "import", args.timeout)
+        try:
+            if args.source_dir:
+                backend.authorize_folder(session, str(args.source_dir.resolve()), recursive=True)
+            else:
+                backend.authorize_folder(session, str(dataset.resolve()), recursive=True)
+            import_job = backend.import_pool(session, {"paths": [str(p) for p in paths]})
+            import_status = wait_job(backend, session_id, token, "import", args.timeout)
+        except TimeoutError as exc:
+            import_status = {"status": "timeout", "error": {"type": "TimeoutError", "message": str(exc)}}
 
     report["import_status"] = {
         "status": import_status.get("status"),
@@ -168,6 +171,20 @@ def main() -> int:
     if len(usable) < args.candidate_count:
         raise RuntimeError("not enough eligible sources")
 
+    inventory = (import_status.get("result") or {}).get("inventory", [])
+    formats = sorted({item.get("format") for item in inventory if item.get("success") and item.get("format")})
+    dimensions = [item.get("size") for item in inventory
+                  if item.get("success") and isinstance(item.get("size"), list)
+                  and len(item.get("size")) == 2]
+    report["import_formats"] = formats
+    if dimensions:
+        widths = [int(size[0]) for size in dimensions]
+        heights = [int(size[1]) for size in dimensions]
+        report["source_dimensions"] = {
+            "min_width": min(widths), "max_width": max(widths),
+            "min_height": min(heights), "max_height": max(heights),
+        }
+
     candidates = [pool_item for pool_item in usable[:args.candidate_count]]
     candidate_ids = [__import__("photomosaic.assignment", fromlist=["source_item_id"]).source_item_id(item)
                      for item in candidates]
@@ -186,13 +203,26 @@ def main() -> int:
             "width": 1,
             "height": 1,
         })
-        compare_status = wait_job(backend, session_id, token, comparison["job_id"], args.timeout)
+        try:
+            compare_status = wait_job(backend, session_id, token, comparison["job_id"], args.timeout)
+        except TimeoutError as exc:
+            compare_status = {"status": "timeout", "error": {"type": "TimeoutError", "message": str(exc)}}
 
     report["compare_status"] = compare_status
     report["usable_count"] = len(usable)
 
     if compare_status["status"] == "complete" and compare_status.get("result"):
         report["grid_results"] = compare_status["result"]["results"]
+
+    if compare_status["status"] == "timeout":
+        report["end_to_end_seconds"] = time.perf_counter() - started
+        report["peak_rss_bytes"] = peak_rss_bytes()
+        report["disk"] = disk_usage(work)
+        report_path = work / "report.json"
+        report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        print(json.dumps(report, indent=2, default=str))
+        backend.cleanup()
+        return 2
 
     if args.final and compare_status["status"] == "complete":
         target_id = compare_status["result"]["results"][0]["target_id"]
@@ -214,10 +244,17 @@ def main() -> int:
                 "approved_preview_id": preview["preview_id"],
                 "approve_warnings": True,
             })
-            render_status = wait_job(backend, session_id, token, render["job_id"], args.timeout)
+            try:
+                render_status = wait_job(backend, session_id, token, render["job_id"], args.timeout)
+            except TimeoutError as exc:
+                render_status = {"status": "timeout", "error": {"type": "TimeoutError", "message": str(exc)}}
+        render_result = render_status.get("result")
+        private_safe_render_result = dict(render_result) if isinstance(render_result, dict) else render_result
+        if isinstance(private_safe_render_result, dict):
+            private_safe_render_result.pop("destination", None)
         report["render_status"] = {
             "status": render_status.get("status"),
-            "result": render_status.get("result"),
+            "result": private_safe_render_result,
             "error": render_status.get("error"),
         }
         if render_status["status"] == "complete" and destination.is_file():

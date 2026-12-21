@@ -832,6 +832,7 @@ class LocalAppBackend:
                "comparison_generation": session.comparison_generation,
                "sources": sources, "previews": {},
                "descriptor_cache": {},
+               "descriptor_cache_stats": {"hits": 0, "misses": 0, "entries": 0},
                "pool_inventory": pool_inventory,
                "settings": {"width": width, "height": height, "tile_shape": tile_shape,
                             "blend": float(blend), "cell_limit": cell_limit,
@@ -884,7 +885,8 @@ class LocalAppBackend:
                                       candidate_width, candidate_height, settings=layout_settings)
                 preview = build_preview_data_from_items(layout, target.source_id, target.rgb, sources,
                                                         assignment_settings, cancel_event=cancel,
-                                                        descriptor_cache=job["descriptor_cache"])
+                                                        descriptor_cache=job["descriptor_cache"],
+                                                        descriptor_cache_stats=job["descriptor_cache_stats"])
                 job["previews"][target.source_id] = replace(preview, cost_calculation=None)
                 assignment = preview.assignment
                 results.append({
@@ -905,6 +907,8 @@ class LocalAppBackend:
                 session.pool.release_full_resolution()
             results.sort(key=lambda value: (value["mean_assignment_error"], value["target_id"]))
             complete = len(results) == len(candidates)
+            descriptor_stats = job.get("descriptor_cache_stats", {})
+            descriptor_stats["entries"] = len(job.get("descriptor_cache", {}))
             job["result"] = {
                 "status": "complete" if complete else "cancelled",
                 "candidate_count": len(candidates),
@@ -912,6 +916,7 @@ class LocalAppBackend:
                 "pool_source_ids": [source_item_id(item) for item in sources],
                 "results": results,
                 "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
+                "descriptor_cache": descriptor_stats,
                 "rmse_warning_state": "provisional",
             }
             job["status"] = "cancelled" if cancel.is_set() else "complete"

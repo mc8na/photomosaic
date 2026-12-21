@@ -46,6 +46,7 @@ from .layout import (
 
 COST_VERSION = 2
 SCORE_VERSION = 1
+DESCRIPTOR_CACHE_VERSION = 1
 DEFAULT_COST_MATRIX_LIMIT_BYTES = 512 * 1024 * 1024
 DEFAULT_DESCRIPTOR_CHUNK_PIXELS = 262_144
 _CROP_TIE_ORDER = ("center", "start", "end")
@@ -296,17 +297,17 @@ def _descriptor_for_bounds(source: np.ndarray, bounds: CropBounds,
         for column, (x0, x1) in enumerate(x_bins):
             total = np.zeros(3, dtype=np.float64)
             pixel_count = (y1 - y0) * (x1 - x0)
-            for image_row in pixels[y0:y1]:
-                for offset in range(x0, x1, chunk_pixels):
-                    sample = image_row[offset:min(offset + chunk_pixels, x1)]
-                    linear = srgb_to_linear(sample.astype(np.float64) / 255.0)
-                    if strength:
-                        mixed = linear * (1.0 - strength) + target_mean * strength
-                        encoded = np.where(mixed <= 0.0031308, mixed * 12.92,
-                                           1.055 * np.power(mixed, 1.0 / 2.4) - 0.055)
-                        quantized = np.clip(np.rint(encoded * 255.0), 0, 255).astype(np.uint8)
-                        linear = srgb_to_linear(quantized.astype(np.float64) / 255.0)
-                    total += linear.sum(axis=0)
+            bin_pixels = pixels[y0:y1, x0:x1].reshape(-1, 3)
+            for offset in range(0, pixel_count, chunk_pixels):
+                sample = bin_pixels[offset:min(offset + chunk_pixels, pixel_count)]
+                linear = srgb_to_linear(sample.astype(np.float64) / 255.0)
+                if strength:
+                    mixed = linear * (1.0 - strength) + target_mean * strength
+                    encoded = np.where(mixed <= 0.0031308, mixed * 12.92,
+                                       1.055 * np.power(mixed, 1.0 / 2.4) - 0.055)
+                    quantized = np.clip(np.rint(encoded * 255.0), 0, 255).astype(np.uint8)
+                    linear = srgb_to_linear(quantized.astype(np.float64) / 255.0)
+                total += linear.sum(axis=0)
             mean = total / pixel_count
             result[row, column] = linear_srgb_to_lab(mean)
     return result
@@ -575,7 +576,8 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                               *, cancel_event: object | None = None,
                               progress_callback: object | None = None,
                               descriptor_cache: dict | None = None,
-                              descriptor_cache_limit: int = 262144) -> CostCalculation:
+                              descriptor_cache_limit: int = 262144,
+                              descriptor_cache_stats: dict | None = None) -> CostCalculation:
     """Build exact costs without retaining every pool item's full RGB array."""
     if settings is None:
         settings = AssignmentSettings()
@@ -663,11 +665,16 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                             float(value).hex() for value in target_means[cell_index]
                         )
                         descriptor_key = (
-                            ids[source_index], crop_index, int(cell.width), int(cell.height),
+                            DESCRIPTOR_CACHE_VERSION, COST_VERSION,
+                            ids[source_index], getattr(ordered[source_index], "content_hash", None),
+                            crop_index, int(cell.width), int(cell.height),
                             layout.tile_fit_mode, float(layout.grid.nominal_aspect).hex(),
                             strength.hex(), int(settings.descriptor_chunk_pixels), mean_key,
                         )
                         descriptor = descriptor_cache.get(descriptor_key)
+                        if descriptor_cache_stats is not None:
+                            descriptor_cache_stats["hits"] = descriptor_cache_stats.get("hits", 0) + (descriptor is not None)
+                            descriptor_cache_stats["misses"] = descriptor_cache_stats.get("misses", 0) + (descriptor is None)
                     else:
                         descriptor = None
                     if descriptor is None:
@@ -701,12 +708,14 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                   *, cancel_event: object | None = None,
                                   progress_callback: object | None = None,
                                   descriptor_cache: dict | None = None,
-                                  descriptor_cache_limit: int = 262144) -> PreviewData:
+                                  descriptor_cache_limit: int = 262144,
+                                  descriptor_cache_stats: dict | None = None) -> PreviewData:
     calculation = calculate_costs_from_items(layout, target, items, settings,
                                              cancel_event=cancel_event,
                                              progress_callback=progress_callback,
                                              descriptor_cache=descriptor_cache,
-                                             descriptor_cache_limit=descriptor_cache_limit)
+                                             descriptor_cache_limit=descriptor_cache_limit,
+                                             descriptor_cache_stats=descriptor_cache_stats)
     assignment = solve_assignment(layout, target_id, calculation,
                                   cancel_event=cancel_event)
     return PreviewData(target_id, layout, layout.target_crop, calculation.source_ids,

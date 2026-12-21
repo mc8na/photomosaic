@@ -201,7 +201,29 @@ class PrivateAnalysisCache:
         self.entries_dir = self.root / "analysis-cache"
         self.entries_dir.mkdir(parents=True, exist_ok=True)
         self._private_permissions(self.entries_dir)
+        self._session_bytes = self._measure_session_bytes()
         self._cleaned = False
+
+    def _measure_session_bytes(self) -> int:
+        if self._owns_root:
+            return sum(path.stat().st_size for path in self.root.rglob("*")
+                       if path.is_file())
+        session_root = self.root.parent
+        return sum(path.stat().st_size for path in session_root.rglob("*")
+                   if path.is_file())
+
+    def _entry_bytes(self, entry: Path) -> int:
+        return sum(path.stat().st_size for path in entry.rglob("*")
+                   if path.is_file())
+
+    @property
+    def session_bytes(self) -> int:
+        return self._session_bytes
+
+    def _remove_entry(self, entry: Path) -> None:
+        removed = self._entry_bytes(entry)
+        shutil.rmtree(entry, ignore_errors=True)
+        self._session_bytes = max(0, self._session_bytes - removed)
 
     @staticmethod
     def _private_permissions(path: Path) -> None:
@@ -261,7 +283,7 @@ class PrivateAnalysisCache:
                     raise ValueError("cached record is stale")
                 return thumbnail, record, key
             except (OSError, ValueError, MemoryError, json.JSONDecodeError):
-                shutil.rmtree(entry, ignore_errors=True)
+                self._remove_entry(entry)
 
         try:
             entry.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -273,17 +295,8 @@ class PrivateAnalysisCache:
                 {"cache_key": key, "record": _serializable_record(record, content_hash)},
                 sort_keys=True,
             ).encode("utf-8")
-            session_bytes = 0
-            if not self._owns_root:
-                session_root = self.root.parent
-                for path in session_root.rglob("*"):
-                    if path.is_file():
-                        try:
-                            session_bytes += path.stat().st_size
-                        except OSError:
-                            pass
-            if len(thumbnail_bytes) + len(metadata_bytes) + session_bytes > self.storage_limit:
-                shutil.rmtree(entry, ignore_errors=True)
+            if len(thumbnail_bytes) + len(metadata_bytes) + self._session_bytes > self.storage_limit:
+                self._remove_entry(entry)
                 return None, record, "session_storage_limit"
 
             thumbnail_tmp = entry / "thumbnail.png.tmp"
@@ -294,17 +307,21 @@ class PrivateAnalysisCache:
             os.chmod(metadata_tmp, 0o600)
             thumbnail_tmp.replace(thumbnail_path)
             metadata_tmp.replace(metadata_path)
+            self._session_bytes += len(thumbnail_bytes) + len(metadata_bytes)
             return thumbnail, record, key
         except (OSError, ValueError, MemoryError) as exc:
-            shutil.rmtree(entry, ignore_errors=True)
+            self._remove_entry(entry)
             return None, record, "cache_error"
 
     def invalidate(self, content_hash: str | None = None) -> int:
         if content_hash is None:
-            count = sum(1 for path in self.entries_dir.iterdir() if path.is_dir())
+            entries = [entry for entry in self.entries_dir.iterdir() if entry.is_dir()]
+            entries_bytes = sum(self._entry_bytes(entry) for entry in entries)
+            count = len(entries)
             shutil.rmtree(self.entries_dir, ignore_errors=True)
             self.entries_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(self.entries_dir, 0o700)
+            self._session_bytes = max(0, self._session_bytes - entries_bytes)
             return count
 
         removed = 0
@@ -316,7 +333,9 @@ class PrivateAnalysisCache:
                 metadata = json.loads(metadata_path.read_text("utf-8"))
                 record = metadata.get("record", {})
                 if record.get("content_hash") == content_hash:
+                    entry_bytes = self._entry_bytes(entry)
                     shutil.rmtree(entry, ignore_errors=True)
+                    self._session_bytes = max(0, self._session_bytes - entry_bytes)
                     removed += 1
             except (OSError, json.JSONDecodeError):
                 pass
@@ -328,6 +347,7 @@ class PrivateAnalysisCache:
     def cleanup(self) -> None:
         if not self._cleaned:
             shutil.rmtree(self.entries_dir, ignore_errors=True)
+            self._session_bytes = 0
             if self._owns_root:
                 shutil.rmtree(self.root, ignore_errors=True)
             self._cleaned = True
