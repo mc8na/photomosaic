@@ -742,7 +742,8 @@ class LocalAppBackend:
             session.pool = pool
             session.pool_generation += 1
             job["result"] = {"status": "complete", "usable_count": len(pool.usable),
-                              "inventory": inventory}
+                              "inventory": inventory,
+                              "profile": dict(pool.import_profile)}
             job["status"] = "complete"
             job["stage"] = "complete"
         except Exception as exc:
@@ -851,6 +852,8 @@ class LocalAppBackend:
                "descriptor_cache_stats": {"hits": 0, "misses": 0, "entries": 0},
                "source_cache": OrderedDict() if len(candidates) > 1 else None,
                "source_cache_stats": {"hits": 0, "misses": 0, "entries": 0, "bytes": 0},
+               "cost_profile": {"source_load_seconds": 0.0, "cost_calculation_seconds": 0.0,
+                                "stable_assignment_seconds": 0.0},
                "pool_inventory": pool_inventory,
                "settings": {"width": width, "height": height, "tile_shape": tile_shape,
                             "blend": float(blend), "cell_limit": cell_limit,
@@ -907,7 +910,7 @@ class LocalAppBackend:
                                                         descriptor_cache_stats=job["descriptor_cache_stats"],
                                                         source_cache=job["source_cache"],
                                                         source_cache_stats=job["source_cache_stats"],
-                                                        )
+                                                        cost_profile=job["cost_profile"])
                 job["previews"][target.source_id] = replace(preview, cost_calculation=None)
                 assignment = preview.assignment
                 results.append({
@@ -930,6 +933,8 @@ class LocalAppBackend:
             complete = len(results) == len(candidates)
             descriptor_stats = job.get("descriptor_cache_stats", {})
             descriptor_stats["entries"] = len(job.get("descriptor_cache", {}))
+            source_stats = job.get("source_cache_stats", {})
+            source_stats["entries"] = len(job.get("source_cache") or {})
             job["result"] = {
                 "status": "complete" if complete else "cancelled",
                 "candidate_count": len(candidates),
@@ -938,6 +943,8 @@ class LocalAppBackend:
                 "results": results,
                 "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
                 "descriptor_cache": descriptor_stats,
+                "source_cache": source_stats,
+                "cost_profile": dict(job.get("cost_profile", {})),
                 "rmse_warning_state": "provisional",
             }
             job["status"] = "cancelled" if cancel.is_set() else "complete"
@@ -1207,6 +1214,7 @@ class LocalAppBackend:
                     job["error"] = {"type": "SubprocessError", "message": "Render worker returned no result"}
                 elif worker_result["ok"]:
                     job["result"] = dict(worker_result["result"])
+                    job["result"]["profile"] = worker_result.get("profile", {})
                     job["status"] = "complete"
                     job["stage"] = "complete"
                     job["completed"] = job["total"]
@@ -1280,11 +1288,12 @@ def _render_worker(preview, inventory, destination, session_root, dpi,
     try:
         def progress(update):
             queue.put({"kind": "progress", "progress": update})
+        profile = {}
         result = render_print(preview, inventory, destination, dpi=dpi,
                               replace=False, session_temp_dir=session_root,
-                              cancel_event=cancellation,
+                              profile=profile, cancel_event=cancellation,
                               progress_callback=progress)
-        queue.put({"kind": "result", "ok": True, "result": asdict(result)})
+        queue.put({"kind": "result", "ok": True, "result": asdict(result), "profile": profile})
     except Exception as exc:
         queue.put({"kind": "result", "ok": False,
                    "error": {"type": type(exc).__name__, "message": str(exc)}})

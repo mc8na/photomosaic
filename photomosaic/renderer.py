@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import struct
 import tempfile
+import time
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
@@ -408,6 +409,7 @@ def render_print(preview: PreviewData,
                  replace: bool = False,
                  expected_destination: DestinationSnapshot | None = None,
                  session_temp_dir: os.PathLike[str] | str | None = None,
+                 profile: dict | None = None,
                  cancel_event: object | None = None,
                  progress_callback: object | None = None) -> RenderResult:
     preview = _require_preview(preview)
@@ -431,7 +433,16 @@ def render_print(preview: PreviewData,
     width, height = estimate.width, estimate.height
     source_items = tuple(sources)
     required_source_ids = {item.source_id for item in preview.cell_assignments}
+    profile_started = time.perf_counter()
+    source_load_started = time.perf_counter()
     source_map = _source_map(source_items, required_source_ids)
+    if profile is not None:
+        profile["source_load_seconds"] = time.perf_counter() - source_load_started
+        profile.setdefault("tile_prepare_seconds", 0.0)
+        profile.setdefault("strip_copy_seconds", 0.0)
+        profile.setdefault("png_write_seconds", 0.0)
+        profile["strip_height"] = settings.strip_height
+        profile["compression_level"] = settings.compression_level
     warnings = _warnings(preview, source_map)
 
     dest = Path(destination).expanduser()
@@ -497,6 +508,7 @@ def render_print(preview: PreviewData,
                         )
                         tile = tile_cache.get(tile_key)
                         if tile is None:
+                            tile_prepare_started = time.perf_counter()
                             prepared = (pad_tile_rgb(source, preview.layout.grid.nominal_aspect)
                                         if preview.layout.tile_fit_mode == "pad"
                                         else rotate_tile_for_shape(source, preview.layout.grid.nominal_aspect))
@@ -512,11 +524,16 @@ def render_print(preview: PreviewData,
                             if tile_cache_bytes + tile_bytes <= settings.max_render_memory_bytes:
                                 tile_cache[tile_key] = tile
                                 tile_cache_bytes += tile_bytes
+                            if profile is not None:
+                                profile["tile_prepare_seconds"] += time.perf_counter() - tile_prepare_started
                         strip_x = x_overlap0
                         strip_y = y_overlap0 - strip_y0
+                        strip_copy_started = time.perf_counter()
                         strip[strip_y:strip_y + (y_overlap1 - y_overlap0),
                               strip_x:x_overlap1] = tile[y_overlap0-cell.y0:y_overlap1-cell.y0,
                                                          0:cell.width]
+                        if profile is not None:
+                            profile["strip_copy_seconds"] += time.perf_counter() - strip_copy_started
                         del tile
                     for row in strip:
                         yield row.tobytes()
@@ -524,9 +541,12 @@ def render_print(preview: PreviewData,
                     if progress_callback is not None:
                         progress_callback({"completed": strip_index, "total": strip_count,
                                            "stage": "rendering"})
+            png_write_started = time.perf_counter()
             writer.write(output, rows())
             output.flush()
             os.fsync(output.fileno())
+            if profile is not None:
+                profile["png_write_seconds"] = time.perf_counter() - png_write_started
 
         _validate_temp_png(staging, width, height, settings.dpi)
 
@@ -546,9 +566,13 @@ def render_print(preview: PreviewData,
             _validate_temp_png(destination_temp, width, height, settings.dpi)
 
         png_bytes = destination_temp.stat().st_size
+        publish_started = time.perf_counter()
         publish_png(destination_temp, dest, replace=replace,
                     expected_destination=expected_destination,
                     source_paths=source_realpaths)
+        if profile is not None:
+            profile["publish_seconds"] = time.perf_counter() - publish_started
+            profile["total_profile_seconds"] = time.perf_counter() - profile_started
         return RenderResult(str(dest.resolve(strict=False)), width, height, settings.dpi,
                             pixels_per_meter, pixels_per_meter, int(png_bytes), warnings)
     except CancelledRenderError:

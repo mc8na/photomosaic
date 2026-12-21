@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +39,73 @@ def peak_rss_bytes() -> int:
 def disk_usage(path: Path) -> dict:
     usage = __import__("shutil").disk_usage(path)
     return {"total": usage.total, "used": usage.used, "free": usage.free}
+
+
+def temporary_bytes(path: Path) -> int:
+    total = 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def private_safe_error(error: dict | None, source_paths: list[Path]) -> dict | None:
+    if not isinstance(error, dict):
+        return None
+    safe = dict(error)
+    message = safe.get("message")
+    if isinstance(message, str):
+        for source in source_paths:
+            message = message.replace(str(source), "[source]")
+            message = message.replace(source.name, "[source]")
+        safe["message"] = message
+    return safe
+
+
+def profile_png_encoding(path: Path) -> dict:
+    with Image.open(path) as image:
+        sample_height = min(128, image.height)
+        sample = np.asarray(image.crop((0, 0, image.width, sample_height)).convert("RGB"))
+    measurements = []
+    for strip_height in (16, 32, 64, 128):
+        if strip_height > sample_height:
+            continue
+        for compression_level in (1, 3, 6, 9):
+            compressor = zlib.compressobj(compression_level)
+            compressed_bytes = 0
+            started = time.perf_counter()
+            for strip_start in range(0, sample_height, strip_height):
+                strip_end = min(strip_start + strip_height, sample_height)
+                payload = b"".join(
+                    b"\x00" + sample[row].tobytes()
+                    for row in range(strip_start, strip_end)
+                )
+                compressed_bytes += len(compressor.compress(payload))
+            compressed_bytes += len(compressor.flush())
+            measurements.append({
+                "strip_height": strip_height,
+                "compression_level": compression_level,
+                "seconds": time.perf_counter() - started,
+                "compressed_bytes": compressed_bytes,
+            })
+    baseline = next((item for item in measurements
+                     if item["strip_height"] == 64 and item["compression_level"] == 6), None)
+    eligible = [item for item in measurements
+                if baseline is not None
+                and item["compressed_bytes"] <= baseline["compressed_bytes"] * 1.10]
+    recommendation = min(eligible, key=lambda item: item["seconds"]) if eligible else baseline
+    return {
+        "profile_kind": "sampled_zlib_not_pillow_encoder",
+        "sample_rows": sample_height,
+        "measurements": measurements,
+        "fastest_within_10_percent_of_level_6_bytes": {
+            "strip_height": recommendation["strip_height"],
+            "compression_level": recommendation["compression_level"],
+        } if recommendation else None,
+    }
 
 
 def generate_dataset(root: Path, count: int, width: int, height: int) -> list[Path]:
@@ -101,6 +169,13 @@ def main() -> int:
             paths = generate_dataset(dataset, args.count, args.width, args.height)
 
     report = {
+        "benchmark_contract": {
+            "photo_count": args.count,
+            "candidate_count": args.candidate_count,
+            "purpose": "small-pool stage checkpoint",
+            "trial_type": args.trial_type,
+            "final_render_requested": bool(args.final),
+        },
         "started_at_epoch": time.time(),
         "trial_type": args.trial_type + "_fresh_session" if args.trial_type == "cold" else "warm_repeat_fresh_session",
         "machine": platform.platform(),
@@ -113,6 +188,7 @@ def main() -> int:
         "dataset_format": "real JPEG/MPO files" if args.source_dir else "synthetic JPEG fixtures",
         "dataset_dimensions": "source-native" if args.source_dir else f"{args.width}x{args.height}",
         "dataset_bytes": sum(p.stat().st_size for p in paths),
+        "temporary_disk_bytes": 0,
         "stages": stages,
     }
 
@@ -144,13 +220,16 @@ def main() -> int:
             - len([item for item in (import_status.get("result") or {}).get("inventory", [])
                    if item.get("success")]),
         ),
-        "error": import_status.get("error"),
+        "error": private_safe_error(import_status.get("error"), paths),
+        "profile": (import_status.get("result") or {}).get("profile", {}),
     }
     if import_status["status"] != "complete":
         report["end_to_end_seconds"] = time.perf_counter() - started
         report["peak_rss_bytes"] = peak_rss_bytes()
         report["disk"] = disk_usage(work)
         report_path = work / "report.json"
+        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        report["temporary_disk_bytes"] = temporary_bytes(work)
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report, indent=2))
         return 2
@@ -161,6 +240,8 @@ def main() -> int:
         report["peak_rss_bytes"] = peak_rss_bytes()
         report["disk"] = disk_usage(work)
         report_path = work / "report.json"
+        report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        report["temporary_disk_bytes"] = temporary_bytes(work)
         report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         print(json.dumps(report, indent=2, default=str))
         backend.cleanup()
@@ -208,17 +289,33 @@ def main() -> int:
         except TimeoutError as exc:
             compare_status = {"status": "timeout", "error": {"type": "TimeoutError", "message": str(exc)}}
 
-    report["compare_status"] = compare_status
+    report["compare_status"] = {
+        "status": compare_status.get("status"),
+        "error": private_safe_error(compare_status.get("error"), paths),
+    }
+    if compare_status.get("result"):
+        report["comparison_profile"] = {
+            "descriptor_cache": compare_status["result"].get("descriptor_cache", {}),
+            "source_cache": compare_status["result"].get("source_cache", {}),
+            "cost_profile": compare_status["result"].get("cost_profile", {}),
+        }
     report["usable_count"] = len(usable)
 
     if compare_status["status"] == "complete" and compare_status.get("result"):
-        report["grid_results"] = compare_status["result"]["results"]
+        result_layouts = [result.get("layout", {}) for result in compare_status["result"]["results"]]
+        report["grid_size"] = [
+            {"columns": layout.get("columns"), "rows": layout.get("rows"),
+             "cells": layout.get("used_photos")}
+            for layout in result_layouts
+        ]
 
     if compare_status["status"] == "timeout":
         report["end_to_end_seconds"] = time.perf_counter() - started
         report["peak_rss_bytes"] = peak_rss_bytes()
         report["disk"] = disk_usage(work)
         report_path = work / "report.json"
+        report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        report["temporary_disk_bytes"] = temporary_bytes(work)
         report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         print(json.dumps(report, indent=2, default=str))
         backend.cleanup()
@@ -255,7 +352,9 @@ def main() -> int:
         report["render_status"] = {
             "status": render_status.get("status"),
             "result": private_safe_render_result,
-            "error": render_status.get("error"),
+            "profile": ((render_status.get("result") or {}).get("profile", {})
+                        if isinstance(render_status.get("result"), dict) else {}),
+            "error": private_safe_error(render_status.get("error"), paths),
         }
         if render_status["status"] == "complete" and destination.is_file():
             with Image.open(destination) as output:
@@ -271,11 +370,15 @@ def main() -> int:
                     raise AssertionError(f"unexpected PNG dimensions: {output.size}")
                 if dpi is not None and not all(abs(float(value) - 300.0) < 0.01 for value in dpi):
                     raise AssertionError(f"unexpected PNG DPI: {dpi}")
+            with Timer("png_parameter_profile", stages):
+                report["png_parameter_profile"] = profile_png_encoding(destination)
 
     report["end_to_end_seconds"] = time.perf_counter() - started
     report["peak_rss_bytes"] = peak_rss_bytes()
     report["disk"] = disk_usage(work)
     report_path = work / "report.json"
+    report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    report["temporary_disk_bytes"] = temporary_bytes(work)
     report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(json.dumps(report, indent=2, default=str))
     backend.cleanup()

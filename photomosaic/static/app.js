@@ -1033,6 +1033,7 @@ async function buildSelectedPool() {
       if (!job) return;
       state.inventory = job.result.inventory;
       state.selectedCandidates = [];
+      state.poolDirty = false;
       renderInventory();
       showNotice(`${job.result.usable_count} usable photographs imported; ${state.inventory.length - job.result.usable_count} file(s) need review.`, "success");
     } else {
@@ -1043,6 +1044,7 @@ async function buildSelectedPool() {
       byId("uploadSelection").textContent = `${uploaded.length} file(s) uploaded; analyzing photographs${failures.length ? `; ${failures.length} upload failure(s)` : ""}.`;
       if (uploaded.length) {
         await runImport({ uploaded_paths: uploaded, include_duplicates: byId("includeDuplicates").checked });
+        state.poolDirty = false;
       }
       byId("uploadSelection").textContent = `${uploaded.length} file(s) added; ${failures.length} upload failure(s).`;
       if (failures.length) {

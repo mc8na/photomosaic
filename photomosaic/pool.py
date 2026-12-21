@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 from typing import Iterable, Iterator
 
 import numpy as np
@@ -501,6 +502,14 @@ class ImagePool:
         self.duplicate_groups: dict[str, DuplicateGroup] = {}
         self._include_by_hash: dict[str, bool] = {}
         self._analysis_resource_pixels_used = 0
+        self.import_profile = {
+            "hash_copy_seconds": 0.0,
+            "probe_seconds": 0.0,
+            "decode_seconds": 0.0,
+            "thumbnail_seconds": 0.0,
+            "cache_hits": 0,
+            "cache_misses": 0,
+        }
 
     @property
     def inventory(self) -> list[PoolItem]:
@@ -585,6 +594,7 @@ class ImagePool:
                     else:
                         state_before = source.stat()
                         digest_engine = hashlib.sha256()
+                        hash_copy_started = time.perf_counter()
                         with tempfile.NamedTemporaryFile(prefix=".photomosaic-import-",
                                                          suffix=source.suffix) as copy:
                             with source.open("rb") as stream:
@@ -592,6 +602,7 @@ class ImagePool:
                                     digest_engine.update(chunk)
                                     copy.write(chunk)
                             copy.flush()
+                            self.import_profile["hash_copy_seconds"] += time.perf_counter() - hash_copy_started
                             state_after = source.stat()
                             before_key = (state_before.st_dev, state_before.st_ino,
                                           state_before.st_size, state_before.st_mtime_ns)
@@ -603,12 +614,18 @@ class ImagePool:
                                 digest = None
                             else:
                                 digest = digest_engine.hexdigest()
+                                cache_started = time.perf_counter()
                                 cached = self.cache.get_cached(digest, self.settings, str(source))
+                                self.import_profile["thumbnail_seconds"] += time.perf_counter() - cache_started
                                 if cached is not None:
+                                    self.import_profile["cache_hits"] += 1
                                     cached_thumbnail, record, _ = cached
                                     cache_reused = True
                                 else:
+                                    self.import_profile["cache_misses"] += 1
+                                    probe_started = time.perf_counter()
                                     record = probe_image(copy.name, decoded_pixel_limit=self.settings.decoded_pixel_limit)
+                                    self.import_profile["probe_seconds"] += time.perf_counter() - probe_started
                                     if record.success:
                                         analysis_pixels = record.size[0] * record.size[1] if record.size else 0
                                         if (analysis_pixels > self.limits.analysis_resource_pixels
@@ -616,9 +633,11 @@ class ImagePool:
                                             record.success = False
                                             record.error = ImageError("analysis_resource_limit", f"Analysis-resource limit of {self.limits.analysis_resource_pixels} pixels reached")
                                         else:
+                                            decode_started = time.perf_counter()
                                             record = decode_image(copy.name, decoded_pixel_limit=self.settings.decoded_pixel_limit,
                                                                   approved_color_fallback=self.settings.approved_color_fallback,
                                                                   probe_record=record)
+                                            self.import_profile["decode_seconds"] += time.perf_counter() - decode_started
                                     record.path = str(source)
                                     if record.error:
                                         record.error = ImageError(
@@ -671,7 +690,9 @@ class ImagePool:
                 if cache_reused:
                     thumbnail, cache_error = cached_thumbnail, None
                 else:
+                    thumbnail_started = time.perf_counter()
                     thumbnail, _, cache_error = self.cache.get_or_create(record, digest, self.settings)
+                    self.import_profile["thumbnail_seconds"] += time.perf_counter() - thumbnail_started
                 if cache_error == "session_storage_limit":
                     record.success = False
                     record.error = ImageError("session_storage_limit", f"Session storage limit of {self.cache.storage_limit} bytes reached")

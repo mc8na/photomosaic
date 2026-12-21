@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 from numbers import Integral, Real
+import time
 from pathlib import Path
 from typing import Sequence
 
@@ -584,7 +585,8 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                               descriptor_cache_stats: dict | None = None,
                               source_cache: OrderedDict | None = None,
                               source_cache_limit_bytes: int = 512 * 1024 * 1024,
-                              source_cache_stats: dict | None = None) -> CostCalculation:
+                              source_cache_stats: dict | None = None,
+                              cost_profile: dict | None = None) -> CostCalculation:
     """Build exact costs without retaining every pool item's full RGB array."""
     if settings is None:
         settings = AssignmentSettings()
@@ -610,6 +612,13 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
     ids = tuple(source_item_id(item) for item in ordered)
     if len(set(ids)) != len(ids):
         raise LayoutError("Source IDs must be unique")
+    cost_profile_started = time.perf_counter()
+    if cost_profile is not None:
+        cost_profile.setdefault("source_load_seconds", 0.0)
+        cost_profile.setdefault("source_descriptor_seconds", 0.0)
+        cost_profile.setdefault("target_descriptor_seconds", 0.0)
+        cost_profile.setdefault("cost_comparison_seconds", 0.0)
+        cost_profile.setdefault("stable_assignment_seconds", 0.0)
     for item in ordered:
         record = getattr(item, "record", item)
         if not getattr(record, "success", True) or not getattr(item, "included", True):
@@ -627,6 +636,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             f"Cost and assignment working set requires {working_bytes:,} bytes, exceeding the configured "
             f"limit of {settings.max_cost_matrix_bytes:,} bytes"
         )
+    target_descriptor_started = time.perf_counter()
     target_descriptors = np.stack(tuple(
         _descriptor_for_bounds(target_pixels, cell, None, 0.0,
                                settings.descriptor_chunk_pixels)
@@ -637,6 +647,8 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                      settings.descriptor_chunk_pixels)
         for cell in bounds
     ))
+    if cost_profile is not None:
+        cost_profile["target_descriptor_seconds"] += time.perf_counter() - target_descriptor_started
     costs = np.empty((len(bounds), len(ordered)), dtype=np.float64)
     crop_indices = np.empty((len(bounds), len(ordered)), dtype=np.uint8)
     crop_options = []
@@ -646,6 +658,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
         if cancelled():
             raise LayoutError("Cost construction cancelled")
         try:
+            source_load_started = time.perf_counter()
             record = getattr(item, "record", item)
             metadata = getattr(record, "metadata", None)
             normalization = getattr(item, "normalization", None)
@@ -690,6 +703,8 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                         source_cache_stats["bytes"] = cached_bytes
                 if source_cache_stats is not None:
                     source_cache_stats["misses"] = source_cache_stats.get("misses", 0) + 1
+            if cost_profile is not None:
+                cost_profile["source_load_seconds"] += time.perf_counter() - source_load_started
             options = tuple(
                 (Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
                       prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect, position)
@@ -730,15 +745,21 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                     else:
                         descriptor = None
                     if descriptor is None:
+                        descriptor_started = time.perf_counter()
                         descriptor = _actual_crop_descriptor(
                             rgb, crop, cell, target_means[cell_index] if strength else None,
                             strength, settings.descriptor_chunk_pixels,
                             layout.tile_fit_mode, layout.grid.nominal_aspect,
                             prepared_source=prepared,
                         )
+                        if cost_profile is not None:
+                            cost_profile["source_descriptor_seconds"] += time.perf_counter() - descriptor_started
                         if descriptor_cache is not None and len(descriptor_cache) < descriptor_cache_limit:
                             descriptor_cache[descriptor_key] = descriptor
+                    cost_started = time.perf_counter()
                     candidate = _cost(target_descriptors[cell_index], descriptor)
+                    if cost_profile is not None:
+                        cost_profile["cost_comparison_seconds"] += time.perf_counter() - cost_started
                     if candidate < best_cost:
                         best_cost, best_crop = candidate, crop_index
                 costs[cell_index, source_index] = best_cost
@@ -749,6 +770,10 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                 release_full_resolution()
 
     crop_option_tuple = tuple(crop_options)
+    if cost_profile is not None:
+        elapsed = time.perf_counter() - cost_profile_started
+        cost_profile["cost_calculation_seconds"] = elapsed
+        cost_profile.setdefault("cost_comparison_seconds", 0.0)
     for array in (target_descriptors, target_means, costs, crop_indices):
         array.setflags(write=False)
     return CostCalculation(ids, bounds, target_descriptors, target_means, costs,
@@ -765,7 +790,8 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                   descriptor_cache_stats: dict | None = None,
                                   source_cache: OrderedDict | None = None,
                                   source_cache_limit_bytes: int = 512 * 1024 * 1024,
-                                  source_cache_stats: dict | None = None) -> PreviewData:
+                                  source_cache_stats: dict | None = None,
+                                  cost_profile: dict | None = None) -> PreviewData:
     calculation = calculate_costs_from_items(layout, target, items, settings,
                                              cancel_event=cancel_event,
                                              progress_callback=progress_callback,
@@ -775,9 +801,15 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                              source_cache=source_cache,
                                              source_cache_limit_bytes=source_cache_limit_bytes,
                                              source_cache_stats=source_cache_stats,
-                                             )
+                                             cost_profile=cost_profile)
+    assignment_started = time.perf_counter()
     assignment = solve_assignment(layout, target_id, calculation,
                                   cancel_event=cancel_event)
+    if cost_profile is not None:
+        cost_profile["stable_assignment_seconds"] = (
+            cost_profile.get("stable_assignment_seconds", 0.0)
+            + time.perf_counter() - assignment_started
+        )
     return PreviewData(target_id, layout, layout.target_crop, calculation.source_ids,
                        assignment.cell_assignments, calculation.blend_strength,
                        assignment, calculation, COST_VERSION, SCORE_VERSION)
