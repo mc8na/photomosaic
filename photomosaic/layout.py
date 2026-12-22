@@ -659,7 +659,8 @@ def build_layout(target: np.ndarray,
                  settings: LayoutSettings | None = None,
                  nominal_shape: str | NominalShape | TileShape | None = None,
                  cell_limit: int | None = None,
-                 fit_mode: str | None = None) -> LayoutResult:
+                 fit_mode: str | None = None,
+                 source_capacity: int | None = None) -> LayoutResult:
     target_array = np.asarray(target)
     if target_array.ndim != 3 or target_array.shape[2] not in (3, 4):
         raise LayoutError("Target must be an H x W x 3/4 RGB array")
@@ -704,8 +705,13 @@ def build_layout(target: np.ndarray,
         selected = normalize_nominal_shape(settings.tile_shape)
         shape = ShapeSelection(selected, TILE_SHAPE_ASPECTS[selected], {})
 
+    grid_capacity = len(sources) if source_capacity is None else source_capacity
+    if isinstance(grid_capacity, bool) or not isinstance(grid_capacity, int):
+        raise LayoutError("Source capacity must be an integer")
+    if grid_capacity < 1:
+        raise LayoutError("Source capacity must be at least 1")
     grid = select_grid(output_width, output_height, shape.nominal_aspect,
-                       len(sources), settings.cell_limit)
+                       grid_capacity, settings.cell_limit)
 
     # The rounded, fixed output aspect controls the target crop in both modes.
     target_nominal_aspect = output_width / output_height

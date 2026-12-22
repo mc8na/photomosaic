@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from photomosaic import assignment as assignment_module
 from photomosaic import cli
 from photomosaic import server as server_module
 from photomosaic.layout import LayoutError
@@ -417,6 +418,169 @@ class T9WorkflowTests(unittest.TestCase):
         self.assertEqual(state["status"], "complete")
         self.assertEqual(state["result"]["inventory"][0]["display_name"],
                          "client-selected-name.png")
+
+    def test_stage9_validation_metadata_and_preview_consistency(self):
+        base = {
+            "candidate_ids": [self.candidate_ids[0]],
+            "width": 12,
+            "height": 12,
+            "tile_shape": "square",
+            "cell_limit": 1,
+            "correction_strength": 0.25,
+        }
+        _, default_result = self.compare([self.candidate_ids[0]])
+        self.assertEqual(default_result["effective_settings"]["matching_algorithm"], "exact")
+        self.assertEqual(default_result["effective_settings"]["source_reuse_limit"], "one")
+        self.assertEqual(default_result["effective_settings"]["descriptor_mode"], "4x4")
+        solver = default_result["results"][0]["solver_metadata"]
+        self.assertEqual(solver["algorithm"], "exact")
+        self.assertEqual(solver["image_mode"], "full_color")
+        self.assertEqual(solver["reuse_limit"], "one")
+
+        invalid_payloads = [
+            {**base, "matching_algorithm": "unknown"},
+            {**base, "correction_strength": True},
+            {**base, "correction_strength": "0.25"},
+            {**base, "swap_iteration_limit": -1},
+            {**base, "swap_iteration_limit": True},
+            {**base, "sparse_candidate_count": 0},
+            {**base, "sparse_fallback": "unknown"},
+            {**base, "descriptor_mode": "unknown"},
+            {**base, "image_mode": "sepia"},
+            {**base, "correction_method": "unknown"},
+            {**base, "correction_scope": "unknown"},
+            {**base, "source_reuse_limit": "four"},
+            {**base, "image_mode": "grayscale", "correction_method": "lab_mean_shift"},
+        ]
+        for payload in invalid_payloads:
+            status, error = self.request("POST", "/api/compare", payload)
+            self.assertEqual(status, 400, payload)
+            self.assertIn("error", error)
+            if payload.get("image_mode") == "grayscale":
+                self.assertIn("unsupported with grayscale", error["error"])
+
+        job_id, result = self.compare([self.candidate_ids[0]],
+                                      matching_algorithm="greedy_swaps",
+                                      source_reuse_limit="two",
+                                      swap_iteration_limit=12,
+                                      descriptor_mode="multiscale",
+                                      image_mode="grayscale",
+                                      correction_method="linear_blend",
+                                      correction_scope="render_only",
+                                      blend=0.4,
+                                      correction_strength=0.4)
+        effective = result["effective_settings"]
+        self.assertEqual(effective["matching_algorithm"], "greedy_swaps")
+        self.assertEqual(effective["source_reuse_limit"], "two")
+        solver = result["results"][0]["solver_metadata"]
+        self.assertEqual(solver["algorithm"], "greedy_swaps")
+        self.assertEqual(solver["descriptor_mode"], "multiscale")
+        self.assertEqual(solver["image_mode"], "grayscale")
+        self.assertEqual(solver["correction_scope"], "render_only")
+
+        status, preview = self.create_preview(job_id, self.candidate_ids[0])
+        self.assertEqual(status, 200)
+        self.assertEqual(preview["settings"]["matching_algorithm"], "greedy_swaps")
+        self.assertEqual(preview["solver_metadata"]["reuse_limit"], "two")
+
+        status, stale = self.request("POST", "/api/preview", {
+            "comparison_job_id": job_id,
+            "target_id": self.candidate_ids[0],
+            "dpi": 300,
+            "matching_algorithm": "exact",
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("differ", stale["error"])
+
+    def test_candidate_ids_and_correction_strength_reject_invalid_values(self):
+        for candidate in ([self.candidate_ids[0]], {"id": self.candidate_ids[0]}, 7, None, ""):
+            status, error = self.request("POST", "/api/compare", {
+                "candidate_ids": [candidate], "width": 12, "height": 12,
+            })
+            self.assertEqual(status, 400)
+            self.assertIn("candidate_id", error["error"])
+
+        status, duplicate = self.request("POST", "/api/compare", {
+            "candidate_ids": [self.candidate_ids[0], self.candidate_ids[0]],
+            "width": 12, "height": 12,
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("only once", duplicate["error"])
+
+        for strength in (1.01, float("nan"), float("inf"), float("-inf"),
+                         True, "0.5", None, 10 ** 400):
+            status, error = self.request("POST", "/api/compare", {
+                "candidate_ids": [self.candidate_ids[0]], "width": 12, "height": 12,
+                "correction_strength": strength,
+            })
+            self.assertEqual(status, 400, repr(strength))
+            self.assertIn("correction_strength", error["error"])
+
+    def test_sparse_workflow_reports_effective_k_and_fallback(self):
+        with patch.object(assignment_module, "_stable_sparse_assignment", return_value=None):
+            _, result = self.compare(
+                [self.candidate_ids[0]], matching_algorithm="sparse",
+                sparse_candidate_count=len(self.pool_ids),
+                sparse_fallback="greedy_swaps",
+            )
+        solver = result["results"][0]["solver_metadata"]
+        self.assertEqual(solver["effective_k"], len(self.pool_ids))
+        self.assertEqual(solver["attempted_k"], [len(self.pool_ids)])
+        self.assertEqual(solver["fallback_used"], "greedy_swaps")
+
+    def test_repeated_source_usage_reports_distinct_ids_and_cell_occurrences(self):
+        job_id, result = self.compare(
+            [self.candidate_ids[0]], width=120, height=120, cell_limit=8,
+            source_reuse_limit="two",
+        )
+        candidate = result["results"][0]
+        self.assertGreater(candidate["assigned_cells"], candidate["distinct_sources_used"])
+        self.assertEqual(candidate["layout"]["used_photos"], candidate["distinct_sources_used"])
+        status, preview = self.create_preview(job_id, self.candidate_ids[0])
+        self.assertEqual(status, 200)
+        cell_counts = {}
+        for cell in preview["cells"]:
+            cell_counts[cell["source_id"]] = cell_counts.get(cell["source_id"], 0) + 1
+        expected_repeated = [[source_id, count] for source_id, count in sorted(cell_counts.items())
+                             if count > 1]
+        self.assertEqual(candidate["assigned_source_ids"], sorted(cell_counts))
+        self.assertEqual(candidate["repeated_source_counts"], expected_repeated)
+        self.assertTrue(expected_repeated)
+        self.assertEqual(preview["assigned_cells"], len(preview["cells"]))
+        self.assertEqual(preview["distinct_sources_used"], len(cell_counts))
+        self.assertEqual(preview["assigned_source_ids"], sorted(cell_counts))
+        self.assertEqual(preview["repeated_source_counts"], expected_repeated)
+        self.assertEqual(preview["solver_metadata"]["repeated_source_counts"], expected_repeated)
+
+    def test_unavailable_preview_error_uses_neutral_copy(self):
+        job_id, _ = self.compare([self.candidate_ids[0]])
+        session = self.backend.sessions[self.session["session_id"]]
+        session.jobs[job_id]["previews"].pop(self.candidate_ids[0])
+        status, error = self.create_preview(job_id, self.candidate_ids[0])
+        self.assertEqual(status, 400)
+        self.assertIn("preview data is unavailable", error["error"].lower())
+        self.assertNotIn("exact", error["error"].lower())
+
+    def test_algorithm_change_recompares_same_candidates_and_pool_and_stales_preview(self):
+        first_job, first = self.compare(self.candidate_ids[:2], matching_algorithm="exact")
+        status, old_preview = self.create_preview(first_job, self.candidate_ids[0])
+        self.assertEqual(status, 200)
+
+        second_job, second = self.compare(self.candidate_ids[:2], matching_algorithm="greedy_swaps")
+        self.assertNotEqual(first_job, second_job)
+        self.assertEqual(second["effective_settings"]["matching_algorithm"], "greedy_swaps")
+        self.assertEqual(second["pool_source_ids"], first["pool_source_ids"])
+        self.assertEqual({row["target_id"] for row in second["results"]},
+                         {row["target_id"] for row in first["results"]})
+        self.assertTrue(all(set(row["eligible_source_ids"]) == set(self.pool_ids)
+                            for row in second["results"]))
+        stale_status, stale = self.request("POST", "/api/preview", {
+            "comparison_job_id": first_job,
+            "target_id": self.candidate_ids[0], "dpi": 300,
+        })
+        self.assertEqual(stale_status, 400)
+        self.assertIn("stale", stale["error"].lower())
+        self.assertTrue(old_preview["preview_id"])
 
     def test_uploaded_file_error_does_not_reveal_private_session_path(self):
         import base64

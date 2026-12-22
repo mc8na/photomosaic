@@ -21,8 +21,10 @@ class Element {
     this.classList = { add() {}, remove() {}, toggle() {} };
   }
   setAttribute(name, value) { this.attributes[name] = value; }
+  removeAttribute(name) { delete this.attributes[name]; }
   replaceChildren(...children) { this.children = children; }
   append(...children) { this.children.push(...children); }
+  add(...children) { this.children.push(...children); }
   addEventListener(type, handler) { (this.handlers[type] ||= []).push(handler); }
   async emit(type, extra = {}) {
     for (const handler of this.handlers[type] || []) {
@@ -51,6 +53,7 @@ function setup() {
   const window = { addEventListener(type, handler) { (windowHandlers[type] ||= []).push(handler); } };
   const context = vm.createContext({ document, window, navigator: { sendBeacon: () => true }, Blob,
     setInterval: () => 0, Event: class { constructor(type) { this.type = type; } },
+    Option: class { constructor(text, value) { this.textContent = text; this.value = value; } },
     Map, Set, Promise, Uint8Array, Number, String, Math, setTimeout: setTimer,
     clearTimeout: (timerId) => timers.delete(timerId),
     IntersectionObserver: class {
@@ -64,7 +67,6 @@ function setup() {
   vm.runInContext(`
     state.session = { token: "token" };
     post = (...args) => globalPost(...args);
-    invalidateLocalState = () => {};
     runImport = async (payload) => { importPayload = payload; };
     renderInventory = () => {};
     fileToBase64 = async (file) => file.name;
@@ -324,6 +326,149 @@ test("compare button stays disabled while a comparison is pending", async () => 
 
   assert.equal(app.element("runComparison").disabled, false);
   assert.equal(app.evaluate("state.comparisonRunning"), false);
+});
+
+test("Stage 9 UI maps Fast Approximate and sends effective settings", async () => {
+  const app = setup();
+  const calls = [];
+  app.context.globalPost = async (url, payload) => {
+    calls.push({ url, payload });
+    if (url === "/api/compare") return { job_id: "comparison" };
+    return {};
+  };
+  app.evaluate(`
+    state.inventory = [{ id: "photo-1", success: true, included: true }];
+    state.selectedCandidates = ["photo-1"];
+    clearComparison = () => {};
+    paperSettings = () => ({ paper_width_inches: 10, paper_height_inches: 8 });
+    renderComparison = () => {};
+    pollJob = async () => ({ result: {
+      candidate_count: 1,
+      completed_candidates: 1,
+      pool_source_ids: ["photo-1"],
+      results: [{ eligible_source_ids: ["photo-1"], solver_metadata: { algorithm: "greedy_swaps" } }],
+    } });
+  `);
+  app.element("tileShape").value = "square";
+  app.element("blend").value = "35";
+  app.element("matchingAlgorithm").value = "greedy_swaps";
+  app.element("sourceReuseLimit").value = "three";
+  app.element("imageMode").value = "grayscale";
+  app.element("descriptorMode").value = "multiscale";
+  app.element("correctionMethod").value = "linear_blend";
+  app.element("correctionScope").value = "render_only";
+  app.element("dpi").value = "300";
+  app.element("fitMode").value = "fill_paper";
+  app.element("tileFitMode").value = "fill";
+
+  await app.evaluate("startComparison()");
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].payload.matching_algorithm, "greedy_swaps");
+  assert.equal(calls[0].payload.source_reuse_limit, "three");
+  assert.equal(calls[0].payload.image_mode, "grayscale");
+  assert.equal(calls[0].payload.descriptor_mode, "multiscale");
+  assert.equal(calls[0].payload.correction_method, "linear_blend");
+  assert.equal(calls[0].payload.correction_scope, "render_only");
+  assert.equal(calls[0].payload.correction_strength, 0.35);
+  assert.equal(calls[0].payload.blend, 0.35);
+});
+
+test("a matching setting change clears old comparison and preview before comparing the same pool", async () => {
+  const app = setup();
+  const calls = [];
+  app.context.globalPost = async (url, payload) => {
+    calls.push({ url, payload });
+    if (url === "/api/compare") return { job_id: "new-comparison" };
+    if (url === "/api/invalidate") return { status: "invalidated" };
+    throw new Error(`Unexpected request: ${url}`);
+  };
+  app.evaluate(`
+    state.inventory = [
+      { id: "photo-1", success: true, included: true },
+      { id: "photo-2", success: true, included: true },
+    ];
+    state.selectedCandidates = ["photo-1"];
+    state.comparison = { old: true };
+    state.comparisonJobId = "old-comparison";
+    state.preview = { preview_id: "old-preview" };
+    state.finalTargetId = "photo-1";
+    byId("previewResult").hidden = false;
+    paperSettings = () => ({ paper_width_inches: 10, paper_height_inches: 8 });
+    renderComparison = () => {};
+    pollJob = async () => ({ result: {
+      candidate_count: 1,
+      completed_candidates: 1,
+      pool_source_ids: ["photo-1", "photo-2"],
+      results: [{ eligible_source_ids: ["photo-1", "photo-2"] }],
+    } });
+  `);
+
+  app.element("matchingAlgorithm").value = "greedy_swaps";
+  await app.element("matchingAlgorithm").emit("input");
+  assert.equal(app.evaluate("state.comparison"), null);
+  assert.equal(app.evaluate("state.preview"), null);
+  assert.equal(app.element("previewResult").hidden, true);
+  app.fireTimer(app.evaluate("state.invalidateTimer"));
+  await app.evaluate("state.invalidatePromise");
+  await app.evaluate("startComparison()");
+
+  assert.ok(calls.some((call) => call.url === "/api/invalidate"));
+  const comparison = calls.find((call) => call.url === "/api/compare");
+  assert.deepEqual(Array.from(comparison.payload.candidate_ids), ["photo-1"]);
+  assert.equal(comparison.payload.matching_algorithm, "greedy_swaps");
+  assert.deepEqual(calls.filter((call) => call.url === "/api/import"), []);
+  assert.deepEqual(Array.from(app.evaluate("state.selectedCandidates")), ["photo-1"]);
+});
+
+test("grayscale disables unsupported Lab correction and restores it in full color", async () => {
+  const app = setup();
+  app.element("correctionMethod").value = "lab_mean_shift";
+  app.element("imageMode").value = "grayscale";
+  await app.element("imageMode").emit("change");
+  assert.equal(app.element("correctionMethod").disabled, true);
+  assert.equal(app.element("correctionMethod").value, "linear_blend");
+
+  app.element("imageMode").value = "full_color";
+  await app.element("imageMode").emit("change");
+  assert.equal(app.element("correctionMethod").disabled, false);
+});
+
+test("comparison copy reports approximate matching and distinct photos versus cell occurrences", () => {
+  const app = setup();
+  app.evaluate(`
+    state.inventory = [{ id: "photo-1", display_name: "One.png", success: true, included: true }];
+    renderComparison({
+      results: [{
+        target_id: "photo-1",
+        layout: {
+          width: 30, height: 10, columns: 3, rows: 1, assigned_cells: 3,
+          distinct_sources_used: 2, used_photos: 2, eligible_photos: 4,
+          repeated_source_counts: [["photo-1", 2]], tile_shape: "square",
+          actual_cell_aspect: 1, relative_aspect_error: 0,
+          target_retained_fraction: 1,
+        },
+        assigned_cells: 3,
+        distinct_sources_used: 2,
+        assigned_source_ids: ["photo-1", "photo-2"],
+        repeated_source_counts: [["photo-1", 2]],
+        eligible_source_ids: ["photo-1", "photo-2", "photo-3", "photo-4"],
+        mean_assignment_error: 0.2, rmse: 1, relative_match_score: 99,
+        solver_metadata: {
+          algorithm: "greedy_swaps", image_mode: "full_color", descriptor_mode: "4x4",
+          correction_method: "linear_blend", correction_scope: "matching",
+          reuse_limit: "two",
+        },
+      }],
+      rmse_warning_state: "provisional", rmse_warning_threshold: 20,
+    });
+  `);
+  const [heading, grid] = app.element("comparisonResults").children;
+  assert.equal(heading.textContent, "Comparison results");
+  assert.match(grid.children[0].children[1].textContent,
+    /2 distinct source photo\(s\) used across 3 cell occurrences; repeated: One\.png x2/);
+  assert.match(grid.children[0].children[3].textContent, /Fast approximate/);
+  assert.doesNotMatch(heading.textContent + grid.children[0].children[3].textContent, /Exact/);
 });
 
 test("compare button is re-enabled after a cancelled comparison", async () => {

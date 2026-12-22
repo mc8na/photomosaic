@@ -548,6 +548,13 @@ function selectedTargetRecord() {
   return recordById(state.selectedCandidates[0]);
 }
 
+function updateCorrectionControls() {
+  const grayscale = byId("imageMode").value === "grayscale";
+  const method = byId("correctionMethod");
+  if (grayscale && method.value === "lab_mean_shift") method.value = "linear_blend";
+  method.disabled = grayscale;
+}
+
 function paperSettings() {
   const preset = byId("paperPreset").value;
   let width;
@@ -614,7 +621,7 @@ function renderComparison(result) {
   const container = byId("comparisonResults");
   container.replaceChildren();
   const heading = document.createElement("h3");
-  heading.textContent = "Exact comparison results";
+  heading.textContent = "Comparison results";
   const grid = document.createElement("div");
   grid.className = "result-grid";
   result.results.forEach((candidate) => {
@@ -625,7 +632,7 @@ function renderComparison(result) {
     title.textContent = recordName(item || candidate.target_id);
     const dimension = document.createElement("div");
     dimension.className = "result-dim";
-    dimension.textContent = `${candidate.layout.width.toLocaleString()} x ${candidate.layout.height.toLocaleString()} px / ${candidate.layout.columns} columns x ${candidate.layout.rows} rows; ${candidate.layout.used_photos} of ${candidate.layout.eligible_photos} eligible photos used`;
+    dimension.textContent = `${candidate.layout.width.toLocaleString()} x ${candidate.layout.height.toLocaleString()} px / ${candidate.layout.columns} columns x ${candidate.layout.rows} rows; ${assignmentUsageText(candidate)}`;
     const metrics = document.createElement("div");
     metrics.className = "metric-pair";
     [[candidate.rmse, "RMSE"], [candidate.relative_match_score, "Relative match score / 100"]].forEach(([value, label]) => {
@@ -640,7 +647,9 @@ function renderComparison(result) {
     });
     const exact = document.createElement("p");
     exact.className = "result-extra";
-    exact.textContent = `Exact mean assignment error: ${Number(candidate.mean_assignment_error).toFixed(3)}. Tile pool: ${candidate.eligible_source_ids.length} sources. Nominal ${candidate.layout.tile_shape}; actual cell aspect ${candidate.layout.actual_cell_aspect.toFixed(3)}; deviation ${(candidate.layout.relative_aspect_error * 100).toFixed(2)}%. Target area retained ${(candidate.layout.target_retained_fraction * 100).toFixed(1)}%.`;
+    const solver = candidate.solver_metadata;
+    const solverText = solver ? `; ${matchingDescription(solver)}, ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}, ${solver.descriptor_mode}, ${solver.correction_method}, ${solver.correction_scope}, reuse ${solver.reuse_limit}` : "";
+    exact.textContent = `Mean assignment error: ${Number(candidate.mean_assignment_error).toFixed(3)}. Tile pool: ${candidate.eligible_source_ids.length} eligible sources${solverText}. Nominal ${candidate.layout.tile_shape}; actual cell aspect ${candidate.layout.actual_cell_aspect.toFixed(3)}; deviation ${(candidate.layout.relative_aspect_error * 100).toFixed(2)}%. Target area retained ${(candidate.layout.target_retained_fraction * 100).toFixed(1)}%.`;
     card.append(title, dimension, metrics, exact);
     grid.append(card);
   });
@@ -786,6 +795,46 @@ async function uploadSelectedFiles(files) {
   return { uploaded, failures };
 }
 
+function effectiveComparisonSettings(paper) {
+  return {
+    ...paper,
+    tile_shape: byId("tileShape").value,
+    correction_strength: Number(byId("blend").value) / 100,
+    blend: Number(byId("blend").value) / 100,
+    cell_limit: byId("cellLimit").value ? Number(byId("cellLimit").value) : null,
+    matching_algorithm: byId("matchingAlgorithm").value,
+    source_reuse_limit: byId("sourceReuseLimit").value,
+    swap_iteration_limit: 100,
+    sparse_candidate_count: 20,
+    sparse_fallback: "greedy_swaps",
+    descriptor_mode: byId("descriptorMode").value,
+    image_mode: byId("imageMode").value,
+    correction_method: byId("correctionMethod").value,
+    correction_scope: byId("correctionScope").value,
+  };
+}
+
+function matchingDescription(solver) {
+  const labels = {
+    exact: "Exact",
+    greedy: "Greedy approximate",
+    greedy_swaps: "Fast approximate",
+    sparse: "Sparse approximate",
+  };
+  const label = labels[solver.algorithm] || "Configured";
+  return solver.algorithm === "sparse" && solver.fallback_used
+    ? `${label} (fallback: ${labels[solver.fallback_used] || solver.fallback_used})`
+    : label;
+}
+
+function assignmentUsageText(usage) {
+  const distinct = usage.distinct_sources_used ?? usage.used_photos ?? 0;
+  const cells = usage.assigned_cells ?? distinct;
+  const repeated = (usage.repeated_source_counts || []).map(([id, count]) =>
+    `${recordName(recordById(id) || id)} x${count}`).join(", ");
+  return `${distinct} distinct source photo(s) used across ${cells} cell occurrences${repeated ? `; repeated: ${repeated}` : ""}`;
+}
+
 async function buildPreview() {
   if (!state.comparisonJobId || !state.finalTargetId) return;
   state.previewBuilding = true;
@@ -800,6 +849,7 @@ async function buildPreview() {
       comparison_job_id: state.comparisonJobId,
       target_id: state.finalTargetId,
       dpi: Number(byId("dpi").value),
+      ...effectiveComparisonSettings(paperSettings()),
     });
     if (generation !== state.generation) {
       byId("previewProgress").hidden = true;
@@ -843,7 +893,9 @@ function renderPreviewDetails(preview) {
   const dims = preview.dimensions;
   const layout = preview.layout;
   const targetCrop = layout.target_crop;
-  details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${(dims.physical_height_inches).toFixed(2)} in after rounding. Selected grid ${layout.columns} x ${layout.rows}, using ${layout.used_photos} of ${layout.eligible_photos} eligible photos. ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation); tile fit ${layout.tile_fit_mode === "pad" ? "rotate and pad" : "rotate and crop"}. Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Blend ${(preview.blend_strength * 100).toFixed(0)}%.`;
+  const solver = preview.solver_metadata;
+  const solverText = solver ? ` Matching ${matchingDescription(solver)}; ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}; ${solver.descriptor_mode}; ${solver.correction_method}; ${solver.correction_scope}; reuse ${solver.reuse_limit}.` : "";
+  details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${(dims.physical_height_inches).toFixed(2)} in after rounding. Selected grid ${layout.columns} x ${layout.rows}; ${assignmentUsageText(preview)}. ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation); tile fit ${layout.tile_fit_mode === "pad" ? "rotate and pad" : "rotate and crop"}. Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Correction strength ${(preview.blend_strength * 100).toFixed(0)}%.${solverText}`;
   const warnings = byId("previewWarnings");
   warnings.replaceChildren();
   if (preview.warnings.length) {
@@ -915,11 +967,12 @@ async function startComparison() {
     const selectedIds = [...state.selectedCandidates];
     const settings = {
       candidate_ids: selectedIds,
-      ...paper,
-      tile_shape: byId("tileShape").value,
-      blend: Number(byId("blend").value) / 100,
-      cell_limit: byId("cellLimit").value ? Number(byId("cellLimit").value) : null,
+      ...effectiveComparisonSettings(paper),
     };
+    if (settings.image_mode === "grayscale" && settings.correction_method === "lab_mean_shift") {
+      showNotice("Lab mean shift correction is unavailable for Black and White mosaics.", "error");
+      return;
+    }
     if (settings.cell_limit !== null && (!Number.isInteger(settings.cell_limit) || settings.cell_limit < 1 || settings.cell_limit > 1500)) {
       showNotice("Cell limit must be a whole number from 1 to 1,500.", "error");
       return;
@@ -946,7 +999,7 @@ async function startComparison() {
     }
     state.comparison = job.result;
     renderComparison(job.result);
-    showNotice(`Compared ${job.result.completed_candidates} explicit target candidate(s) against one shared pool of ${candidateSet.size} tiles.`, "success");
+    showNotice(`Compared ${job.result.completed_candidates} explicit target candidate(s) against one shared pool of ${candidateSet.size} eligible photos.`, "success");
   } catch (error) {
     byId("compareProgress").hidden = true;
     showNotice(error.message, "error");
@@ -1155,7 +1208,7 @@ function bindEvents() {
     await discardPreview();
     setDisabled("makePreview", !state.finalTargetId, "Choose a final target to build a preview.");
     byId("proofHint").textContent = state.finalTargetId
-      ? "Build a private preview to review the exact mosaic before rendering."
+      ? "Build a private preview to review this mosaic before rendering."
       : "Choose a final target to enable the private preview.";
   });
   byId("makePreview").addEventListener("click", buildPreview);
@@ -1184,17 +1237,20 @@ function bindEvents() {
     updateDimensionReadout();
   });
   byId("paperUnit").addEventListener("change", () => { invalidateLocalState("paper units changed"); updateDimensionReadout(); });
-  ["paperWidth", "paperHeight", "fitMode", "tileFitMode", "dpi", "tileShape", "cellLimit", "blend"].forEach((id) => {
+  ["paperWidth", "paperHeight", "fitMode", "tileFitMode", "dpi", "tileShape", "cellLimit", "blend", "matchingAlgorithm", "sourceReuseLimit", "imageMode", "descriptorMode", "correctionMethod", "correctionScope"].forEach((id) => {
     byId(id).addEventListener("input", () => {
       if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
+      if (id === "imageMode") updateCorrectionControls();
       invalidateLocalState("mosaic settings changed");
       updateDimensionReadout();
     });
     byId(id).addEventListener("change", () => {
       if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
+      if (id === "imageMode") updateCorrectionControls();
       updateDimensionReadout();
     });
   });
+  updateCorrectionControls();
   byId("endSession").addEventListener("click", async () => {
     if (!state.session) {
       try { await createSession(); } catch (error) { showNotice(error.message, "error"); }

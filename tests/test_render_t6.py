@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 import photomosaic
+from photomosaic.cli import _small_preview
 from photomosaic.layout import resize_fitted_tile
 
 
@@ -169,6 +170,87 @@ class T6RenderTests(unittest.TestCase):
                         )
                         actual = np.asarray(Image.open(destination).convert("RGB"))
                     np.testing.assert_array_equal(actual, expected)
+
+    def test_grayscale_preview_render_is_achromatic_at_blend_boundaries(self):
+        target = np.full((8, 8, 3), (0, 0, 255), dtype=np.uint8)
+        source = photomosaic.SourceImage(
+            "red", np.full((8, 8, 3), (255, 0, 0), dtype=np.uint8),
+        )
+        layout = photomosaic.build_layout(
+            target, [(8, 8)], 8, 8,
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=1),
+        )
+        outputs = []
+        for blend in (0.0, 0.5):
+            with self.subTest(blend=blend), tempfile.TemporaryDirectory() as directory:
+                preview = photomosaic.build_preview_data(
+                    layout, "target", target, [source],
+                    photomosaic.AssignmentSettings(image_mode="grayscale",
+                                                   blend_strength=blend),
+                )
+                self.assertEqual(preview.image_mode, "grayscale")
+                destination = Path(directory) / "gray.png"
+                photomosaic.render_print(preview, [source], destination)
+                pixels = np.asarray(Image.open(destination).convert("RGB"))
+                np.testing.assert_array_equal(pixels[..., 0], pixels[..., 1])
+                np.testing.assert_array_equal(pixels[..., 1], pixels[..., 2])
+                outputs.append(pixels)
+        self.assertTrue(np.all(outputs[0] == 127))
+        self.assertFalse(np.array_equal(outputs[0], outputs[1]))
+
+    def test_grayscale_preview_tiles_match_final_render_pixels(self):
+        rng = np.random.default_rng(20261221)
+        target = rng.integers(0, 256, (8, 16, 3), dtype=np.uint8)
+        sources = [
+            photomosaic.SourceImage(f"source-{index}",
+                                    rng.integers(0, 256, (8, 16, 3), dtype=np.uint8))
+            for index in range(3)
+        ]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * len(sources), 2048, 1024,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        preview = photomosaic.build_preview_data(
+            layout, "target", target, sources,
+            photomosaic.AssignmentSettings(image_mode="grayscale", blend_strength=0.25),
+        )
+        reduced_preview = _small_preview(preview)
+        self.assertEqual((reduced_preview.layout.output_width,
+                          reduced_preview.layout.output_height), (1024, 512))
+        final_layout = photomosaic.build_layout(
+            target, [(16, 8)] * len(sources), 1024, 512,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        final_preview = photomosaic.build_preview_data(
+            final_layout, "target", target, sources,
+            photomosaic.AssignmentSettings(image_mode="grayscale", blend_strength=0.25),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            preview_path = Path(directory) / "gray-preview.png"
+            final_path = Path(directory) / "gray-final.png"
+            photomosaic.render_print(reduced_preview, sources, preview_path)
+            photomosaic.render_print(final_preview, sources, final_path)
+            with Image.open(preview_path) as preview_image, Image.open(final_path) as final_image:
+                preview_pixels = np.asarray(preview_image.convert("RGB"))
+                final_pixels = np.asarray(final_image.convert("RGB"))
+        self.assertEqual(preview_pixels.shape, final_pixels.shape)
+        np.testing.assert_array_equal(preview_pixels, final_pixels)
+
+    def test_full_color_default_matches_explicit_mode_render(self):
+        default, target, sources = self.make_preview(12, 8)
+        explicit = photomosaic.build_preview_data(
+            default.layout, "target", target, sources,
+            photomosaic.AssignmentSettings(image_mode="full_color"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            default_path = Path(directory) / "default.png"
+            explicit_path = Path(directory) / "explicit.png"
+            photomosaic.render_print(default, sources, default_path)
+            photomosaic.render_print(explicit, sources, explicit_path)
+            np.testing.assert_array_equal(
+                np.asarray(Image.open(default_path).convert("RGB")),
+                np.asarray(Image.open(explicit_path).convert("RGB")),
+            )
 
     def test_existing_destination_requires_no_replace_and_replace_is_disabled(self):
         preview, _, sources = self.make_preview()

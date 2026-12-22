@@ -8,6 +8,7 @@ import base64
 import hashlib
 from io import BytesIO
 import json
+import math
 import mimetypes
 import multiprocessing
 import os
@@ -41,6 +42,59 @@ MAX_PHOTOS_ALBUM_ITEMS = 1500
 MAX_SESSION_BYTES = 8 * 1024 * 1024 * 1024
 MAX_FOLDER_DEPTH = 8
 IDLE_TIMEOUT_SECONDS = 300
+
+
+def _require_choice(payload: dict, key: str, choices: tuple[str, ...], default: str) -> str:
+    value = payload.get(key, default)
+    if not isinstance(value, str) or value not in choices:
+        raise BackendError(f"{key} must be one of: {', '.join(choices)}")
+    return value
+
+
+def _require_integer(payload: dict, key: str, default: int,
+                     minimum: int, maximum: int | None = None) -> int:
+    value = payload.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise BackendError(f"{key} must be an integer")
+    if value < minimum or (maximum is not None and value > maximum):
+        suffix = f" to {maximum}" if maximum is not None else " or greater"
+        raise BackendError(f"{key} must be {minimum}{suffix}")
+    return value
+
+
+def _require_strength(payload: dict) -> float:
+    if "correction_strength" in payload and "blend" in payload:
+        if payload["correction_strength"] != payload["blend"]:
+            raise BackendError("correction_strength and blend must match when both are supplied")
+    value = payload["correction_strength"] if "correction_strength" in payload else payload.get("blend", 0.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise BackendError("correction_strength must be a finite number from 0 to 1")
+    try:
+        value = float(value)
+    except (OverflowError, ValueError):
+        raise BackendError("correction_strength must be a finite number from 0 to 1")
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise BackendError("correction_strength must be a finite number from 0 to 1")
+    return value
+
+
+def _solver_metadata(assignment, swap_limit: int | None = None) -> dict:
+    return {
+        "algorithm": assignment.matching_algorithm,
+        "algorithm_version": assignment.algorithm_version,
+        "fallback_used": assignment.sparse_fallback_used,
+        "effective_k": assignment.sparse_final_k,
+        "attempted_k": list(assignment.sparse_attempted_k),
+        "swaps": assignment.swap_count,
+        "swap_limit": swap_limit,
+        "image_mode": assignment.image_mode,
+        "descriptor_mode": assignment.descriptor_mode,
+        "correction_method": assignment.correction_method,
+        "correction_scope": assignment.correction_scope,
+        "correction_version": assignment.correction_version,
+        "reuse_limit": assignment.source_reuse_limit,
+        "repeated_source_counts": list(assignment.repeated_source_counts),
+    }
 IDLE_CHECK_INTERVAL_SECONDS = 15
 STATIC_FILES = {"/": "index.html", "/app.css": "app.css", "/app.js": "app.js"}
 PHOTOS_ALBUM_CHOOSER = '''
@@ -767,19 +821,32 @@ class LocalAppBackend:
             raise BackendError("A preview is being built")
         if session.pool is None:
             raise BackendError("Import a pool before comparison")
+        if not isinstance(payload, dict):
+            raise BackendError("Request JSON must be an object")
         candidates = payload.get("candidate_ids")
         if not isinstance(candidates, list) or not 1 <= len(candidates) <= 3:
             raise BackendError("Select between one and three target candidates")
+        if any(not isinstance(candidate, str) or not candidate.strip()
+               for candidate in candidates):
+            raise BackendError("Every candidate_id must be a non-empty string")
         if len(set(candidates)) != len(candidates):
             raise BackendError("Each target candidate must be selected only once")
         width = payload.get("width")
         height = payload.get("height")
         fit_mode = payload.get("fit_mode", "fill_paper")
         tile_fit_mode = payload.get("tile_fit_mode", "fill")
+        if fit_mode not in ("fill_paper", "keep_target_shape"):
+            raise BackendError("fit_mode must be 'fill_paper' or 'keep_target_shape'")
+        if tile_fit_mode not in ("fill", "pad"):
+            raise BackendError("tile_fit_mode must be 'fill' or 'pad'")
         paper_width = payload.get("paper_width_inches")
         paper_height = payload.get("paper_height_inches")
         paper_follow_target = payload.get("paper_follow_target", False)
         dpi = payload.get("dpi", 300)
+        if isinstance(dpi, bool) or not isinstance(dpi, int):
+            raise BackendError("DPI must be an integer")
+        if dpi < 1:
+            raise BackendError("DPI must be positive")
         paper_settings = None
         if paper_width is not None or paper_height is not None:
             if paper_width is None or paper_height is None:
@@ -798,12 +865,39 @@ class LocalAppBackend:
             raise BackendError("Width and height must be integers")
         try:
             tile_shape = payload.get("tile_shape", "auto")
-            blend = payload.get("blend", 0.0)
+            if not isinstance(tile_shape, str):
+                raise BackendError("tile_shape must be a string")
+            blend = _require_strength(payload)
             cell_limit = payload.get("cell_limit")
+            if cell_limit is not None:
+                if isinstance(cell_limit, bool) or not isinstance(cell_limit, int):
+                    raise BackendError("cell_limit must be an integer or null")
+            matching_algorithm = _require_choice(payload, "matching_algorithm", ("exact", "greedy", "greedy_swaps", "sparse"), "exact")
+            source_reuse_limit = _require_choice(payload, "source_reuse_limit", ("one", "two", "three", "unlimited"), "one")
+            swap_iteration_limit = _require_integer(payload, "swap_iteration_limit", 100, 0)
+            sparse_candidate_count = _require_integer(payload, "sparse_candidate_count", 20, 1)
+            sparse_fallback = _require_choice(payload, "sparse_fallback", ("exact", "greedy_swaps", "none"), "exact")
+            descriptor_mode = _require_choice(payload, "descriptor_mode", ("4x4", "multiscale"), "4x4")
+            image_mode = _require_choice(payload, "image_mode", ("full_color", "grayscale"), "full_color")
+            correction_method = _require_choice(payload, "correction_method", ("linear_blend", "lab_mean_shift"), "linear_blend")
+            correction_scope = _require_choice(payload, "correction_scope", ("matching", "render_only"), "matching")
+            if image_mode == "grayscale" and correction_method == "lab_mean_shift":
+                raise BackendError("lab_mean_shift correction is unsupported with grayscale image_mode")
             layout_settings = LayoutSettings(fit_mode=fit_mode, tile_shape=tile_shape,
                                              cell_limit=cell_limit,
                                              tile_fit_mode=tile_fit_mode)
-            assignment_settings = AssignmentSettings(blend_strength=float(blend))
+            assignment_settings = AssignmentSettings(
+                blend_strength=blend,
+                matching_algorithm=matching_algorithm,
+                source_reuse_limit=source_reuse_limit,
+                swap_iteration_limit=swap_iteration_limit,
+                sparse_candidate_count=sparse_candidate_count,
+                sparse_fallback=sparse_fallback,
+                descriptor_mode=descriptor_mode,
+                image_mode=image_mode,
+                correction_method=correction_method,
+                correction_scope=correction_scope,
+            )
         except (TypeError, ValueError) as exc:
             raise BackendError(str(exc))
         items_by_id = {source_item_id(item): item for item in session.pool.usable}
@@ -854,9 +948,18 @@ class LocalAppBackend:
                                 "stable_assignment_seconds": 0.0},
                "pool_inventory": pool_inventory,
                "settings": {"width": width, "height": height, "tile_shape": tile_shape,
-                            "blend": float(blend), "cell_limit": cell_limit,
+                            "blend": blend, "correction_strength": blend, "cell_limit": cell_limit,
                             "fit_mode": fit_mode, "tile_fit_mode": tile_fit_mode, "dpi": dpi,
                             "paper": paper_settings,
+                            "matching_algorithm": matching_algorithm,
+                            "source_reuse_limit": source_reuse_limit,
+                            "swap_iteration_limit": swap_iteration_limit,
+                            "sparse_candidate_count": sparse_candidate_count,
+                            "sparse_fallback": sparse_fallback,
+                            "descriptor_mode": descriptor_mode,
+                            "image_mode": image_mode,
+                            "correction_method": correction_method,
+                            "correction_scope": correction_scope,
                             "layout_settings": asdict(layout_settings),
                             "assignment_settings": asdict(assignment_settings)},
                "pool_source_ids": [source_item_id(item) for item in sources]}
@@ -899,9 +1002,15 @@ class LocalAppBackend:
                         paper_width, paper_height,
                         paper_settings["dpi"], paper_settings["fit_mode"],
                     )
+                reuse_limit = assignment_settings.source_reuse_limit
+                source_capacity = (len(sources) if reuse_limit == "one"
+                                  else len(sources) * 2 if reuse_limit == "two"
+                                  else len(sources) * 3 if reuse_limit == "three"
+                                  else MAX_POOL_FILES)
                 layout = build_layout(target.rgb,
                                       [(item.record.size[0], item.record.size[1]) for item in sources],
-                                      candidate_width, candidate_height, settings=layout_settings)
+                                      candidate_width, candidate_height, settings=layout_settings,
+                                      source_capacity=source_capacity)
                 preview = build_preview_data_from_items(layout, target.source_id, target.rgb, sources,
                                                         assignment_settings, cancel_event=cancel,
                                                         descriptor_cache=job["descriptor_cache"],
@@ -909,6 +1018,8 @@ class LocalAppBackend:
                                                         cost_profile=job["cost_profile"])
                 job["previews"][target.source_id] = replace(preview, cost_calculation=None)
                 assignment = preview.assignment
+                layout_summary = self._layout_summary(layout, assignment)
+                usage = self._assignment_usage(assignment)
                 results.append({
                     "target_id": target.source_id,
                     "assignment_id": assignment.assignment_id,
@@ -920,8 +1031,12 @@ class LocalAppBackend:
                     "relaxed_score_diagnostic": assignment.relaxed_relative_match_score,
                     "score_version": assignment.score_version,
                     "cost_version": assignment.cost_version,
-                    "layout": self._layout_summary(layout),
+                    "layout": layout_summary,
+                    **usage,
                     "eligible_source_ids": [source_item_id(item) for item in sources],
+                    "solver_metadata": _solver_metadata(
+                        assignment, job["settings"]["swap_iteration_limit"]
+                    ),
                 })
                 job["completed"] = len(results)
                 session.pool.release_full_resolution()
@@ -941,6 +1056,7 @@ class LocalAppBackend:
                 "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
                 "descriptor_cache": descriptor_stats,
                 "cost_profile": dict(job.get("cost_profile", {})),
+                "effective_settings": dict(job["settings"]),
                 "rmse_warning_state": "provisional",
             }
             job["status"] = "cancelled" if cancel.is_set() else "complete"
@@ -1013,7 +1129,24 @@ class LocalAppBackend:
                 "cancelled": job["status"] == "cancelled"}
 
     @staticmethod
-    def _layout_summary(layout) -> dict:
+    def _assignment_usage(assignment) -> dict:
+        counts = {}
+        for cell in assignment.cell_assignments:
+            counts[cell.source_id] = counts.get(cell.source_id, 0) + 1
+        assigned_source_ids = sorted(counts)
+        repeated_source_counts = [[source_id, count]
+                                  for source_id, count in sorted(counts.items())
+                                  if count > 1]
+        return {
+            "assigned_cells": len(assignment.cell_assignments),
+            "distinct_sources_used": len(assigned_source_ids),
+            "assigned_source_ids": assigned_source_ids,
+            "repeated_source_counts": repeated_source_counts,
+        }
+
+    @classmethod
+    def _layout_summary(cls, layout, assignment) -> dict:
+        usage = cls._assignment_usage(assignment)
         return {
             "width": layout.output_width,
             "height": layout.output_height,
@@ -1023,7 +1156,8 @@ class LocalAppBackend:
             "fit_mode": layout.fit_mode,
             "tile_fit_mode": layout.tile_fit_mode,
             "eligible_photos": layout.eligible_target_count,
-            "used_photos": layout.grid.cell_count,
+            "used_photos": usage["distinct_sources_used"],
+            **usage,
             "actual_cell_aspect": layout.grid.average_cell_aspect,
             "relative_aspect_error": layout.grid.relative_aspect_error,
             "perfectly_fitted": layout.grid.perfectly_fitted,
@@ -1046,11 +1180,24 @@ class LocalAppBackend:
         if target_result is None:
             raise BackendError("Target is not an approved candidate from this comparison")
         frozen = job["settings"]
-        if any(payload.get(key, frozen[key]) != frozen[key]
-               for key in ("width", "height", "fit_mode", "tile_shape",
-                           "tile_fit_mode", "blend", "cell_limit")
-               if key in payload and key in frozen):
-            raise BackendError("Preview settings differ from the comparison job")
+        flat_keys = ("width", "height", "fit_mode", "tile_shape", "tile_fit_mode",
+                     "blend", "correction_strength", "cell_limit", "matching_algorithm",
+                     "source_reuse_limit", "swap_iteration_limit", "sparse_candidate_count",
+                     "sparse_fallback", "descriptor_mode", "image_mode",
+                     "correction_method", "correction_scope")
+        for key in flat_keys:
+            if key not in payload:
+                continue
+            if key in ("blend", "correction_strength"):
+                try:
+                    supplied = _require_strength(payload)
+                except BackendError:
+                    raise
+                if supplied != float(frozen["correction_strength"]):
+                    raise BackendError("Preview settings differ from the comparison job")
+                continue
+            if payload[key] != frozen[key]:
+                raise BackendError("Preview settings differ from the comparison job")
         dpi = payload.get("dpi", frozen.get("dpi", 300))
         if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi != frozen.get("dpi", 300):
             raise BackendError("Preview DPI differs from the comparison job")
@@ -1062,7 +1209,7 @@ class LocalAppBackend:
             raise BackendError(f"Preview source verification failed: {exc}")
         preview = job["previews"].get(target_id)
         if preview is None:
-            raise BackendError("Exact comparison preview data is unavailable; rerun comparison")
+            raise BackendError("Comparison preview data is unavailable; rerun comparison")
         layout = preview.layout
         if preview.assignment.assignment_id != target_result["assignment_id"]:
             raise BackendError("Preview identity changed; rerun the comparison")
@@ -1093,7 +1240,8 @@ class LocalAppBackend:
                            "dpi": dpi,
                            "physical_width_inches": layout.output_width / dpi,
                            "physical_height_inches": layout.output_height / dpi},
-            "layout": self._layout_summary(layout),
+            "layout": self._layout_summary(layout, preview.assignment),
+            **self._assignment_usage(preview.assignment),
             "cells": [{"source_id": cell.source_id, "crop": asdict(cell.crop),
                        "retained_fraction": cell.crop.retained_fraction}
                       for cell in preview.cell_assignments],
@@ -1101,6 +1249,11 @@ class LocalAppBackend:
             "rmse": preview.assignment.rmse,
             "relative_match_score": preview.assignment.relative_match_score,
             "blend_strength": preview.blend_strength,
+            "correction_strength": preview.blend_strength,
+            "settings": dict(frozen),
+            "solver_metadata": _solver_metadata(
+                preview.assignment, frozen["swap_iteration_limit"]
+            ),
             "resources": asdict(estimate_render_resources(preview,
                                                           RenderSettings(dpi=dpi))),
         }
@@ -1145,7 +1298,7 @@ class LocalAppBackend:
                                              preview_record["preview"])
         if preview_warnings and (payload.get("approved_preview_id") != preview_id
                                  or payload.get("approve_warnings") is not True):
-            raise BackendError("Review and approve the warnings for this exact preview before rendering")
+            raise BackendError("Review and approve the warnings for this preview before rendering")
         if (preview_record["preview"].layout.mismatch_requires_approval
                 and payload.get("approve_grid_mismatch") is not True):
             raise BackendError("Grid aspect mismatch requires explicit approval")

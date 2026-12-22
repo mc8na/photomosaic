@@ -19,7 +19,7 @@ import numpy as np
 import png
 from PIL import Image
 
-from .assignment import PreviewData, SourceImage, blend_rgb
+from .assignment import PreviewData, SourceImage, blend_rgb, lab_mean_shift_rgb
 from .layout import (
     LayoutError,
     MAX_OUTPUT_PIXELS,
@@ -27,6 +27,8 @@ from .layout import (
     pad_tile_rgb,
     resize_fitted_tile,
     rotate_tile_for_shape,
+    linear_srgb_to_lab,
+    srgb_to_linear,
     validate_output_size,
 )
 
@@ -258,6 +260,44 @@ def _rgb_crop(rgb: np.ndarray, crop) -> np.ndarray:
 def _cover_resize(rgb: np.ndarray, width: int, height: int,
                   tile_fit_mode: str = "fill") -> np.ndarray:
     return resize_fitted_tile(rgb, width, height, tile_fit_mode)
+
+
+def _grayscale_rgb(rgb: np.ndarray) -> np.ndarray:
+    lightness = linear_srgb_to_lab(srgb_to_linear(rgb.astype(np.float64) / 255.0))[..., 0]
+    lightness = np.clip(lightness, 0.0, 100.0)
+    fy = (lightness + 16.0) / 116.0
+    luminance = np.where(lightness > 8.0, fy ** 3, lightness / 903.3)
+    encoded = np.where(luminance <= 0.0031308, luminance * 12.92,
+                       1.055 * np.power(luminance, 1.0 / 2.4) - 0.055)
+    quantized = np.clip(np.rint(np.clip(encoded, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+    return np.repeat(quantized[..., None], 3, axis=2)
+
+
+def _prepare_assigned_tile(source: np.ndarray, preview: PreviewData,
+                           assignment, cell) -> np.ndarray:
+    prepared = (pad_tile_rgb(source, preview.layout.grid.nominal_aspect)
+                if preview.layout.tile_fit_mode == "pad"
+                else rotate_tile_for_shape(source, preview.layout.grid.nominal_aspect))
+    crop = _rgb_crop(prepared, assignment.crop)
+    if preview.blend_strength:
+        if preview.correction_method == "lab_mean_shift":
+            crop = lab_mean_shift_rgb(
+                crop,
+                assignment.target_cell_mean_lab,
+                preview.blend_strength,
+                chunk_pixels=262_144,
+            )
+        else:
+            crop = blend_rgb(
+                crop,
+                assignment.target_cell_mean_linear,
+                preview.blend_strength,
+                chunk_pixels=262_144,
+            )
+    tile = _cover_resize(crop, cell.width, cell.height, preview.layout.tile_fit_mode)
+    if preview.image_mode == "grayscale":
+        return _grayscale_rgb(tile)
+    return tile
 
 
 def _check_disk_free(path: Path, required_bytes: int) -> None:
@@ -503,23 +543,20 @@ def render_print(preview: PreviewData,
                             preview.layout.tile_fit_mode,
                             float(preview.layout.grid.nominal_aspect).hex(),
                             float(preview.blend_strength).hex(),
+                            preview.image_mode,
+                            preview.correction_method,
+                            preview.correction_scope,
+                            preview.correction_version,
                             tuple(float(value).hex() for value in assignment.target_cell_mean_linear)
                             if preview.blend_strength else None,
+                            tuple(float(value).hex() for value in assignment.target_cell_mean_lab)
+                            if preview.blend_strength and preview.correction_method == "lab_mean_shift"
+                            else None,
                         )
                         tile = tile_cache.get(tile_key)
                         if tile is None:
                             tile_prepare_started = time.perf_counter()
-                            prepared = (pad_tile_rgb(source, preview.layout.grid.nominal_aspect)
-                                        if preview.layout.tile_fit_mode == "pad"
-                                        else rotate_tile_for_shape(source, preview.layout.grid.nominal_aspect))
-                            crop_rgb = _rgb_crop(prepared, assignment.crop)
-                            if preview.blend_strength:
-                                crop_rgb = blend_rgb(crop_rgb,
-                                                     assignment.target_cell_mean_linear,
-                                                     preview.blend_strength,
-                                                     chunk_pixels=262_144)
-                            tile = _cover_resize(crop_rgb, cell.width, cell.height,
-                                                 preview.layout.tile_fit_mode)
+                            tile = _prepare_assigned_tile(source, preview, assignment, cell)
                             tile_bytes = int(tile.nbytes)
                             if tile_cache_bytes + tile_bytes <= settings.max_render_memory_bytes:
                                 tile_cache[tile_key] = tile

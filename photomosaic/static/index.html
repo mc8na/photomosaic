@@ -155,10 +155,34 @@
               <label for="cellLimit">Cell limit <span class="optional">optional</span></label>
               <input id="cellLimit" type="number" min="1" max="1500" inputmode="numeric" placeholder="Use as many as practical">
             </div>
+            <div class="setting">
+              <label for="matchingAlgorithm">Matching</label>
+              <select id="matchingAlgorithm"><option value="exact" selected>Exact</option><option value="greedy_swaps">Fast Approximate</option></select>
+            </div>
+            <div class="setting">
+              <label for="sourceReuseLimit">Repeated source use</label>
+              <select id="sourceReuseLimit"><option value="one" selected>Once per source</option><option value="two">Up to twice</option><option value="three">Up to three times</option><option value="unlimited">Unlimited</option></select>
+            </div>
+            <div class="setting">
+              <label for="imageMode">Image mode</label>
+              <select id="imageMode"><option value="full_color" selected>Full Color</option><option value="grayscale">Black and White</option></select>
+            </div>
+            <div class="setting">
+              <label for="descriptorMode">Tile detail</label>
+              <select id="descriptorMode"><option value="4x4" selected>4 x 4</option><option value="multiscale">Multiscale</option></select>
+            </div>
+            <div class="setting">
+              <label for="correctionMethod">Correction method</label>
+              <select id="correctionMethod"><option value="linear_blend" selected>Linear blend</option><option value="lab_mean_shift">Lab mean shift</option></select>
+            </div>
+            <div class="setting">
+              <label for="correctionScope">Correction scope</label>
+              <select id="correctionScope"><option value="matching" selected>Matching and render</option><option value="render_only">Render only</option></select>
+            </div>
             <div class="setting wide blend-setting">
-              <label for="blend">Color blending <span id="blendValue">Off</span></label>
-              <input id="blend" type="range" min="0" max="50" step="1" value="0">
-              <p class="field-note">Blending moves tile colors toward their target cell; original files are unchanged.</p>
+              <label for="blend">Correction strength <span id="blendValue">Off</span></label>
+              <input id="blend" type="range" min="0" max="100" step="1" value="0">
+              <p class="field-note">Strength moves tile colors toward their target cell; original files are unchanged.</p>
             </div>
           </div>
           <div id="dimensionReadout" class="dimension-readout">Actual dimensions appear after target selection.</div>
@@ -180,10 +204,10 @@
       <div class="stage-heading">
         <div class="stage-number">03</div>
         <div>
-          <p class="eyebrow">REVIEW THE EXACT ASSIGNMENT</p>
+          <p class="eyebrow">REVIEW THE MOSAIC PREVIEW</p>
           <h2 id="proofTitle">Choose and inspect</h2>
         </div>
-        <p class="stage-copy">The preview reuses the candidate's scored pool, assignment, crops, blend and output geometry.</p>
+        <p class="stage-copy">The preview reuses the candidate's scored pool, tile selection, crops, blend and output geometry.</p>
       </div>
       <div class="final-target-row">
         <label for="finalTarget">Final target</label>
@@ -221,7 +245,7 @@
           <label for="destinationPath">New output PNG path on this Mac</label>
           <input id="destinationPath" type="text" autocomplete="off" placeholder="/Users/you/Desktop/mosaic.png">
           <p class="field-note">Enter an absolute path. The destination filesystem is checked again when rendering begins.</p>
-          <label id="warningApprovalRow" class="approval-line" hidden><input id="approveWarnings" type="checkbox"> I reviewed and approve the warnings for this exact preview.</label>
+          <label id="warningApprovalRow" class="approval-line" hidden><input id="approveWarnings" type="checkbox"> I reviewed and approve the warnings for this preview.</label>
           <label id="gridApprovalRow" class="approval-line" hidden><input id="approveGrid" type="checkbox"> I explicitly approve the grid aspect mismatch.</label>
           <button id="renderButton" class="button accent" type="button" disabled>Approve and render PNG</button>
           <div id="renderProgress" class="progress-block" hidden>
