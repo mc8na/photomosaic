@@ -988,6 +988,9 @@ class LocalAppBackend:
                     break
                 item = items_by_id[candidate_id]
                 job["current_target_id"] = candidate_id
+                job["target_completed"] = 0
+                job["target_total"] = 0
+                job["target_stage"] = "layout"
                 target = source_from_pool_item(item)
                 candidate_width, candidate_height = width, height
                 if paper_settings is not None:
@@ -1011,8 +1014,14 @@ class LocalAppBackend:
                                       [(item.record.size[0], item.record.size[1]) for item in sources],
                                       candidate_width, candidate_height, settings=layout_settings,
                                       source_capacity=source_capacity)
+                def target_progress(update):
+                    job["target_completed"] = update.get("completed", 0)
+                    job["target_total"] = update.get("total", 0)
+                    job["target_stage"] = update.get("stage", "costs")
+
                 preview = build_preview_data_from_items(layout, target.source_id, target.rgb, sources,
                                                         assignment_settings, cancel_event=cancel,
+                                                        progress_callback=target_progress,
                                                         descriptor_cache=job["descriptor_cache"],
                                                         descriptor_cache_stats=job["descriptor_cache_stats"],
                                                         cost_profile=job["cost_profile"])
@@ -1087,7 +1096,12 @@ class LocalAppBackend:
             raise BackendError("Job is unknown or stale")
         return {"job_id": job_id, "status": job["status"],
                 "completed": job["completed"], "total": job["total"],
-                "stage": job.get("stage"), "result": job["result"],
+                "stage": job.get("stage"),
+                "current_target_id": job.get("current_target_id"),
+                "target_completed": job.get("target_completed", 0),
+                "target_total": job.get("target_total", 0),
+                "target_stage": job.get("target_stage"),
+                "result": job["result"],
                 "error": job["error"]}
 
     def candidate_thumbnail(self, session: Session, source_id: str) -> bytes:

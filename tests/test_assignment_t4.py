@@ -19,6 +19,27 @@ class T4AssignmentTests(unittest.TestCase):
             photomosaic.LayoutSettings(tile_shape="square"),
         )
 
+    def test_cost_progress_reports_each_source_and_is_bounded(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(f"s{index}", np.full_like(target, index * 40))
+                   for index in range(3)]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 3, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        updates = []
+
+        photomosaic.build_preview_data(
+            layout, "target", target, sources,
+            progress_callback=lambda update: updates.append(update),
+        )
+
+        self.assertGreaterEqual(len(updates), 3)
+        self.assertTrue(all(update["completed"] <= update["total"] for update in updates))
+        self.assertTrue(all(update["completed"] >= 1 for update in updates))
+        self.assertEqual(updates[-1]["completed"], 3)
+        self.assertEqual(updates[-1]["total"], 3)
+
     def test_greedy_rectangular_costs_ties_identity_and_exact_reference(self):
         target = np.zeros((8, 16, 3), dtype=np.uint8)
         sources = [photomosaic.SourceImage(source_id, target.copy())

@@ -688,6 +688,7 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
             layout, target_pixels, ids,
             lambda source_index: sorted_sources[source_index].rgb,
             settings, cancel_event=cancel_event,
+            progress_callback=progress_callback,
         )
     target_cell_descriptors = tuple(
         _descriptors_for_bounds(target_pixels, cell, None, 0.0,
@@ -782,6 +783,12 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
                     costs[cell_index, source_index] = best_cost
                     crop_indices[cell_index, source_index] = best_crop
                     prepared = None
+            if progress_callback is not None:
+                progress_callback({
+                    "completed": source_index + 1,
+                    "total": len(sorted_sources),
+                    "stage": "detailed_costs",
+                })
     descriptor_arrays = (target_descriptors if settings.descriptor_mode == "multiscale"
                          else (target_descriptors,))
     for array in (*descriptor_arrays, target_means, costs, crop_indices):
@@ -994,6 +1001,7 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
                              source_ids: tuple[str, ...], source_loader: object,
                              settings: AssignmentSettings,
                              *, cancel_event: object | None = None,
+                             progress_callback: object | None = None,
                              source_release: object | None = None,
                              cost_profile: dict | None = None) -> CostCalculation:
     calculation_started = time.perf_counter()
@@ -1090,6 +1098,12 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
         finally:
             if callable(source_release):
                 source_release(source_index)
+            if progress_callback is not None:
+                progress_callback({
+                    "completed": source_index + 1,
+                    "total": len(source_ids),
+                    "stage": "coarse_costs",
+                })
     rankings = tuple(tuple(index for _, _, index in sorted(row))
                      for row in ranked_rows)
     capacities = _source_capacities(
@@ -1151,6 +1165,12 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
         finally:
             if callable(source_release):
                 source_release(source_index)
+            if progress_callback is not None:
+                progress_callback({
+                    "completed": source_index + 1,
+                    "total": len(source_ids),
+                    "stage": "detailed_costs",
+                })
     descriptor_arrays = (target_descriptors if settings.descriptor_mode == "multiscale"
                          else (target_descriptors,))
     for array in (*descriptor_arrays, target_means, costs, crop_indices):
@@ -1708,7 +1728,8 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
 
         return _sparse_cost_calculation(
             layout, target_pixels, ids, load_sparse_source, settings,
-            cancel_event=cancel_event, source_release=release_sparse_source,
+            cancel_event=cancel_event, progress_callback=progress_callback,
+            source_release=release_sparse_source,
             cost_profile=cost_profile,
         )
     target_descriptor_started = time.perf_counter()
@@ -1878,6 +1899,12 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                 release_full_resolution()
             rgb = None
             prepared = None
+            if progress_callback is not None:
+                progress_callback({
+                    "completed": source_index + 1,
+                    "total": len(ordered),
+                    "stage": "detailed_costs",
+                })
 
     crop_option_tuple = tuple(crop_options)
     if cost_profile is not None:

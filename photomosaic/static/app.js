@@ -704,6 +704,13 @@ async function pollJob(jobId, kind, generation) {
     bar.value = Math.min(completed, Math.max(total, 1));
     byId(textId).textContent = `${completed} / ${total}${job.stage ? ` - ${job.stage}` : ""}`;
     if (job.current_target_id) byId(textId).textContent += ` - ${recordName(recordById(job.current_target_id) || job.current_target_id)}`;
+    if (kind === "compare" && Number(job.target_total || 0) > 0) {
+      const targetCompleted = Number(job.target_completed || 0);
+      const targetTotal = Number(job.target_total || 0);
+      const targetPercent = Math.round((targetCompleted / targetTotal) * 100);
+      const targetStage = job.target_stage === "coarse_costs" ? "coarse costs" : "detailed costs";
+      byId(textId).textContent += ` - ${targetPercent}% ${targetStage}`;
+    }
     byId(titleId).textContent = kind === "render" && total ? "Rendering print PNG" : kind === "compare" ? "Comparing selected targets" : job.stage?.startsWith("copying Photos") ? "Copying Photos originals" : "Analyzing photographs";
     if (statusTerminal.has(job.status)) {
       byId(blockId).hidden = true;
