@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,20 @@ from photomosaic import cli
 
 
 class T7CliTests(unittest.TestCase):
+    def setUp(self):
+        self.cache_directory = tempfile.TemporaryDirectory()
+        previous = os.environ.get("PHOTOMOSAIC_CACHE_DIR")
+        os.environ["PHOTOMOSAIC_CACHE_DIR"] = self.cache_directory.name
+        self.addCleanup(self._restore_cache_environment, previous)
+        self.addCleanup(self.cache_directory.cleanup)
+
+    @staticmethod
+    def _restore_cache_environment(previous):
+        if previous is None:
+            os.environ.pop("PHOTOMOSAIC_CACHE_DIR", None)
+        else:
+            os.environ["PHOTOMOSAIC_CACHE_DIR"] = previous
+
     def make_sources(self, root, colors=((20, 40, 60), (140, 80, 30), (90, 150, 200), (30, 180, 90))):
         sources = []
         for index, color in enumerate(colors):
@@ -72,6 +87,20 @@ class T7CliTests(unittest.TestCase):
             with Image.open(preview) as image:
                 self.assertEqual(image.format, "PNG")
             self.assertEqual(originals, {path: path.read_bytes() for path in sources})
+
+    def test_clear_cache_command_removes_persistent_entries(self):
+        cache = photomosaic.PrivateAnalysisCache(
+            persistent_root=photomosaic.default_persistent_cache_dir(),
+            storage_limit=1024 * 1024,
+        )
+        self.assertTrue(cache.put_descriptor(("cli-clear",), b"x" * 128, "hash"))
+        cache.cleanup()
+        output = io.StringIO()
+        with patch("sys.stdout", output):
+            self.assertEqual(cli.main(["clear-cache"]), 0)
+        result = json.loads(output.getvalue())
+        self.assertGreaterEqual(result["entries_removed"], 1)
+        self.assertGreater(result["bytes_removed"], 0)
 
     def test_one_two_and_three_candidates_share_entire_pool_and_fit_only_selected(self):
         with tempfile.TemporaryDirectory() as directory:

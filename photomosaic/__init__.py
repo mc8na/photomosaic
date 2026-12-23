@@ -10,6 +10,9 @@ from .images import (
     probe_image,
 )
 from .pool import (
+    DEFAULT_DECODE_WORKING_SET_LIMIT,
+    DEFAULT_MAX_IMPORT_BYTES,
+    DEFAULT_PERSISTENT_CACHE_LIMIT,
     T2_CACHE_VERSION,
     AnalysisCache,
     DuplicateGroup,
@@ -22,6 +25,7 @@ from .pool import (
     PrivateAnalysisCache,
     SessionCache,
     content_hash,
+    default_persistent_cache_dir,
 )
 from .layout import (
     MISMATCH_APPROVAL_THRESHOLD,
@@ -145,6 +149,9 @@ from .renderer import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "DEFAULT_DECODE_WORKING_SET_LIMIT",
+    "DEFAULT_MAX_IMPORT_BYTES",
+    "DEFAULT_PERSISTENT_CACHE_LIMIT",
     "DEFAULT_DECODED_PIXEL_LIMIT",
     "T2_CACHE_VERSION",
     "ImageError",
@@ -163,6 +170,7 @@ __all__ = [
     "PrivateAnalysisCache",
     "SessionCache",
     "content_hash",
+    "default_persistent_cache_dir",
     "MISMATCH_APPROVAL_THRESHOLD",
     "WARN_OUTPUT_PIXELS",
     "MAX_OUTPUT_PIXELS",

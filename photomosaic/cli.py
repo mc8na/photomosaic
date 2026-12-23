@@ -16,7 +16,13 @@ import threading
 from .assignment import AssignmentSettings, build_preview_data, source_from_pool_item, source_item_id
 from .images import ImageError
 from .layout import LayoutSettings, PixelCell, build_layout, partition_axis
-from .pool import ImagePool, NormalizationSettings, PrivateAnalysisCache
+from .pool import (
+    DEFAULT_PERSISTENT_CACHE_LIMIT,
+    ImagePool,
+    NormalizationSettings,
+    PrivateAnalysisCache,
+    default_persistent_cache_dir,
+)
 from .renderer import RenderError, RenderSettings, estimate_render_resources, render_print
 
 PROVISIONAL_RMSE_WARNING_THRESHOLD = 20.0
@@ -33,6 +39,7 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--storage-root")
+    commands.add_parser("clear-cache")
     for name in ("import", "score", "compare"):
         command = commands.add_parser(name)
         command.add_argument("--include-duplicates", action="store_true")
@@ -320,7 +327,10 @@ def _run(args):
         raise ValueError("Refusing to write over an input file")
     if len(set(destinations)) != len(destinations):
         raise ValueError("Preview and print destinations must be different")
-    with PrivateAnalysisCache() as cache:
+    with PrivateAnalysisCache(
+        storage_limit=DEFAULT_PERSISTENT_CACHE_LIMIT,
+        persistent_root=default_persistent_cache_dir(),
+    ) as cache:
         pool = ImagePool(cache=cache, include_duplicates=args.include_duplicates,
                          settings=NormalizationSettings(approved_color_fallback=args.approve_color_fallback))
         imported = pool.import_files(_expand_local_paths(args.files))
@@ -385,6 +395,14 @@ def main(argv=None):
     if args.command == "serve":
         from .server import run_server
         run_server(args.host, args.port, args.storage_root)
+        return 0
+    if args.command == "clear-cache":
+        with PrivateAnalysisCache(
+            storage_limit=DEFAULT_PERSISTENT_CACHE_LIMIT,
+            persistent_root=default_persistent_cache_dir(),
+        ) as cache:
+            result = cache.clear()
+        print(json.dumps(result, allow_nan=False))
         return 0
     try:
         result = _run(args)

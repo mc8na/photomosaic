@@ -42,6 +42,41 @@ variant is guaranteed. If a file's decoder or color metadata is unsupported,
 the app reports an import error or asks for explicit color-fallback approval.
 It does not silently install codecs or reinterpret unsupported metadata.
 
+## Fast workflow evaluation envelope
+
+The planned evaluation workload is 1,500 distinct eligible local-folder photos
+after duplicate policy, three target candidates, sparse K=30, detailed 4x4
+descriptors, correction strength 0, unlimited reuse, and a final assignment of
+100-300 cells. The review image will have a longest side of 600-1,200 pixels;
+the print target is a 7,200 x 10,800 RGB sRGB PNG at 300 DPI. This describes the
+evaluation contract, not a performance result or a currently guaranteed
+supported workload. Photos export and browser upload are separate intake
+contracts from local-folder import.
+
+The reference Mac documented for existing capacity work is a MacBookPro12,1
+(Intel Core i5-5257U, 4 logical CPUs, 8 GiB RAM) running macOS 12.7.6. This is a
+reference machine, not a verified minimum hardware requirement. Release setup
+supports Python 3.11-3.13 on macOS with Pillow 11.3.0, pillow-heif 1.1.1,
+NumPy 2.3.2, SciPy 1.16.1, and PyPNG 0.20220715.0.
+
+The initial workload admission envelope is at most 1,500 files, 100 MB per
+file, 8 GiB total compressed inputs, and 20 billion cumulative source pixels
+(20,000 megapixels).
+Supported containers are JPEG/MPO, PNG, TIFF, still WebP, P6 PPM, and decoder-
+supported HEIC/HEIF. Unsupported formats or variants remain per-file failures.
+The browser upload and Photos export paths additionally use up to 8 GiB of
+private session storage for copies and temporary data; folder imports hash and
+read originals in place. The persistent content cache is separately capped at
+8 GiB.
+
+For evaluation on the 8 GiB reference Mac, proposed process-tree RSS is at most
+6 GiB. Proposed disk budgets are 8 GiB for persistent cache, 8 GiB for session
+copies and transient work, and 1 GiB for output staging plus publication, with
+at least 3 GiB additional free-space reserve (20 GiB total when on one volume).
+These are admission and measurement budgets, not measured usage. Cache misses
+reserve an estimated 32 bytes per probed pixel, up to 2 GiB for one decode;
+native codecs may use more, so measured process-tree RSS remains authoritative.
+
 ### macOS launch
 
 After setup, double-click `launch-macos.command` in Finder, or run it from a
@@ -140,13 +175,37 @@ available through the API and UI with an explicit candidate count and fallback;
 it does not silently change to exact matching. Repeated-source use remains
 "once per source" by default; advanced reuse settings are separate.
 
-The private session cache stores thumbnails and compact immutable descriptor
-payloads, with bounded session storage and automatic cleanup. Cache keys include
-source content, normalization, EXIF/container orientation, effective rotation,
-fixed crop, tile aspect, fit, blend/correction, image/descriptor mode, chunk
-settings, cost and correction versions. Full-resolution RGB pixels are never
-persisted in the descriptor cache. Cache entries are invalidated when source
-content or descriptor-affecting settings change.
+The app keeps normalized thumbnails and compact immutable descriptors in a
+private, versioned persistent cache. On macOS its default location is
+`~/Library/Caches/Photomosaic/v2`; set `PHOTOMOSAIC_CACHE_DIR` to use another
+private directory. The cache is bounded to 8 GiB by default with least-recently
+used entry eviction. `python -m photomosaic clear-cache` explicitly clears the
+current version. Session cleanup removes uploads and temporary files but keeps
+cache artifacts. Originals and full-resolution RGB pixels are never persisted.
+
+Every import hashes the source bytes before looking up cached artifacts. The
+cache key is content-derived and does not contain source paths. Each imported
+pool item separately retains a path-specific device/inode/size/mtime snapshot
+and content hash. Comparison, preview, and print continue to hash and verify
+their source files against that snapshot; a cache hit never substitutes for
+source verification or silently accepts a changed file. Files are checked for
+state changes while hashing and decoding. Folder imports read originals in
+place; browser uploads and Photos album exports copy originals into temporary
+session storage and remove those copies at session cleanup. They remain distinct
+intake contracts: each file is limited to 100 MB and a pool import is limited to
+8 GiB of compressed input. The separate 8 GiB session limit applies to copied
+uploads/exports and temporary session data; folder imports read originals in
+place and are not charged against that copy-storage limit.
+
+Import currently uses one ordered worker and a queue capacity of one. Before a
+cache-miss decode, probed dimensions reserve an estimated 32 bytes per pixel,
+including normalization and native-buffer allowance, with a default 2 GiB
+per-decode working-set ceiling. This is a conservative admission estimate, not
+a promise about native decoder RSS. The separate cumulative analysis limit is
+20 billion pixels. Cache keys include source content, normalization,
+EXIF/container orientation, effective rotation, fixed crop, tile aspect, fit,
+blend/correction, image/descriptor mode, chunk settings, and cost/correction
+versions.
 
 The Python API also accepts `AssignmentSettings(matching_algorithm="greedy")`
 for preview building and target ranking, or `matching_algorithm="greedy"` in
@@ -342,8 +401,9 @@ on image content.
 `ImagePool` inventories T1 image records, hashes source bytes to identify exact
 duplicates, and lets callers include or exclude duplicate files through
 `include_duplicates` or `set_duplicate_inclusion()`. `PrivateAnalysisCache`
-stores normalized thumbnails and metadata in private per-session directories.
-Cache entries use a versioned key derived from source content and normalization
-settings. Pool, file, storage, and analysis limits are configurable through
-`PoolLimits`. Cache directories and files are cleaned explicitly and on context
-manager exit.
+stores normalized thumbnails and metadata in a private, versioned cache
+directory. Its persistent mode is used by the server and CLI; session cleanup
+leaves content-derived artifacts intact. Temporary mode remains available for
+isolated callers and removes its data on cleanup. Pool, file, storage,
+cumulative-analysis, and per-decode working-set limits are configurable through
+`PoolLimits`.

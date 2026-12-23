@@ -1,8 +1,12 @@
 import hashlib
+import json
 import os
+import subprocess
+import sys
 import threading
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -70,6 +74,170 @@ class T2PoolAndCacheTests(unittest.TestCase):
         finally:
             cache.cleanup()
 
+    def test_persistent_cache_reuses_artifacts_across_instances_without_paths(self):
+        source = self.save_image("restart.png", color=(30, 80, 160))
+        cache_root = self.root / "persistent-cache"
+        settings = photomosaic.NormalizationSettings()
+        first_cache = photomosaic.PrivateAnalysisCache(
+            persistent_root=cache_root, storage_limit=1024 * 1024,
+        )
+        first_pool = photomosaic.ImagePool(cache=first_cache, settings=settings)
+        first_item = first_pool.import_files([source])[0]
+        self.assertTrue(first_item.record.success, first_item.record.error)
+        first_cache.cleanup()
+        self.assertTrue(first_cache.entries_dir.exists())
+
+        second_cache = photomosaic.PrivateAnalysisCache(
+            persistent_root=cache_root, storage_limit=1024 * 1024,
+        )
+        second_pool = photomosaic.ImagePool(cache=second_cache, settings=settings)
+        try:
+            with patch("photomosaic.pool.decode_image") as decode:
+                with patch("photomosaic.pool.probe_image") as probe:
+                    second_item = second_pool.import_files([source])[0]
+            decode.assert_not_called()
+            probe.assert_not_called()
+            self.assertEqual(second_cache.cache_bytes, first_cache.cache_bytes)
+            self.assertEqual(second_item.path, str(source))
+            self.assertEqual(second_item.snapshot.content_hash, first_item.snapshot.content_hash)
+            artifact_metadata = next(
+                entry / "metadata.json" for entry in second_cache.entries_dir.iterdir()
+                if entry.is_dir() and not entry.name.startswith("descriptor-")
+            )
+            payload = json.loads(artifact_metadata.read_text("utf-8"))
+            self.assertNotIn("path", payload["record"])
+            self.assertNotIn(str(source), artifact_metadata.read_text("utf-8"))
+        finally:
+            second_cache.cleanup()
+
+    def test_persistent_cache_detects_mutation_and_keeps_path_snapshot(self):
+        source = self.save_image("mutable.png", color=(10, 20, 30))
+        cache_root = self.root / "mutation-cache"
+        cache = photomosaic.PrivateAnalysisCache(persistent_root=cache_root,
+                                                  storage_limit=1024 * 1024)
+        first_pool = photomosaic.ImagePool(cache=cache)
+        first_item = first_pool.import_files([source])[0]
+        old_hash = first_item.snapshot.content_hash
+        Image.new("RGB", (8, 6), (210, 120, 40)).save(source)
+        with self.assertRaisesRegex(photomosaic.ImageError, "changed after import"):
+            first_item.verify()
+        second_pool = photomosaic.ImagePool(cache=cache)
+        try:
+            with patch("photomosaic.pool.decode_image", wraps=photomosaic.decode_image) as decode:
+                changed_item = second_pool.import_files([source])[0]
+            self.assertNotEqual(changed_item.snapshot.content_hash, old_hash)
+            self.assertEqual(changed_item.snapshot.content_hash, changed_item.content_hash)
+            decode.assert_called_once()
+        finally:
+            cache.cleanup()
+
+    def test_persistent_cache_eviction_and_concurrent_access_are_bounded(self):
+        cache_root = self.root / "bounded-cache"
+        first = photomosaic.PrivateAnalysisCache(persistent_root=cache_root,
+                                                  storage_limit=700)
+        try:
+            self.assertTrue(first.put_descriptor(("descriptor", 1), b"a" * 384, "hash-1"))
+            self.assertTrue(first.put_descriptor(("descriptor", 2), b"b" * 384, "hash-2"))
+            stats = first.descriptor_cache_stats()
+            self.assertLessEqual(stats["storage_bytes"], 700)
+            self.assertIsNone(first.get_descriptor(("descriptor", 1)))
+            self.assertEqual(first.get_descriptor(("descriptor", 2)), b"b" * 384)
+        finally:
+            first.cleanup()
+
+        def write_and_read(index):
+            cache = photomosaic.PrivateAnalysisCache(
+                persistent_root=cache_root, storage_limit=1024 * 1024,
+            )
+            try:
+                payload = b"z" * 384
+                self.assertTrue(cache.put_descriptor(("shared",), payload, "shared-hash"))
+                self.assertEqual(cache.get_descriptor(("shared",)), payload)
+            finally:
+                cache.cleanup()
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            list(executor.map(write_and_read, range(8)))
+
+    def test_persistent_cache_serializes_writes_across_processes(self):
+        cache_root = self.root / "process-cache"
+        child_script = (
+            "from photomosaic.pool import PrivateAnalysisCache; "
+            "import sys; "
+            "cache = PrivateAnalysisCache(persistent_root=sys.argv[1], storage_limit=1048576); "
+            "assert cache.put_descriptor(('process-shared',), b'p' * 128, 'hash'); "
+            "assert cache.get_descriptor(('process-shared',)) == b'p' * 128"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", child_script, str(cache_root)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        parent_cache = photomosaic.PrivateAnalysisCache(
+            persistent_root=cache_root, storage_limit=1024 * 1024,
+        )
+        try:
+            self.assertTrue(parent_cache.put_descriptor(
+                ("process-shared",), b"p" * 128, "hash",
+            ))
+            stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            self.assertEqual(parent_cache.get_descriptor(("process-shared",)), b"p" * 128)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            parent_cache.cleanup()
+
+    def test_decode_working_set_is_reserved_before_decode(self):
+        source = self.save_image("decode-budget.png", size=(10, 10))
+        pool = photomosaic.ImagePool(limits=photomosaic.PoolLimits(
+            decode_working_set_bytes=1000,
+        ))
+        try:
+            with patch("photomosaic.pool.decode_image") as decode:
+                item = pool.import_files([source])[0]
+            decode.assert_not_called()
+            self.assertFalse(item.record.success)
+            self.assertEqual(item.record.error.code, "decode_working_set_limit")
+            self.assertEqual(pool.import_profile["decode_workers"], 1)
+            self.assertEqual(pool.import_profile["decode_queue_capacity"], 1)
+            self.assertEqual(pool.import_profile["peak_decode_reservation_bytes"], 0)
+        finally:
+            pool.cache.cleanup()
+
+    def test_source_reload_enforces_decode_working_set_before_decode(self):
+        source = self.save_image("reload-budget.png", size=(10, 10))
+        pool = photomosaic.ImagePool()
+        try:
+            item = pool.import_files([source])[0]
+            item.release_full_resolution()
+            item.decode_working_set_bytes = 1000
+            with patch("photomosaic.pool.decode_image") as decode:
+                with self.assertRaisesRegex(
+                        photomosaic.ImageError, "Estimated decode working set"):
+                    item.load_full_resolution()
+            decode.assert_not_called()
+        finally:
+            pool.cache.cleanup()
+
+    def test_aggregate_compressed_byte_limit_stops_before_next_hash(self):
+        first = self.save_image("aggregate-one.png")
+        second = self.save_image("aggregate-two.png", color=(200, 30, 40))
+        pool = photomosaic.ImagePool(limits=photomosaic.PoolLimits(
+            max_import_bytes=first.stat().st_size,
+        ))
+        try:
+            items = pool.import_files([first, second])
+            self.assertTrue(items[0].record.success)
+            self.assertFalse(items[1].record.success)
+            self.assertEqual(items[1].record.error.code, "import_bytes_limit")
+            self.assertEqual(pool.import_profile["compressed_bytes_hashed"],
+                             first.stat().st_size)
+            self.assertEqual(pool.import_profile["compressed_bytes_copied"],
+                             first.stat().st_size)
+        finally:
+            pool.cache.cleanup()
+
     def test_changed_normalization_settings_change_cache_key(self):
         source = self.save_image("settings.png")
         record = photomosaic.decode_image(source)
@@ -96,6 +264,12 @@ class T2PoolAndCacheTests(unittest.TestCase):
             self.assertEqual(stats["bytes"], 384)
 
             self.assertIsNone(cache.get_descriptor(("miss",)))
+            broken_key = ("incomplete-descriptor",)
+            self.assertTrue(cache.put_descriptor(broken_key, payload, "hash-b"))
+            broken_entry = cache.entries_dir / f"descriptor-{cache._descriptor_key(broken_key)}"
+            (broken_entry / "metadata.json").unlink()
+            self.assertIsNone(cache.get_descriptor(broken_key))
+            self.assertFalse(broken_entry.exists())
             self.assertEqual(cache.invalidate("hash-a"), 1)
             self.assertIsNone(cache.get_descriptor(key))
             stats = cache.descriptor_cache_stats()
@@ -227,6 +401,50 @@ class T2PoolAndCacheTests(unittest.TestCase):
                                       progress_callback=on_progress)
             self.assertEqual(len(items), 1)
             self.assertEqual(progress[-1]["stage"], "cancelled")
+        finally:
+            pool.cache.cleanup()
+
+    def test_import_cancellation_during_hash_cleans_temporary_copy(self):
+        source = self.save_image("cancel-hash.png")
+        cancellation = threading.Event()
+        progress = []
+        pool = photomosaic.ImagePool()
+        real_sha256 = hashlib.sha256
+        real_named_temporary_file = tempfile.NamedTemporaryFile
+
+        class CancellingDigest:
+            def __init__(self):
+                self.digest = real_sha256()
+
+            def update(self, payload):
+                self.digest.update(payload)
+                cancellation.set()
+
+            def hexdigest(self):
+                return self.digest.hexdigest()
+
+        def temporary_copy(**kwargs):
+            return real_named_temporary_file(dir=self.root, **kwargs)
+
+        try:
+            with patch("photomosaic.pool.hashlib.sha256", side_effect=CancellingDigest), \
+                    patch("photomosaic.pool.tempfile.NamedTemporaryFile",
+                          side_effect=temporary_copy), \
+                    patch("photomosaic.pool.probe_image") as probe, \
+                    patch("photomosaic.pool.decode_image") as decode:
+                items = pool.import_files(
+                    [source], cancel_event=cancellation,
+                    progress_callback=progress.append,
+                )
+            probe.assert_not_called()
+            decode.assert_not_called()
+            self.assertEqual(items, [])
+            self.assertEqual(progress[-1]["stage"], "cancelled")
+            self.assertEqual(pool.import_profile["compressed_bytes_hashed"],
+                             source.stat().st_size)
+            self.assertEqual(pool.import_profile["compressed_bytes_copied"],
+                             source.stat().st_size)
+            self.assertFalse(any(self.root.glob(".photomosaic-import-*")))
         finally:
             pool.cache.cleanup()
 

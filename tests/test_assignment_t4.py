@@ -1,4 +1,5 @@
 import itertools
+import tempfile
 import unittest
 from collections import OrderedDict
 from dataclasses import replace
@@ -1426,6 +1427,48 @@ class T4AssignmentTests(unittest.TestCase):
         )
         self.assertGreater(blended_stats["misses"], 0)
         self.assertEqual(blended_stats["bytes"], sum(map(len, cache.values())))
+
+    def test_persistent_descriptor_cache_reuses_content_across_paths(self):
+        target = np.arange(8 * 8 * 3, dtype=np.uint8).reshape(8, 8, 3)
+        source = np.flip(target, axis=1).copy()
+        content_hash = "same-content-hash"
+
+        def item(path):
+            return SimpleNamespace(
+                record=SimpleNamespace(
+                    success=True,
+                    rgb_srgb=source.copy(),
+                    path=path,
+                    metadata=SimpleNamespace(exif_orientation=1, original_size=(8, 8)),
+                ),
+                content_hash=content_hash,
+                included=True,
+            )
+
+        layout = photomosaic.build_layout(
+            target, [(8, 8)], 8, 8,
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=1),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            cache = photomosaic.PrivateAnalysisCache(
+                persistent_root=directory, storage_limit=1024 * 1024,
+            )
+            try:
+                first = photomosaic.calculate_costs_from_items(
+                    layout, target, [item("/first/path.png")],
+                    descriptor_cache={}, persistent_descriptor_cache=cache,
+                )
+                hits_before = cache.descriptor_cache_stats()["hits"]
+                with patch("photomosaic.assignment._actual_crop_descriptor",
+                           side_effect=AssertionError("cache miss rebuilt a descriptor")):
+                    second = photomosaic.calculate_costs_from_items(
+                        layout, target, [item("/second/path.png")],
+                        descriptor_cache={}, persistent_descriptor_cache=cache,
+                    )
+                np.testing.assert_array_equal(second.costs, first.costs)
+                self.assertGreater(cache.descriptor_cache_stats()["hits"], hits_before)
+            finally:
+                cache.cleanup()
 
     def test_descriptor_cache_entries_cannot_mutate_future_costs(self):
         target = np.zeros((8, 8, 3), dtype=np.uint8)

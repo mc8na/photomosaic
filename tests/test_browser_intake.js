@@ -487,3 +487,31 @@ test("compare button is re-enabled after a cancelled comparison", async () => {
   assert.equal(app.element("runComparison").disabled, false);
   assert.equal(app.evaluate("state.comparisonRunning"), false);
 });
+
+test("successful comparison retains its job id for preview", async () => {
+  const app = setup();
+  const calls = [];
+  app.context.globalPost = async (url, payload) => {
+    calls.push({ url, payload });
+    if (url === "/api/compare") return { job_id: "comparison-1" };
+    throw new Error(`Unexpected request: ${url}`);
+  };
+  app.evaluate(`
+    state.inventory = [{ id: "photo-1", success: true, included: true }];
+    state.selectedCandidates = ["photo-1"];
+    renderComparison = () => {};
+    paperSettings = () => ({ paper_width_inches: 10, paper_height_inches: 8 });
+    pollJob = async () => ({ result: {
+      candidate_count: 1,
+      completed_candidates: 1,
+      pool_source_ids: ["photo-1"],
+      results: [{ eligible_source_ids: ["photo-1"] }],
+    } });
+  `);
+
+  await app.evaluate("startComparison()");
+
+  assert.equal(app.evaluate("state.comparisonJobId"), "comparison-1");
+  assert.equal(app.evaluate("state.comparisonRunning"), false);
+  assert.equal(calls[0].url, "/api/compare");
+});

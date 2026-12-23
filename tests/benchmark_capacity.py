@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from photomosaic.pool import DEFAULT_PERSISTENT_CACHE_LIMIT, PrivateAnalysisCache
 from photomosaic.server import LocalAppBackend
 
 
@@ -74,7 +75,7 @@ class ProcessTreeMemorySampler:
             self.error = f"{type(exc).__name__}: {exc}"
 
     def _sample_loop(self) -> None:
-        while not self._stop.wait(0.25):
+        while not self._stop.wait(0.5):
             self._sample()
 
     def start(self) -> None:
@@ -109,6 +110,55 @@ def temporary_bytes(path: Path) -> int:
             except OSError:
                 pass
     return total
+
+
+def directory_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    try:
+        for item in path.rglob("*"):
+            if item.is_file():
+                total += item.stat().st_size
+    except OSError:
+        pass
+    return total
+
+
+class DiskUsageSampler:
+    def __init__(self, work: Path, cache_root: Path) -> None:
+        self.paths = {"temporary_work_bytes": work,
+                      "persistent_cache_bytes": cache_root}
+        self.peaks = {name: 0 for name in self.paths}
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._sample_loop, daemon=True)
+
+    def _sample(self) -> None:
+        for name, path in self.paths.items():
+            self.peaks[name] = max(self.peaks[name], directory_bytes(path))
+
+    def _sample_loop(self) -> None:
+        while not self._stop.wait(1.0):
+            self._sample()
+
+    def start(self) -> None:
+        self._sample()
+        self._thread.start()
+
+    def stop(self) -> dict:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+        self._sample()
+        return dict(self.peaks)
+
+
+def record_disk(report: dict, work: Path, cache_root: Path,
+                sampler: DiskUsageSampler) -> None:
+    report["disk"] = disk_usage(work)
+    report["temporary_disk_bytes"] = temporary_bytes(work)
+    report["persistent_cache_bytes"] = directory_bytes(cache_root)
+    report["peak_disk_bytes"] = sampler.stop()
 
 
 def private_safe_error(error: dict | None, source_paths: list[Path]) -> dict | None:
@@ -191,12 +241,22 @@ def generate_dataset(root: Path, count: int, width: int, height: int) -> list[Pa
     return paths
 
 
-def wait_job(backend: LocalAppBackend, session_id: str, token: str, job_id: str, timeout: float) -> dict:
+def wait_job(backend: LocalAppBackend, session_id: str, token: str, job_id: str,
+             timeout: float, cancel_after_seconds: float | None = None) -> dict:
     deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    cancellation_requested = False
     while time.monotonic() < deadline:
         _session_id, session = backend.get_session(token)
         status = backend.status(session, job_id)
+        if (not cancellation_requested and cancel_after_seconds is not None
+                and time.monotonic() - started >= cancel_after_seconds
+                and status["status"] == "running"):
+            backend.cancel(session, job_id)
+            cancellation_requested = True
+            status = backend.status(session, job_id)
         if status["status"] in ("complete", "failed", "cancelled"):
+            status["cancellation_requested"] = cancellation_requested
             return status
         time.sleep(0.25)
     raise TimeoutError(f"job {job_id} did not finish within {timeout} seconds")
@@ -224,7 +284,20 @@ def main() -> int:
     parser.add_argument("--descriptor-mode", choices=("4x4", "multiscale"), default="4x4")
     parser.add_argument("--image-mode", choices=("full_color", "grayscale"), default="full_color")
     parser.add_argument("--cell-limit", type=int, default=300)
+    parser.add_argument("--persistent-cache-dir", type=Path)
+    parser.add_argument("--clear-cache", action="store_true")
+    parser.add_argument("--cancel-after-seconds", type=float,
+                        help="request cancellation this many seconds after each job starts")
     args = parser.parse_args()
+    if args.cancel_after_seconds is not None and args.cancel_after_seconds < 0:
+        parser.error("--cancel-after-seconds must be non-negative")
+    if args.trial_type == "warm" and args.persistent_cache_dir is None:
+        parser.error("--trial-type warm requires --persistent-cache-dir")
+    if args.trial_type == "warm" and args.clear_cache:
+        parser.error("--trial-type warm cannot be combined with --clear-cache")
+    if (args.trial_type == "cold" and args.persistent_cache_dir is not None
+            and not args.clear_cache):
+        parser.error("cold trials with --persistent-cache-dir require --clear-cache")
 
     work = Path(tempfile.mkdtemp(prefix="photomosaic-benchmark-"))
     os.chmod(work, 0o700)
@@ -272,10 +345,28 @@ def main() -> int:
         "stages": stages,
     }
 
+    cache_root = (args.persistent_cache_dir.expanduser().resolve()
+                  if args.persistent_cache_dir else work / "persistent-cache")
+    cleared_cache = None
+    if args.clear_cache:
+        with PrivateAnalysisCache(
+            persistent_root=cache_root,
+            storage_limit=DEFAULT_PERSISTENT_CACHE_LIMIT,
+        ) as cache:
+            cleared_cache = cache.clear()
+    report["cache_contract"] = {
+        "persistent": True,
+        "shared_cache_directory_supplied": args.persistent_cache_dir is not None,
+        "cleared_before_trial": bool(args.clear_cache),
+        "trial_cache_state": args.trial_type,
+        "clear_result": cleared_cache,
+    }
     started = time.perf_counter()
     memory_sampler = ProcessTreeMemorySampler()
     memory_sampler.start()
-    backend = LocalAppBackend(storage_root=work / "app")
+    disk_sampler = DiskUsageSampler(work, cache_root)
+    disk_sampler.start()
+    backend = LocalAppBackend(storage_root=work / "app", cache_root=cache_root)
     session_id, session_data = backend.create_session()
     token = session_data["token"]
     _session_id, session = backend.get_session(token)
@@ -287,12 +378,14 @@ def main() -> int:
             else:
                 backend.authorize_folder(session, str(dataset.resolve()), recursive=True)
             import_job = backend.import_pool(session, {"paths": [str(p) for p in paths]})
-            import_status = wait_job(backend, session_id, token, "import", args.timeout)
+            import_status = wait_job(backend, session_id, token, "import", args.timeout,
+                                     args.cancel_after_seconds)
         except TimeoutError as exc:
             import_status = {"status": "timeout", "error": {"type": "TimeoutError", "message": str(exc)}}
 
     report["import_status"] = {
         "status": import_status.get("status"),
+        "cancellation_requested": import_status.get("cancellation_requested", False),
         "completed": import_status.get("completed", 0),
         "total": import_status.get("total", 0),
         "usable_count": (import_status.get("result") or {}).get("usable_count"),
@@ -306,27 +399,25 @@ def main() -> int:
         "profile": (import_status.get("result") or {}).get("profile", {}),
     }
     if import_status["status"] != "complete":
+        backend.cleanup()
         report["end_to_end_seconds"] = time.perf_counter() - started
         record_memory(report, memory_sampler)
-        report["disk"] = disk_usage(work)
+        record_disk(report, work, cache_root, disk_sampler)
         report_path = work / "report.json"
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        report["temporary_disk_bytes"] = temporary_bytes(work)
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report, indent=2))
         return 2
 
     if args.import_only:
         report["usable_count"] = len(session.pool.usable)
+        backend.cleanup()
         report["end_to_end_seconds"] = time.perf_counter() - started
         record_memory(report, memory_sampler)
-        report["disk"] = disk_usage(work)
+        record_disk(report, work, cache_root, disk_sampler)
         report_path = work / "report.json"
         report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-        report["temporary_disk_bytes"] = temporary_bytes(work)
-        report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         print(json.dumps(report, indent=2, default=str))
-        backend.cleanup()
         return 0
 
     pool = session.pool
@@ -374,12 +465,14 @@ def main() -> int:
             "image_mode": args.image_mode,
         })
         try:
-            compare_status = wait_job(backend, session_id, token, comparison["job_id"], args.timeout)
+            compare_status = wait_job(backend, session_id, token, comparison["job_id"],
+                                      args.timeout, args.cancel_after_seconds)
         except TimeoutError as exc:
             compare_status = {"status": "timeout", "error": {"type": "TimeoutError", "message": str(exc)}}
 
     report["compare_status"] = {
         "status": compare_status.get("status"),
+        "cancellation_requested": compare_status.get("cancellation_requested", False),
         "error": private_safe_error(compare_status.get("error"), paths),
     }
     if compare_status.get("result"):
@@ -399,15 +492,13 @@ def main() -> int:
         ]
 
     if compare_status["status"] == "timeout":
+        backend.cleanup()
         report["end_to_end_seconds"] = time.perf_counter() - started
         record_memory(report, memory_sampler)
-        report["disk"] = disk_usage(work)
+        record_disk(report, work, cache_root, disk_sampler)
         report_path = work / "report.json"
         report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-        report["temporary_disk_bytes"] = temporary_bytes(work)
-        report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         print(json.dumps(report, indent=2, default=str))
-        backend.cleanup()
         return 2
 
     if args.final and compare_status["status"] == "complete":
@@ -431,7 +522,8 @@ def main() -> int:
                 "approve_warnings": True,
             })
             try:
-                render_status = wait_job(backend, session_id, token, render["job_id"], args.timeout)
+                render_status = wait_job(backend, session_id, token, render["job_id"],
+                                         args.timeout, args.cancel_after_seconds)
             except TimeoutError as exc:
                 render_status = {"status": "timeout", "error": {"type": "TimeoutError", "message": str(exc)}}
         render_result = render_status.get("result")
@@ -440,6 +532,7 @@ def main() -> int:
             private_safe_render_result.pop("destination", None)
         report["render_status"] = {
             "status": render_status.get("status"),
+            "cancellation_requested": render_status.get("cancellation_requested", False),
             "result": private_safe_render_result,
             "profile": ((render_status.get("result") or {}).get("profile", {})
                         if isinstance(render_status.get("result"), dict) else {}),
@@ -464,10 +557,8 @@ def main() -> int:
 
     report["end_to_end_seconds"] = time.perf_counter() - started
     record_memory(report, memory_sampler)
-    report["disk"] = disk_usage(work)
+    record_disk(report, work, cache_root, disk_sampler)
     report_path = work / "report.json"
-    report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-    report["temporary_disk_bytes"] = temporary_bytes(work)
     report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(json.dumps(report, indent=2, default=str))
     backend.cleanup()

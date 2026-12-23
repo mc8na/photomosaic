@@ -1850,6 +1850,11 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             normalization = getattr(item, "normalization", None)
             normalization_key = tuple(sorted(vars(normalization).items())) if normalization is not None else None
             rgb = source_from_pool_item(item).rgb
+            source_content_hash = getattr(item, "content_hash", None)
+            if not source_content_hash:
+                source_content_hash = hashlib.sha256(
+                    np.ascontiguousarray(rgb).tobytes()
+                ).hexdigest()
             source_working_bytes = _source_working_bytes(
                 rgb.shape[1], rgb.shape[0], layout, include_rgb=True,
             )
@@ -1925,7 +1930,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                             DESCRIPTOR_CACHE_VERSION, COST_VERSION,
                             settings.descriptor_mode, settings.image_mode,
                             DESCRIPTOR_SCALE_WEIGHTS,
-                            ids[source_index], getattr(ordered[source_index], "content_hash", None),
+                            source_content_hash,
                             normalization_key,
                             getattr(metadata, "exif_orientation", None),
                             getattr(metadata, "original_size", None), tuple(int(value) for value in rgb.shape),
@@ -1996,7 +2001,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                                 putter = getattr(persistent_descriptor_cache, "put_descriptor", None)
                                 if callable(putter):
                                     putter(descriptor_key, persistent_payload,
-                                           getattr(ordered[source_index], "content_hash", None))
+                                         source_content_hash)
                     cost_started = time.perf_counter()
                     if settings.descriptor_mode == "multiscale":
                         target_descriptor = tuple(scale[cell_index]

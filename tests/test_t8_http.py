@@ -95,6 +95,20 @@ class T8HTTPTests(unittest.TestCase):
         self.assertTrue(self.backend.cleanup_idle_sessions(1))
         self.assertFalse(root.exists())
 
+    def test_persistent_cache_survives_session_cleanup(self):
+        first_id, first_data = self.backend.create_session()
+        _, first_session = self.backend.get_session(first_data["token"])
+        key = ("session-restart", "content-derived")
+        payload = b"c" * 128
+        self.assertTrue(first_session.cache.put_descriptor(key, payload, "content-hash"))
+        first_session.cleanup()
+        self.assertFalse(first_session.root.exists())
+
+        _, second_data = self.backend.create_session()
+        _, second_session = self.backend.get_session(second_data["token"])
+        self.assertEqual(second_session.cache.get_descriptor(key), payload)
+        self.assertIn(first_id, self.backend.sessions)
+
     def test_cancellable_osascript_terminates_child_on_session_close(self):
         cancellation = threading.Event()
 

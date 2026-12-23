@@ -1099,10 +1099,10 @@ async function startComparison() {
     renderComparison(job.result);
     showNotice(`Compared ${job.result.completed_candidates} explicit target candidate(s) against one shared pool of ${candidateSet.size} eligible photos.`, "success");
   } catch (error) {
+    state.comparisonJobId = null;
     byId("compareProgress").hidden = true;
     showNotice(error.message, "error");
   } finally {
-    state.comparisonJobId = null;
     state.comparisonRunning = false;
     updateComparisonButton();
     updatePoolControls();

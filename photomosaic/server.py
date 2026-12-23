@@ -34,7 +34,14 @@ from .cli import (PROVISIONAL_RMSE_WARNING_THRESHOLD, _preview_warnings,
 from .layout import (LayoutSettings, build_layout, resolve_output_size,
                       fixed_crop_bounds, effective_rotation_quarter_turns,
                       normalize_nominal_shape)
-from .pool import ImagePool, NormalizationSettings, PoolLimits, PrivateAnalysisCache
+from .pool import (
+    DEFAULT_PERSISTENT_CACHE_LIMIT,
+    ImagePool,
+    NormalizationSettings,
+    PoolLimits,
+    PrivateAnalysisCache,
+    default_persistent_cache_dir,
+)
 from .renderer import RenderError, RenderSettings, estimate_render_resources, publish_png, render_print
 
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
@@ -42,6 +49,7 @@ MAX_REQUEST_BYTES = 8 * 1024 * 1024 * 1024
 MAX_POOL_FILES = 1500
 MAX_PHOTOS_ALBUM_ITEMS = 1500
 MAX_SESSION_BYTES = 8 * 1024 * 1024 * 1024
+MAX_PERSISTENT_CACHE_BYTES = DEFAULT_PERSISTENT_CACHE_LIMIT
 MAX_FOLDER_DEPTH = 8
 IDLE_TIMEOUT_SECONDS = 300
 
@@ -153,12 +161,17 @@ class BackendError(ValueError):
 
 
 class Session:
-    def __init__(self, root: Path, token: str) -> None:
+    def __init__(self, root: Path, token: str,
+                 persistent_cache_root: Path | None = None) -> None:
         self.token = token
         self.root = root
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.root, 0o700)
-        self.cache = PrivateAnalysisCache(session_dir=root / "cache", storage_limit=MAX_SESSION_BYTES)
+        self.cache = PrivateAnalysisCache(
+            session_dir=root / "cache",
+            storage_limit=MAX_PERSISTENT_CACHE_BYTES,
+            persistent_root=persistent_cache_root,
+        )
         self.pool = None
         self.authorized_roots: dict[str, Path] = {}
         self.photos_album: dict | None = None
@@ -211,11 +224,21 @@ class Session:
 
 
 class LocalAppBackend:
-    def __init__(self, storage_root: str | Path | None = None) -> None:
+    def __init__(self, storage_root: str | Path | None = None,
+                 cache_root: str | Path | None = None) -> None:
         self.owns_storage_root = storage_root is None
+        provided_storage_root = storage_root is not None
         self.storage_root = Path(storage_root) if storage_root else Path(tempfile.mkdtemp(prefix="photomosaic-app-"))
         self.storage_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.storage_root, 0o700)
+        if cache_root is not None:
+            self.cache_root = Path(cache_root).expanduser()
+        elif provided_storage_root:
+            self.cache_root = self.storage_root / "persistent-cache"
+        else:
+            self.cache_root = default_persistent_cache_dir()
+        self.cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.cache_root, 0o700)
         self.sessions: dict[str, Session] = {}
         self.lock = threading.RLock()
         self.job_slots = threading.BoundedSemaphore(1)
@@ -227,7 +250,7 @@ class LocalAppBackend:
         while session_id in self.sessions:
             session_id = secrets.token_hex(16)
         root = self.storage_root / session_id
-        session = Session(root, token)
+        session = Session(root, token, self.cache_root)
         with self.lock:
             self.sessions[session_id] = session
             self.last_activity = time.monotonic()
@@ -798,9 +821,12 @@ class LocalAppBackend:
             inventory.extend(failures or [])
             session.pool = pool
             session.pool_generation += 1
+            import_profile = dict(pool.import_profile)
+            import_profile["cache_persistent"] = pool.cache.is_persistent
+            import_profile["cache_storage_bytes"] = pool.cache.cache_bytes
             job["result"] = {"status": "complete", "usable_count": len(pool.usable),
                               "inventory": inventory,
-                              "profile": dict(pool.import_profile)}
+                              "profile": import_profile}
             job["status"] = "complete"
             job["stage"] = "complete"
         except Exception as exc:
