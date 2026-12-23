@@ -221,18 +221,19 @@ versions.
 The Python API also accepts `AssignmentSettings(matching_algorithm="greedy")`
 for preview building and target ranking, or `matching_algorithm="greedy"` in
 `solve_assignment`. Exact remains the default. Greedy sorts the existing full
-cost matrix by cost, cell index, and source ID, and uses each source at most
-once; its result need not be optimal. Reuse settings other than `"one"` and
-other assignment algorithms are not supported. Assignment results include the
+cost matrix by cost, cell index, and source ID, subject to the selected reuse
+limit; its result need not be optimal. The API also supports greedy swaps and
+sparse matching, and finite or unlimited reuse. Assignment results include the
 algorithm and its version; assignment IDs use `assignment-v2` and differ from
 Stage 1 IDs, including for exact results. The CLI is exact-only; the browser
 exposes exact and approximate matching presets.
 
 Width and height are explicit output pixels; DPI determines physical size.
-The app selects the largest regular grid within the eligible source count and
-cell limit. Integer partition edges cover every output pixel without gaps or
-overlaps. For example, a 2:3 poster using 2:3 tiles and 500 eligible photos
-selects 22 columns by 22 rows, using 484 photos. Layout JSON reports
+The app selects the best-fitting regular grid using at least 90% of the feasible
+cell capacity. Capacity is bounded by eligible sources and their reuse limit,
+the optional cell limit, the output pixel dimensions, and a 1,500-cell safety
+limit (including with unlimited reuse). Integer partition edges cover every
+output pixel without gaps or overlaps. Layout JSON reports
 `perfectly_fitted`; it is true when integer grid geometry has the exact selected
 nominal ratio. If the output dimensions and selected tile shape cannot achieve
 the requested geometry, the UI or JSON
@@ -353,6 +354,11 @@ warning threshold is provisionally 20.0 and warns at and above the boundary;
 the UI labels it provisional pending real-photo validation. Paper
 presets, custom inches or centimeters, fill-paper or keep-target-shape fitting,
 DPI, nominal tile shape, cell limit, and blending are available. Review the
+paper-fit notice when shown: it compares `abs(paper aspect / target aspect - 1)`
+with a 2% threshold after orienting presets for each candidate. Fill paper crops
+the target; Keep target shape preserves its ratio and may leave the sheet unfilled.
+Automatic tile shape follows the paper aspect for Fill and each target aspect
+for Keep; manual shapes remain available. Review the
 private preview and crop, upscaling, grid, output, memory, and disk warnings
 before approval. Enter a new absolute destination path to render; the browser
 can also download the private preview PNG.

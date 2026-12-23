@@ -14,10 +14,10 @@ from photomosaic.layout import resize_fitted_tile
 
 
 class T4AssignmentTests(unittest.TestCase):
-    def make_layout(self, target, sources, width=8, height=8):
+    def make_layout(self, target, sources, width=8, height=8, cell_limit=None):
         return photomosaic.build_layout(
             target, [(item.shape[1], item.shape[0]) for item in sources], width, height,
-            photomosaic.LayoutSettings(tile_shape="square"),
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=cell_limit),
         )
 
     def test_cost_progress_reports_each_source_and_is_bounded(self):
@@ -47,7 +47,7 @@ class T4AssignmentTests(unittest.TestCase):
                    for source_id in ("s0", "s1", "s2")]
         layout = photomosaic.build_layout(
             target, [(16, 8)] * 3, 16, 8,
-            photomosaic.LayoutSettings(tile_shape="square"),
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=2),
         )
         original = photomosaic.calculate_costs(layout, target, sources)
         epsilon = np.spacing(1.0)
@@ -213,7 +213,7 @@ class T4AssignmentTests(unittest.TestCase):
                    for source_id, shade in (("c", 120), ("a", 30), ("b", 70))]
         layout = photomosaic.build_layout(
             target, [(16, 8)] * 3, 16, 8,
-            photomosaic.LayoutSettings(tile_shape="square"),
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=2),
         )
         settings = photomosaic.AssignmentSettings(
             matching_algorithm="sparse", sparse_candidate_count=3,
@@ -274,7 +274,7 @@ class T4AssignmentTests(unittest.TestCase):
         ) for index in range(4)]
         layout = photomosaic.build_layout(
             target, [(16, 8)] * 4, 16, 8,
-            photomosaic.LayoutSettings(tile_shape="square"),
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=2),
         )
         settings = photomosaic.AssignmentSettings(
             matching_algorithm="sparse", sparse_candidate_count=2,
@@ -1069,7 +1069,7 @@ class T4AssignmentTests(unittest.TestCase):
         source = np.flip(target, axis=1).copy()
         sources = [photomosaic.SourceImage("a", source),
                    photomosaic.SourceImage("b", source.copy())]
-        layout = self.make_layout(target, [source, source])
+        layout = self.make_layout(target, [source, source], cell_limit=1)
         calculation = photomosaic.calculate_costs(
             layout, target, sources,
             photomosaic.AssignmentSettings(descriptor_mode="multiscale"),
@@ -1164,7 +1164,7 @@ class T4AssignmentTests(unittest.TestCase):
         sources = [photomosaic.SourceImage("red", target.copy()),
                    photomosaic.SourceImage("green-near", near_equal_lightness),
                    photomosaic.SourceImage("green-dark", darker)]
-        layout = self.make_layout(target, [source.rgb for source in sources])
+        layout = self.make_layout(target, [source.rgb for source in sources], cell_limit=1)
         full_color = photomosaic.calculate_costs(layout, target, sources)
         gray_4x4 = photomosaic.calculate_costs(
             layout, target, sources,
@@ -1252,7 +1252,7 @@ class T4AssignmentTests(unittest.TestCase):
                    photomosaic.SourceImage("c-light", np.full_like(target, 255))]
         layout = photomosaic.build_layout(
             target, [(16, 8)] * len(sources), 16, 8,
-            photomosaic.LayoutSettings(tile_shape="square"),
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=2),
         )
         pixel_lightness = photomosaic.linear_srgb_to_lab(
             photomosaic.srgb_to_linear(mixed.astype(np.float64) / 255.0)
@@ -1348,7 +1348,7 @@ class T4AssignmentTests(unittest.TestCase):
                    for source_id, pixels in zip(("a", "b", "c"), source_pixels)]
         layout = photomosaic.build_layout(
             target, [(16, 8)] * len(sources), 16, 8,
-            photomosaic.LayoutSettings(tile_shape="square"),
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=2),
         )
         for descriptor_mode in ("4x4", "multiscale"):
             with self.subTest(descriptor_mode=descriptor_mode):
@@ -1781,7 +1781,7 @@ class T4AssignmentTests(unittest.TestCase):
                    photomosaic.SourceImage("s1", source),
                    photomosaic.SourceImage("s2", source)]
         layout = photomosaic.build_layout(target, [(16, 8), (16, 8), (16, 8)],
-                                          16, 8, photomosaic.LayoutSettings(tile_shape="square"))
+                                          16, 8, photomosaic.LayoutSettings(tile_shape="square", cell_limit=2))
         calculation = photomosaic.calculate_costs(layout, target, sources)
         eps = np.spacing(1.0)
         near_tie_costs = np.array([

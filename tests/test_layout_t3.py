@@ -199,8 +199,8 @@ class T3LayoutTests(unittest.TestCase):
             np.zeros((300, 200, 3), dtype=np.uint8), [(120, 180)] * 99,
             200, 300, photomosaic.LayoutSettings(tile_shape="auto"),
         )
-        self.assertEqual((layout_99.grid.columns, layout_99.grid.rows), (9, 9))
-        self.assertEqual(len(layout_99.cells), 81)
+        self.assertEqual((layout_99.grid.columns, layout_99.grid.rows), (10, 9))
+        self.assertEqual(len(layout_99.cells), 90)
 
         limited = photomosaic.build_layout(
             np.zeros((300, 200, 3), dtype=np.uint8), [(120, 180)] * 100,
@@ -240,6 +240,15 @@ class T3LayoutTests(unittest.TestCase):
             40_000, 1,
         )
         self.assertTrue(layout.mismatch_requires_approval)
+
+    def test_grid_uses_rectangles_and_respects_output_pixel_and_safety_limits(self):
+        grid = photomosaic.select_grid(300, 200, 1.0, 60, 30)
+        self.assertEqual((grid.columns, grid.rows, grid.cell_count), (7, 4, 28))
+        narrow = photomosaic.select_grid(2, 3, 1.0, 100)
+        self.assertLessEqual(narrow.columns, 2)
+        self.assertLessEqual(narrow.rows, 3)
+        bounded = photomosaic.select_grid(100, 100, 1.0, 10_000)
+        self.assertLessEqual(bounded.cell_count, 1500)
 
     def test_output_orientations_and_fixed_dimensions_are_not_changed(self):
         landscape = photomosaic.build_layout(np.zeros((100, 200, 3), dtype=np.uint8),

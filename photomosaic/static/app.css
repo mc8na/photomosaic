@@ -188,6 +188,8 @@ progress::-moz-progress-bar { background: var(--blue); }
 .setting { min-width: 0; }
 .setting.wide { grid-column: 1 / -1; }
 .setting label { margin-bottom: 6px; }
+.paper-fit-warning { margin: 0; padding: 8px 10px; border-left: 3px solid var(--yellow); background: rgba(255,255,255,.68); font-size: 11px; line-height: 1.5; }
+.matching-help { margin: 5px 0 0; }
 .optional { color: var(--muted); font-weight: 400; }
 .custom-paper { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
 .custom-paper > label { grid-column: 1/-1; }

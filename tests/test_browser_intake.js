@@ -106,6 +106,71 @@ test("Automatic tile shape follows paper output for Fill and target aspect for K
   assert.equal(app.evaluate("effectiveTileShape()"), "3:4");
 });
 
+test("paper warning follows candidates, paper dimensions, fit and final target", async () => {
+  const app = setup();
+  app.evaluate(`
+    state.inventory = [
+      { id: "portrait", display_name: "Portrait", success: true, included: true, size: [300, 400] },
+      { id: "close", display_name: "Near match", success: true, included: true, size: [301, 400] },
+      { id: "paper", display_name: "Paper match", success: true, included: true, size: [200, 300] },
+    ];
+    state.selectedCandidates = ["portrait", "close", "paper"];
+  `);
+  app.element("paperPreset").value = "12x18";
+  app.element("dpi").value = "300";
+  app.element("fitMode").value = "fill_paper";
+  await app.element("paperPreset").emit("change");
+  assert.match(app.element("paperFitWarning").textContent, /Portrait, Near match/);
+  assert.doesNotMatch(app.element("paperFitWarning").textContent, /Paper match/);
+  assert.match(app.element("paperFitWarning").textContent, /Fill paper crops the target/);
+
+  app.element("fitMode").value = "keep_target_shape";
+  await app.element("fitMode").emit("change");
+  assert.match(app.element("paperFitWarning").textContent, /preserves the target ratio and may not fill/);
+  app.element("paperPreset").value = "18x24";
+  await app.element("paperPreset").emit("change");
+  assert.match(app.element("paperFitWarning").textContent, /Paper match/);
+  assert.doesNotMatch(app.element("paperFitWarning").textContent, /Portrait|Near match/);
+
+  app.evaluate('state.selectedCandidates = ["portrait", "close"]');
+  app.evaluate("renderCandidatePicker()");
+  assert.equal(app.element("paperFitWarning").hidden, true);
+  app.element("paperPreset").value = "custom";
+  app.element("paperWidth").value = "12";
+  app.element("paperHeight").value = "18";
+  app.element("paperUnit").value = "in";
+  await app.element("paperPreset").emit("change");
+  assert.equal(app.element("paperFitWarning").hidden, false);
+  app.element("paperHeight").value = "16";
+  await app.element("paperHeight").emit("input");
+  assert.equal(app.element("paperFitWarning").hidden, true);
+
+  app.evaluate('state.selectedCandidates = ["portrait", "paper"]');
+  app.element("finalTarget").value = "paper";
+  await app.element("finalTarget").emit("change");
+  assert.match(app.element("paperFitWarning").textContent, /Paper match/);
+  assert.doesNotMatch(app.element("paperFitWarning").textContent, /Portrait/);
+  app.element("finalTarget").value = "portrait";
+  await app.element("finalTarget").emit("change");
+  assert.equal(app.element("paperFitWarning").hidden, true);
+});
+
+test("matching help updates with the selected algorithm", async () => {
+  const app = setup();
+  const descriptions = {
+    exact: "Finds the lowest-cost assignment; can take longer on large mosaics.",
+    fast_sparse: "Fast approximate matching for iteration; settings are fixed to prioritize speed.",
+    greedy_swaps: "Uses greedy matching with swaps; faster, but may miss a lower-cost assignment.",
+    greedy: "Builds a quick, simple assignment; may produce a weaker match.",
+    sparse: "Searches a limited set of candidates per cell; faster than Exact, with optional fallback.",
+  };
+  for (const [value, description] of Object.entries(descriptions)) {
+    app.element("matchingAlgorithm").value = value;
+    await app.element("matchingAlgorithm").emit("change");
+    assert.equal(app.element("matchingHelp").textContent, description);
+  }
+});
+
 test("pagehide sends a close beacon for the current private session", () => {
   const app = setup();
   const calls = [];

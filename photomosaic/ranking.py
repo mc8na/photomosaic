@@ -17,7 +17,7 @@ from .assignment import (
     solve_assignment,
     source_from_pool_item,
 )
-from .layout import LayoutError, LayoutResult, LayoutSettings, build_layout
+from .layout import LayoutError, LayoutResult, LayoutSettings, build_layout, source_reuse_capacity
 
 
 @dataclass(frozen=True)
@@ -185,6 +185,7 @@ def rank_targets(
             output_width,
             output_height,
             settings=layout_settings,
+            source_capacity=source_reuse_capacity(len(eligible), assignment_settings.source_reuse_limit),
         )
         calculation = calculate_costs(layout, target.rgb, eligible, assignment_settings)
         relaxed_total_error = math.fsum(

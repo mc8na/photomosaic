@@ -557,6 +557,7 @@ function renderInventory() {
 }
 
 function renderCandidatePicker() {
+  updateDimensionReadout();
   const list = byId("candidateList");
   list.replaceChildren();
   state.thumbnailObserver?.disconnect();
@@ -670,7 +671,7 @@ function updateComparisonButton() {
 }
 
 function selectedTargetRecord() {
-  return recordById(state.selectedCandidates[0]);
+  return recordById(state.finalTargetId || state.selectedCandidates[0]);
 }
 
 function updateCorrectionControls() {
@@ -681,6 +682,14 @@ function updateCorrectionControls() {
 }
 
 function updateMatchingPresetControls() {
+  const descriptions = {
+    exact: "Finds the lowest-cost assignment; can take longer on large mosaics.",
+    fast_sparse: "Fast approximate matching for iteration; settings are fixed to prioritize speed.",
+    greedy_swaps: "Uses greedy matching with swaps; faster, but may miss a lower-cost assignment.",
+    greedy: "Builds a quick, simple assignment; may produce a weaker match.",
+    sparse: "Searches a limited set of candidates per cell; faster than Exact, with optional fallback.",
+  };
+  byId("matchingHelp").textContent = descriptions[byId("matchingAlgorithm").value] || "";
   const fast = byId("matchingAlgorithm").value === "fast_sparse";
   const fixedControls = {
     sourceReuseLimit: "one",
@@ -750,6 +759,7 @@ function resolveDimensions(target, paper) {
 function updateDimensionReadout() {
   const target = selectedTargetRecord();
   const paper = paperSettings();
+  updatePaperFitWarning(paper);
   const dimensions = resolveDimensions(target, paper);
   const box = byId("dimensionReadout");
   if (!dimensions || !dimensions.every(Number.isFinite)) {
@@ -769,6 +779,27 @@ function updateDimensionReadout() {
   if (width > outputLimits.side || height > outputLimits.side || pixels > outputLimits.pixels) message += " Exceeds the hard output limit.";
   else if (pixels > outputLimits.warnPixels) message += " Resource review required above 200 MP.";
   box.textContent = message;
+}
+
+function updatePaperFitWarning(paper) {
+  const box = byId("paperFitWarning");
+  const { paper_width_inches: width, paper_height_inches: height } = paper;
+  const candidates = state.finalTargetId ? [state.finalTargetId] : state.selectedCandidates;
+  const mismatches = candidates.map(recordById).filter((target) => {
+    if (!target?.size || !(width > 0) || !(height > 0)) return false;
+    const targetAspect = target.size[0] / target.size[1];
+    if (!Number.isFinite(targetAspect) || targetAspect <= 0) return false;
+    const swap = paper.paper_follow_target && ((targetAspect > 1) !== (width > height));
+    const paperAspect = swap ? height / width : width / height;
+    // Relative ratio deviation follows the existing 2% grid mismatch convention.
+    return Math.abs(paperAspect / targetAspect - 1) > 0.02;
+  });
+  box.hidden = mismatches.length === 0;
+  const consequence = paper.fit_mode === "keep_target_shape"
+    ? "Keep target shape preserves the target ratio and may not fill the selected sheet."
+    : "Fill paper crops the target to fit.";
+  box.textContent = mismatches.length
+    ? `Paper ratio differs from ${mismatches.map(recordName).join(", ")}. ${consequence}` : "";
 }
 
 function renderComparison(result) {
@@ -1510,6 +1541,7 @@ function bindEvents() {
   byId("cancelCompare").addEventListener("click", () => cancelJob(state.comparisonJobId));
   byId("finalTarget").addEventListener("change", async () => {
     state.finalTargetId = byId("finalTarget").value;
+    updateDimensionReadout();
     await discardPreview();
     setDisabled("makePreview", !state.finalTargetId, "Choose a final target to build a preview.");
     byId("proofHint").textContent = state.finalTargetId

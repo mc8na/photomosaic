@@ -395,6 +395,25 @@ class T9WorkflowTests(unittest.TestCase):
         self.assertEqual(keep_dimensions[self.ids_by_name["landscape-d.png"]], (30, 17))
         self.assertEqual(keep_dimensions[self.ids_by_name["portrait-b.png"]], (20, 30))
 
+    def test_automatic_shape_is_candidate_specific_and_frozen_for_preview(self):
+        candidates = [self.candidate_ids[1], self.candidate_ids[2]]
+        for fit_mode, expected in (
+            ("fill_paper", {candidates[0]: "2:3", candidates[1]: "2:3"}),
+            ("keep_target_shape", {candidates[0]: "2:3", candidates[1]: "square"}),
+        ):
+            with self.subTest(fit_mode=fit_mode):
+                job_id, result = self.compare(
+                    candidates, paper_width_inches=2.0, paper_height_inches=3.0,
+                    paper_follow_target=True, dpi=10, fit_mode=fit_mode,
+                    tile_shape="auto",
+                )
+                for candidate in result["results"]:
+                    target_id = candidate["target_id"]
+                    self.assertEqual(candidate["layout"]["tile_shape"], expected[target_id])
+                    status, preview = self.create_preview(job_id, target_id, dpi=10)
+                    self.assertEqual(status, 200, preview)
+                    self.assertEqual(preview["layout"]["tile_shape"], expected[target_id])
+
     def test_custom_paper_orientation_is_never_silently_swapped(self):
         status, error = self.request("POST", "/api/compare", {
             "candidate_ids": self.candidate_ids[:2],

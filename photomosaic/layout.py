@@ -19,6 +19,7 @@ import numpy as np
 
 MAX_OUTPUT_SIDE_PIXELS = 40_000
 MAX_OUTPUT_PIXELS = 400_000_000
+MAX_GRID_CELLS = 1_500
 MISMATCH_APPROVAL_THRESHOLD = 0.02
 WARN_OUTPUT_PIXELS = 200_000_000
 TILE_PADDING_RGB = (128, 128, 128)
@@ -629,8 +630,22 @@ def select_tile_shape(sources: Iterable[np.ndarray | tuple[int, int]],
     return ShapeSelection(selected, TILE_SHAPE_ASPECTS[selected], retained)
 
 
+def source_reuse_capacity(source_count: int, reuse_limit: str) -> int:
+    """Bound the number of cells by source reuse and the output safety limit."""
+    source_count = _require_exact_int(source_count, "Source count")
+    if source_count < 1:
+        raise LayoutError("Empty eligible pool")
+    if reuse_limit == "unlimited":
+        return MAX_GRID_CELLS
+    multipliers = {"one": 1, "two": 2, "three": 3}
+    if reuse_limit not in multipliers:
+        raise LayoutError("Invalid source reuse limit")
+    return min(MAX_GRID_CELLS, source_count * multipliers[reuse_limit])
+
+
 def select_grid(output_width: int, output_height: int, nominal_aspect: float,
                 eligible_photos: int, cell_limit: int | None = None) -> GridChoice:
+    """Best fit among grids using at least 90% of feasible cell capacity."""
     output_width = _require_exact_int(output_width, "Output width")
     output_height = _require_exact_int(output_height, "Output height")
     eligible_photos = _require_exact_int(eligible_photos, "Eligible photo count")
@@ -643,41 +658,23 @@ def select_grid(output_width: int, output_height: int, nominal_aspect: float,
         cell_limit = _require_exact_int(cell_limit, "Cell limit")
         if cell_limit < 1:
             raise LayoutError("Cell limit must be at least 1")
-    maximum = eligible_photos if cell_limit is None else min(eligible_photos, cell_limit)
+    maximum = min(eligible_photos, MAX_GRID_CELLS)
+    if cell_limit is not None:
+        maximum = min(maximum, cell_limit)
 
     candidates: list[GridChoice] = []
-    for rows in range(1, maximum + 1):
-        for columns in range(1, maximum // rows + 1):
+    for rows in range(1, min(maximum, output_height) + 1):
+        for columns in range(1, min(maximum // rows, output_width) + 1):
             candidates.append(GridChoice(columns, rows, nominal_aspect,
                                          output_width, output_height))
     if not candidates:
         raise LayoutError("No feasible grid has at least one cell")
 
-    exact = [choice for choice in candidates if choice.perfectly_fitted]
-    if exact:
-        return min(exact, key=lambda choice: (
-            -choice.cell_count,
-            choice.rows,
-            choice.columns,
-        ))
-
-    close = [choice for choice in candidates
-             if choice.relative_aspect_error <= MISMATCH_APPROVAL_THRESHOLD]
-    pool = close if close else candidates
-    if close:
-        # Meet the 2% goal first, then maximize source use.  Tie-break: lower
-        # deviation, then fewer rows, then fewer columns (deterministic).
-        return min(pool, key=lambda choice: (
-            -choice.cell_count,
-            choice.relative_aspect_error,
-            choice.rows,
-            choice.columns,
-        ))
-    # If the goal is infeasible, choose the least aspect error, then the most
-    # practical source use, then fewer rows and columns.
-    minimum_error = min(choice.relative_aspect_error for choice in pool)
-    return min((choice for choice in pool if abs(choice.relative_aspect_error - minimum_error) < 1e-12),
-               key=lambda choice: (-choice.cell_count, choice.rows, choice.columns))
+    maximum_feasible = max(choice.cell_count for choice in candidates)
+    return min((choice for choice in candidates
+                if choice.cell_count * 10 >= maximum_feasible * 9),
+               key=lambda choice: (choice.relative_aspect_error, -choice.cell_count,
+                                   choice.rows, choice.columns))
 
 
 def validate_output_size(width: int, height: int,

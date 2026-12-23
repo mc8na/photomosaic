@@ -19,6 +19,23 @@ class T5RankingTests(unittest.TestCase):
             for index in range(count)
         )
 
+    def test_ranking_grid_respects_reuse_and_optional_cell_limit(self):
+        pool = self.make_pool(5)
+        for reuse, limit, expected in (("one", None, 5), ("two", None, 9),
+                                       ("three", None, 15), ("unlimited", 11, 10),
+                                       ("three", 6, 6)):
+            with self.subTest(reuse=reuse, limit=limit):
+                ranked = photomosaic.rank_targets(
+                    pool[:1], pool, 24, 24,
+                    layout_settings=photomosaic.LayoutSettings(tile_shape="square", cell_limit=limit),
+                    assignment_settings=photomosaic.AssignmentSettings(
+                        matching_algorithm="greedy", source_reuse_limit=reuse),
+                    prune=False,
+                )
+                result = ranked.results[0]
+                self.assertEqual(len(result.layout.cells), expected)
+                self.assertEqual(len(result.assignment.cell_assignments), expected)
+
     def test_greedy_ranking_matches_previews_and_reports_its_solver(self):
         pool = self.make_pool(4, seed=12)
         settings = photomosaic.AssignmentSettings(matching_algorithm="greedy")

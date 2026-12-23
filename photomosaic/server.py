@@ -31,7 +31,7 @@ from .assignment import (AssignmentSettings, build_preview_data_from_items,
                          source_item_id)
 from .cli import (PROVISIONAL_RMSE_WARNING_THRESHOLD, _preview_warnings,
                   _rmse_warning_for, _small_preview)
-from .layout import (LayoutSettings, build_layout, resolve_output_size,
+from .layout import (LayoutSettings, build_layout, resolve_output_size, source_reuse_capacity,
                       fixed_crop_bounds, effective_rotation_quarter_turns,
                       normalize_nominal_shape)
 from .pool import (
@@ -1104,10 +1104,7 @@ class LocalAppBackend:
                         paper_settings["dpi"], paper_settings["fit_mode"],
                     )
                 reuse_limit = assignment_settings.source_reuse_limit
-                source_capacity = (len(sources) if reuse_limit == "one"
-                                  else len(sources) * 2 if reuse_limit == "two"
-                                  else len(sources) * 3 if reuse_limit == "three"
-                                  else MAX_POOL_FILES)
+                source_capacity = source_reuse_capacity(len(sources), reuse_limit)
                 layout = build_layout(target.rgb,
                                       [(item.record.size[0], item.record.size[1]) for item in sources],
                                       candidate_width, candidate_height, settings=layout_settings,
