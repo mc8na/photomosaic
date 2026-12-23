@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import tempfile
+import threading
 import time
 from typing import Iterable, Iterator
 
@@ -26,7 +30,7 @@ from .images import (
 )
 
 
-T2_CACHE_VERSION = 1
+T2_CACHE_VERSION = 2
 DEFAULT_POOL_COUNT_LIMIT = 1500
 DEFAULT_IMPORT_FILE_LIMIT = 1500
 DEFAULT_MAX_FILE_BYTES = 100 * 1024 * 1024
@@ -62,6 +66,11 @@ class NormalizationSettings:
     thumbnail_size: int = DEFAULT_THUMBNAIL_SIZE
     decoded_pixel_limit: int = DEFAULT_DECODED_PIXEL_LIMIT
     approved_color_fallback: bool = False
+    orientation_mode: str = "auto-oriented"
+    color_mode: str = "color-managed"
+    native_decoder_version: str = "pillow-heif-v1/pillow-v1"
+    heif_primary_selection: str = "primary-image"
+    heif_primary_version: str = "v1"
     color_policy: str = "sRGB normalization"
     transparency: str = "linear sRGB over white"
     first_frame_policy: str = "first displayed frame"
@@ -86,6 +95,7 @@ class SourceSnapshot:
 class PoolItem:
     record: ImageRecord
     content_hash: str | None = None
+    cache: "PrivateAnalysisCache | None" = None
     duplicate: bool = False
     duplicate_group: str | None = None
     included: bool = True
@@ -109,6 +119,40 @@ class PoolItem:
         if not source.is_file():
             raise ImageError("missing_file", f"Source file is missing: {source}")
         state_before = source.stat()
+        digest = hashlib.sha256()
+        with source.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        state_after = source.stat()
+        before_key = (state_before.st_dev, state_before.st_ino,
+                      state_before.st_size, state_before.st_mtime_ns)
+        after_key = (state_after.st_dev, state_after.st_ino,
+                     state_after.st_size, state_after.st_mtime_ns)
+        if before_key != after_key:
+            raise ImageError("corrupt_input", f"Source changed while it was being reloaded: {source}")
+        current = SourceSnapshot(digest.hexdigest(), *before_key)
+        if current != self.snapshot:
+            raise ImageError("corrupt_input", f"Source changed after import: {source}")
+        if self.cache is not None and self.content_hash:
+            settings = self.normalization or NormalizationSettings()
+            cached = self.cache.get_cached(self.content_hash, settings, str(source))
+            if cached is not None:
+                _, cached_record, _ = cached
+                if cached_record.rgb_srgb is not None:
+                    final_state = source.stat()
+                    final_key = (final_state.st_dev, final_state.st_ino,
+                                 final_state.st_size, final_state.st_mtime_ns)
+                    if final_key != before_key:
+                        raise ImageError("corrupt_input", f"Source changed while cached pixels were being loaded: {source}")
+                    final_digest = hashlib.sha256()
+                    with source.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            final_digest.update(chunk)
+                    if final_digest.hexdigest() != self.snapshot.content_hash:
+                        raise ImageError("corrupt_input", f"Source changed after import: {source}")
+                    self.record.rgb_srgb = cached_record.rgb_srgb
+                    self.full_resolution_released = False
+                    return cached_record.rgb_srgb
         digest = hashlib.sha256()
         with tempfile.NamedTemporaryFile(prefix=".photomosaic-source-",
                                          suffix=source.suffix) as copy:
@@ -213,6 +257,7 @@ class PrivateAnalysisCache:
         self.entries_dir.mkdir(parents=True, exist_ok=True)
         self._private_permissions(self.entries_dir)
         self._session_bytes = self._measure_session_bytes()
+        self._lock = threading.RLock()
         self._cleaned = False
 
     def _measure_session_bytes(self) -> int:
@@ -229,7 +274,7 @@ class PrivateAnalysisCache:
 
     @property
     def session_bytes(self) -> int:
-        return self._session_bytes
+        return self._measure_session_bytes()
 
     def _remove_entry(self, entry: Path) -> None:
         removed = self._entry_bytes(entry)
@@ -269,18 +314,30 @@ class PrivateAnalysisCache:
         content_hash: str,
         settings: NormalizationSettings,
     ) -> tuple[np.ndarray | None, ImageRecord, str | None]:
+        with self._lock:
+            return self._get_or_create(record, content_hash, settings)
+
+    def _get_or_create(
+        self,
+        record: ImageRecord,
+        content_hash: str,
+        settings: NormalizationSettings,
+    ) -> tuple[np.ndarray | None, ImageRecord, str | None]:
         if not record.success or record.rgb_srgb is None:
             return None, record, None
 
         key = self.cache_key(content_hash, settings)
         entry = self.entries_dir / key
         thumbnail_path = entry / "thumbnail.png"
+        normalized_path = entry / "normalized.ppm"
         metadata_path = entry / "metadata.json"
 
-        if thumbnail_path.is_file() and metadata_path.is_file():
+        if thumbnail_path.is_file() and normalized_path.is_file() and metadata_path.is_file():
             try:
                 with Image.open(thumbnail_path) as image:
                     thumbnail = np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
+                with Image.open(normalized_path) as image:
+                    normalized = np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
                 metadata = json.loads(metadata_path.read_text("utf-8"))
                 cached_record = metadata.get("record")
                 expected_record = _serializable_record(record, content_hash)
@@ -290,38 +347,48 @@ class PrivateAnalysisCache:
                 expected_record.pop("path", None)
                 if (cached_record != expected_record
                         or metadata.get("cache_key") != key
+                        or normalized.shape != record.rgb_srgb.shape
                         or thumbnail.shape != _thumbnail_shape(
                             (record.rgb_srgb.shape[1], record.rgb_srgb.shape[0]),
                             settings.thumbnail_size,
                         )):
                     raise ValueError("cached record is stale")
+                record.rgb_srgb = normalized
                 return thumbnail, record, key
             except (OSError, ValueError, MemoryError, json.JSONDecodeError):
                 self._remove_entry(entry)
 
         try:
+            if entry.exists():
+                self._remove_entry(entry)
             entry.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(entry, 0o700)
             thumbnail = _thumbnail(record.rgb_srgb, settings.thumbnail_size)
 
             thumbnail_bytes = _png_bytes(thumbnail)
+            normalized_bytes = _ppm_bytes(record.rgb_srgb)
             metadata_bytes = json.dumps(
                 {"cache_key": key, "record": _serializable_record(record, content_hash)},
                 sort_keys=True,
             ).encode("utf-8")
-            if len(thumbnail_bytes) + len(metadata_bytes) + self._session_bytes > self.storage_limit:
+            if len(thumbnail_bytes) + len(normalized_bytes) + len(metadata_bytes) + self._session_bytes > self.storage_limit:
                 self._remove_entry(entry)
                 return None, record, "session_storage_limit"
 
-            thumbnail_tmp = entry / "thumbnail.png.tmp"
-            metadata_tmp = entry / "metadata.json.tmp"
+            nonce = secrets.token_hex(8)
+            thumbnail_tmp = entry / f"thumbnail-{nonce}.tmp"
+            normalized_tmp = entry / f"normalized-{nonce}.tmp"
+            metadata_tmp = entry / f"metadata-{nonce}.tmp"
             thumbnail_tmp.write_bytes(thumbnail_bytes)
             os.chmod(thumbnail_tmp, 0o600)
+            normalized_tmp.write_bytes(normalized_bytes)
+            os.chmod(normalized_tmp, 0o600)
             metadata_tmp.write_bytes(metadata_bytes)
             os.chmod(metadata_tmp, 0o600)
             thumbnail_tmp.replace(thumbnail_path)
+            normalized_tmp.replace(normalized_path)
             metadata_tmp.replace(metadata_path)
-            self._session_bytes += len(thumbnail_bytes) + len(metadata_bytes)
+            self._session_bytes += len(thumbnail_bytes) + len(normalized_bytes) + len(metadata_bytes)
             return thumbnail, record, key
         except (OSError, ValueError, MemoryError) as exc:
             self._remove_entry(entry)
@@ -333,11 +400,21 @@ class PrivateAnalysisCache:
         settings: NormalizationSettings,
         path: str,
     ) -> tuple[np.ndarray, ImageRecord, str] | None:
+        with self._lock:
+            return self._get_cached(content_hash, settings, path)
+
+    def _get_cached(
+        self,
+        content_hash: str,
+        settings: NormalizationSettings,
+        path: str,
+    ) -> tuple[np.ndarray, ImageRecord, str] | None:
         key = self.cache_key(content_hash, settings)
         entry = self.entries_dir / key
         thumbnail_path = entry / "thumbnail.png"
         metadata_path = entry / "metadata.json"
-        if not thumbnail_path.is_file() or not metadata_path.is_file():
+        normalized_path = entry / "normalized.ppm"
+        if not thumbnail_path.is_file() or not normalized_path.is_file() or not metadata_path.is_file():
             return None
         try:
             payload = json.loads(metadata_path.read_text("utf-8"))
@@ -350,14 +427,23 @@ class PrivateAnalysisCache:
             record = _restore_record(record_data, path)
             with Image.open(thumbnail_path) as image:
                 thumbnail = np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
+            with Image.open(normalized_path) as image:
+                normalized = np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
             if thumbnail.shape != _thumbnail_shape(record.size, settings.thumbnail_size):
                 raise ValueError("cached thumbnail dimensions are stale")
+            if normalized.shape[:2] != record.size[::-1]:
+                raise ValueError("cached normalized dimensions are stale")
+            record.rgb_srgb = normalized
             return thumbnail, record, key
         except (OSError, ValueError, TypeError, KeyError, MemoryError, json.JSONDecodeError):
             self._remove_entry(entry)
             return None
 
     def invalidate(self, content_hash: str | None = None) -> int:
+        with self._lock:
+            return self._invalidate(content_hash)
+
+    def _invalidate(self, content_hash: str | None = None) -> int:
         if content_hash is None:
             entries = [entry for entry in self.entries_dir.iterdir() if entry.is_dir()]
             entries_bytes = sum(self._entry_bytes(entry) for entry in entries)
@@ -384,6 +470,15 @@ class PrivateAnalysisCache:
             except (OSError, json.JSONDecodeError):
                 pass
         return removed
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
 
     def close(self) -> None:
         self.cleanup()
@@ -422,6 +517,12 @@ def _thumbnail(rgb: np.ndarray, size: int) -> np.ndarray:
     return np.asarray(Image.fromarray(rgb).resize((thumb_width, thumb_height), Image.Resampling.LANCZOS), dtype=np.uint8)
 
 
+def _ppm_bytes(rgb: np.ndarray) -> bytes:
+    output = io.BytesIO()
+    Image.fromarray(rgb).save(output, format="PPM")
+    return output.getvalue()
+
+
 def _thumbnail_shape(size: tuple[int, int] | None, bound: int) -> tuple[int, int, int]:
     if size is None:
         return (0, 0, 3)
@@ -432,8 +533,19 @@ def _thumbnail_shape(size: tuple[int, int] | None, bound: int) -> tuple[int, int
     return thumb_height, thumb_width, 3
 
 
+def _json_restore(value):
+    if isinstance(value, dict):
+        if set(value) == {"__bytes_b64__"} and isinstance(value["__bytes_b64__"], str):
+            return base64.b64decode(value["__bytes_b64__"])
+        return {key: _json_restore(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_restore(item) for item in value]
+    return value
+
+
 def _restore_record(data: dict, path: str) -> ImageRecord:
     metadata_data = dict(data["metadata"])
+    metadata_data["raw"] = _json_restore(metadata_data.get("raw", {}))
     original_size = metadata_data.get("original_size")
     if original_size is not None:
         metadata_data["original_size"] = tuple(original_size)
@@ -447,6 +559,16 @@ def _restore_record(data: dict, path: str) -> ImageRecord:
     error = ImageError(error_data["code"], error_data["message"]) if error_data else None
     return ImageRecord(path=path, success=True, format=data.get("format"), size=size,
                        metadata=metadata, policy=policy, error=error)
+
+
+def _json_safe(value):
+    if isinstance(value, bytes):
+        return {"__bytes_b64__": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 def _serializable_record(record: ImageRecord, content_hash: str | None = None) -> dict:
@@ -469,6 +591,7 @@ def _serializable_record(record: ImageRecord, content_hash: str | None = None) -
             "icc_profile_present": metadata.icc_profile_present,
             "nclx_profile_present": metadata.nclx_profile_present,
             "nclx_profile": metadata.nclx_profile,
+            "raw": _json_safe(metadata.raw),
         },
         "policy": asdict(policy) if policy is not None else None,
         "error": {"code": record.error.code, "message": record.error.message} if record.error else None,
@@ -672,7 +795,7 @@ class ImagePool:
                 except OSError:
                     snapshot = None
             item = PoolItem(record=record, content_hash=digest, snapshot=snapshot,
-                            normalization=self.settings)
+                            normalization=self.settings, cache=self.cache)
             if digest:
                 group = self.duplicate_groups.get(digest)
                 item.duplicate = group is not None

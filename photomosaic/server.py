@@ -669,7 +669,7 @@ class LocalAppBackend:
 
     @staticmethod
     def _session_storage_bytes(session: Session) -> int:
-        return session.cache.session_bytes + session.uploaded_bytes
+        return session.cache.session_bytes
 
     def import_pool(self, session: Session, payload: dict) -> dict:
         with session.lock:
@@ -732,6 +732,24 @@ class LocalAppBackend:
                "result": None, "error": None}
         session.import_cancellation = cancellation
         session.import_job = job
+        if session.pool is not None:
+            incoming = {str(path.resolve(strict=False)) for path in paths}
+            for item in session.pool.items:
+                if not item.content_hash:
+                    continue
+                source = Path(item.path)
+                changed = str(source.resolve(strict=False)) not in incoming
+                if not changed and item.snapshot is not None:
+                    try:
+                        state = source.stat()
+                        changed = (state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns) != (
+                            item.snapshot.device, item.snapshot.inode,
+                            item.snapshot.size, item.snapshot.mtime_ns,
+                        )
+                    except OSError:
+                        changed = True
+                if changed:
+                    session.cache.invalidate(item.content_hash)
         self.invalidate_comparisons(session)
         session.pool_generation += 1
         session.pool = None
