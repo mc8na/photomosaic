@@ -18,7 +18,7 @@ from photomosaic.layout import LayoutError
 from photomosaic.server import create_server
 
 
-def _slow_render_worker(preview, inventory, destination, session_root, dpi,
+def _slow_render_worker(preview, inventory, destination, session_root, dpi, compression_level,
                         cancellation, output_queue):
     for _ in range(500):
         if cancellation.is_set():
@@ -247,9 +247,18 @@ class T9WorkflowTests(unittest.TestCase):
         self.assertEqual(preview["source_crop_metadata"], frozen["source_crop_metadata"])
 
         destination = str(Path(self.storage.name) / "fast-preset.png")
+        invalid_status, invalid = self.request("POST", "/api/render", {
+            "preview_id": preview["preview_id"],
+            "destination": str(Path(self.storage.name) / "invalid-level.png"),
+            "dpi": 300, "compression_level": 4, "replace": False,
+            "approved_preview_id": preview["preview_id"],
+            "approve_warnings": True, "approve_grid_mismatch": True,
+        })
+        self.assertEqual(invalid_status, 400)
+        self.assertIn("compression level", invalid["error"])
         status, render = self.request("POST", "/api/render", {
             "preview_id": preview["preview_id"], "destination": destination,
-            "dpi": 300, "replace": False,
+            "dpi": 300, "compression_level": 2, "replace": False,
             "approved_preview_id": preview["preview_id"],
             "approve_warnings": True, "approve_grid_mismatch": True,
         })
@@ -258,6 +267,7 @@ class T9WorkflowTests(unittest.TestCase):
         rendered = self.wait_status(render["job_id"])
         self.assertEqual(rendered["status"], "complete", rendered)
         self.assertEqual(rendered["result"]["frozen_handoff"], frozen)
+        self.assertEqual(rendered["result"]["compression_level"], 2)
 
     def test_fast_preset_rejects_conflicting_explicit_values(self):
         status, response = self.request("POST", "/api/compare", {
@@ -300,7 +310,7 @@ class T9WorkflowTests(unittest.TestCase):
             status, render = self.request("POST", "/api/render", {
                 "preview_id": preview["preview_id"],
                 "destination": str(Path(self.storage.name) / "frozen-job.png"),
-                "dpi": 300, "replace": False,
+                "dpi": 300, "compression_level": 2, "replace": False,
                 "approved_preview_id": preview["preview_id"],
                 "approve_warnings": True, "approve_grid_mismatch": True,
             })

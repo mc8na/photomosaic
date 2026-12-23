@@ -130,6 +130,11 @@ eligible tile pool for every fit, including every selected candidate. To replace
 a candidate, run `compare` again with the replacement selection. The pool and
 cache are private to each command and are not persisted.
 
+Final and preview PNG encoding accepts `--compression-level 1`, `2`, or `3`
+(default `1`). PNG output remains lossless; level 1 favors encoding speed and
+the effective level is included in render results. The browser Print step
+offers the same setting.
+
 ```sh
 python -m photomosaic import photos/*
 python -m photomosaic compare --candidate photos/target-a.jpg --candidate photos/target-b.jpg --width 2400 --height 3600 photos/*
@@ -140,8 +145,9 @@ python -m photomosaic compare --candidate photos/target-a.jpg --candidate photos
 Set `JOB_ID` to the `job_id` in the reviewed comparison/preview JSON. The CLI
 recalculates the selected candidates and refuses print publication if the ID
 does not match. The ID binds the chosen assignment, comparison candidates,
-layout, shared pool, blend and DPI; it is not a persistent saved job. A grid
-aspect mismatch above 2% also requires `--approve-grid-mismatch` for printing.
+layout, shared pool, blend, DPI, and PNG compression level; it is not a
+persistent saved job. A grid aspect mismatch above 2% also requires
+`--approve-grid-mismatch` for printing.
 Preview and print paths must be new; replacement is not offered. Original
 input paths are protected, including excluded duplicates and files that failed
 to import.

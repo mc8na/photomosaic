@@ -15,6 +15,61 @@ from photomosaic.layout import resize_fitted_tile
 
 
 class T6RenderTests(unittest.TestCase):
+    def _lazy_item(self, source, dimensions=None, on_release=None):
+        counts = {"verify": 0, "load": 0, "release": 0}
+        height, width = source.rgb.shape[:2]
+        source_width, source_height = dimensions or (width, height)
+        record = SimpleNamespace(
+            path=None,
+            success=True,
+            size=(source_width, source_height),
+            metadata=SimpleNamespace(original_size=(source_width, source_height)),
+            rgb_srgb=None,
+        )
+        item = SimpleNamespace(record=record, source_id=source.source_id, included=True)
+
+        def verify():
+            counts["verify"] += 1
+
+        def load():
+            counts["load"] += 1
+            record.rgb_srgb = source.rgb
+            return record.rgb_srgb
+
+        def release():
+            counts["release"] += 1
+            record.rgb_srgb = None
+            if on_release is not None:
+                on_release()
+
+        item.verify = verify
+        item.load_full_resolution = load
+        item.release_full_resolution = release
+        return item, counts
+
+    def make_reused_preview(self):
+        target = np.empty((16, 16, 3), dtype=np.uint8)
+        target[:, :, 0] = np.arange(16, dtype=np.uint8)[None, :] * 10
+        target[:, :, 1] = np.arange(16, dtype=np.uint8)[:, None] * 10
+        target[:, :, 2] = 100
+        source = photomosaic.SourceImage(
+            "assigned", np.full((12, 10, 3), (30, 80, 140), dtype=np.uint8),
+        )
+        sources = (source,) + tuple(
+            photomosaic.SourceImage(f"unused-{index}", source.rgb.copy())
+            for index in range(3)
+        )
+        layout = photomosaic.build_layout(
+            target, [(10, 12)] * len(sources), 16, 16,
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=4),
+        )
+        preview = photomosaic.build_preview_data(
+            layout, "target", target, sources,
+            photomosaic.AssignmentSettings(source_reuse_limit="unlimited",
+                                           blend_strength=0.25),
+        )
+        return preview, source, sources
+
     def test_greedy_and_exact_equal_assignment_renders_equal_pixels(self):
         exact, target, sources = self.make_preview(12, 8)
         greedy = photomosaic.build_preview_data(
@@ -84,6 +139,7 @@ class T6RenderTests(unittest.TestCase):
                 self.assertEqual(image.info.get("srgb"), 0)
             self.assertEqual(result.width, 13)
             self.assertEqual(result.height, 9)
+            self.assertEqual(result.compression_level, 1)
             self.assertGreater(result.png_bytes, 0)
             self.assertGreater(profile["row_generation_seconds"], 0)
             self.assertGreater(profile["png_encode_seconds"], 0)
@@ -106,11 +162,11 @@ class T6RenderTests(unittest.TestCase):
                         photomosaic.render_print(
                             preview, sources, baseline_path,
                             settings=photomosaic.RenderSettings(strip_height=9,
-                                                               compression_level=6),
+                                                               compression_level=3),
                         )
                         baseline = np.asarray(Image.open(baseline_path).convert("RGB"))
                         for strip_height in (1, 3, 6):
-                            for compression_level in (0, 1, 9):
+                            for compression_level in (1, 2, 3):
                                 destination = Path(directory) / f"render-{strip_height}-{compression_level}.png"
                                 photomosaic.render_print(
                                     preview, sources, destination,
@@ -347,6 +403,232 @@ class T6RenderTests(unittest.TestCase):
                                              strip_height=1,
                                              max_render_memory_bytes=1,
                                          ))
+
+    def test_fast_png_compression_levels_are_limited_to_one_through_three(self):
+        for compression_level in (1, 2, 3):
+            self.assertEqual(
+                photomosaic.RenderSettings(compression_level=compression_level).compression_level,
+                compression_level,
+            )
+        for compression_level in (0, 4, 6, 9):
+            with self.subTest(compression_level=compression_level):
+                with self.assertRaises(photomosaic.RenderError):
+                    photomosaic.RenderSettings(compression_level=compression_level)
+
+    def test_only_assigned_sources_are_group_decoded_once_and_released(self):
+        preview, _, sources = self.make_reused_preview()
+        assigned_ids = {item.source_id for item in preview.cell_assignments}
+        counts_by_id = {}
+        lazy_items = []
+        for source in sources:
+            item, counts = self._lazy_item(source)
+            lazy_items.append(item)
+            counts_by_id[source.source_id] = counts
+        self.assertGreater(len(preview.cell_assignments), 1)
+        self.assertLess(len(assigned_ids), len(preview.cell_assignments))
+        resource_estimate = photomosaic.estimate_render_resources(
+            preview, photomosaic.RenderSettings(max_render_memory_bytes=1024 * 1024 * 1024),
+            sources,
+        )
+        self.assertEqual(
+            resource_estimate.resident_source_bytes,
+            sum(item.rgb.nbytes for item in sources if item.source_id in assigned_ids),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            reference = Path(directory) / "reference.png"
+            lazy = Path(directory) / "lazy.png"
+            photomosaic.render_print(preview, sources, reference)
+            photomosaic.render_print(preview, lazy_items, lazy)
+            np.testing.assert_array_equal(
+                np.asarray(Image.open(reference)), np.asarray(Image.open(lazy)),
+            )
+        for source_id, counts in counts_by_id.items():
+            expected = {"verify": 1, "load": 1, "release": 1} if source_id in assigned_ids else {
+                "verify": 0, "load": 0, "release": 0,
+            }
+            self.assertEqual(counts, expected)
+
+    def test_memory_preflight_rejects_before_source_decode(self):
+        preview, _, sources = self.make_preview()
+        with self.assertRaises(photomosaic.ResourceLimitError):
+            photomosaic.estimate_render_resources(
+                preview, photomosaic.RenderSettings(),
+            )
+        source_id = preview.cell_assignments[0].source_id
+        source = next(item for item in sources if item.source_id == source_id)
+        lazy_item, counts = self._lazy_item(source, dimensions=(10_000, 10_000))
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(photomosaic.ResourceLimitError):
+                photomosaic.render_print(
+                    preview, [lazy_item], Path(directory) / "rejected.png",
+                )
+            self.assertEqual(counts["load"], 0)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_print_dimensions_have_a_bounded_resource_estimate(self):
+        target = np.zeros((8, 8, 3), dtype=np.uint8)
+        sources = tuple(
+            photomosaic.SourceImage(
+                f"source-{index}",
+                np.full((8, 8, 3), (index * 40, index * 30, index * 20), dtype=np.uint8),
+            )
+            for index in range(4)
+        )
+        layout = photomosaic.build_layout(
+            target, [(8, 8)] * len(sources), 7200, 10800,
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=4),
+        )
+        preview = photomosaic.build_preview_data(
+            layout, "target", target, sources,
+        )
+        settings = photomosaic.RenderSettings(dpi=300)
+        estimate = photomosaic.estimate_render_resources(preview, settings, sources)
+        self.assertEqual((estimate.width, estimate.height), (7200, 10800))
+        self.assertEqual(estimate.prepared_tile_bytes, 7200 * 10800 * 3)
+        self.assertLessEqual(
+            estimate.fixed_render_bytes + estimate.source_working_set_bytes
+            + estimate.tile_cache_bytes,
+            settings.max_render_memory_bytes,
+        )
+        self.assertLessEqual(estimate.spill_bytes, settings.max_render_spill_bytes)
+
+    def test_spilled_tiles_match_reference_and_are_cleaned(self):
+        preview, _, sources = self.make_reused_preview()
+        roomy = photomosaic.RenderSettings(
+            strip_height=2, max_render_memory_bytes=1024 * 1024 * 1024,
+        )
+        initial = photomosaic.estimate_render_resources(preview, roomy, sources)
+        constrained_settings = photomosaic.RenderSettings(
+            strip_height=2,
+            max_render_memory_bytes=(initial.fixed_render_bytes
+                                     + initial.source_working_set_bytes),
+            max_render_spill_bytes=initial.prepared_tile_bytes,
+            compression_level=3,
+        )
+        constrained = photomosaic.estimate_render_resources(
+            preview, constrained_settings, sources,
+        )
+        self.assertEqual(constrained.tile_cache_bytes, 0)
+        self.assertGreater(constrained.spill_bytes, 0)
+        self.assertEqual(
+            constrained.prepared_tile_bytes,
+            constrained.tile_cache_bytes + constrained.spill_bytes,
+        )
+        self.assertLessEqual(
+            constrained.fixed_render_bytes + constrained.source_working_set_bytes
+            + constrained.tile_cache_bytes,
+            constrained_settings.max_render_memory_bytes,
+        )
+        self.assertEqual(
+            constrained.estimated_temp_disk_bytes,
+            constrained.estimated_png_bytes * 2 + constrained.spill_bytes,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / "baseline.png"
+            spilled = Path(directory) / "spilled.png"
+            photomosaic.render_print(preview, sources, baseline)
+            profile = {}
+            result = photomosaic.render_print(
+                preview, sources, spilled, settings=constrained_settings,
+                profile=profile,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(Image.open(baseline)), np.asarray(Image.open(spilled)),
+            )
+            self.assertEqual(result.compression_level, 3)
+            self.assertEqual(profile["tile_spill_bytes"], constrained.spill_bytes)
+            self.assertEqual(list(Path(directory).glob(".photomosaic-render-*")), [])
+
+    def test_prepared_tiles_are_not_rebuilt_for_each_output_strip(self):
+        preview, _, sources = self.make_preview(13, 9)
+        expected_keys = {
+            photomosaic.renderer._tile_key(
+                preview, assignment, preview.layout.cells[assignment.cell_index],
+            )
+            for assignment in preview.cell_assignments
+        }
+        original_prepare = photomosaic.renderer._prepare_assigned_tile
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("photomosaic.renderer._prepare_assigned_tile",
+                       wraps=original_prepare) as prepare:
+                photomosaic.render_print(
+                    preview, sources, Path(directory) / "strips.png",
+                    settings=photomosaic.RenderSettings(strip_height=1),
+                )
+        self.assertGreater(preview.layout.output_height, 1)
+        self.assertEqual(prepare.call_count, len(expected_keys))
+
+    def test_spill_limit_rejects_before_decode_and_cancellation_cleans_spill(self):
+        preview, _, sources = self.make_reused_preview()
+        source_id = preview.cell_assignments[0].source_id
+        source = next(item for item in sources if item.source_id == source_id)
+        initial = photomosaic.estimate_render_resources(
+            preview, photomosaic.RenderSettings(max_render_memory_bytes=1024 * 1024 * 1024),
+            sources,
+        )
+        no_cache_limit = initial.fixed_render_bytes + initial.source_working_set_bytes
+        with tempfile.TemporaryDirectory() as directory:
+            rejected_item, rejected_counts = self._lazy_item(source)
+            with self.assertRaises(photomosaic.ResourceLimitError):
+                photomosaic.render_print(
+                    preview, [rejected_item], Path(directory) / "rejected.png",
+                    settings=photomosaic.RenderSettings(
+                        max_render_memory_bytes=no_cache_limit,
+                        max_render_spill_bytes=0,
+                    ),
+                )
+            self.assertEqual(rejected_counts["load"], 0)
+
+            cancellation = threading.Event()
+            cancel_item, _ = self._lazy_item(
+                source, on_release=cancellation.set,
+            )
+            with self.assertRaises(photomosaic.CancelledRenderError):
+                photomosaic.render_print(
+                    preview, [cancel_item], Path(directory) / "cancelled.png",
+                    settings=photomosaic.RenderSettings(
+                        max_render_memory_bytes=no_cache_limit,
+                        max_render_spill_bytes=initial.prepared_tile_bytes,
+                    ),
+                    cancel_event=cancellation,
+                )
+            self.assertEqual(list(Path(directory).glob(".photomosaic-render-*")), [])
+            self.assertFalse((Path(directory) / "cancelled.png").exists())
+
+    def test_disk_full_during_spill_cleans_private_temporary_files(self):
+        preview, _, sources = self.make_reused_preview()
+        roomy = photomosaic.RenderSettings(
+            strip_height=2, max_render_memory_bytes=1024 * 1024 * 1024,
+        )
+        estimate = photomosaic.estimate_render_resources(preview, roomy, sources)
+        settings = photomosaic.RenderSettings(
+            strip_height=2,
+            max_render_memory_bytes=(estimate.fixed_render_bytes
+                                     + estimate.source_working_set_bytes),
+            max_render_spill_bytes=estimate.prepared_tile_bytes,
+        )
+        real_fdopen = os.fdopen
+
+        class FullSpill:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def write(self, data):
+                raise OSError(28, "No space left on device")
+
+            def close(self):
+                self.stream.close()
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("photomosaic.renderer.os.fdopen",
+                       side_effect=lambda fd, mode: FullSpill(real_fdopen(fd, mode))):
+                with self.assertRaises(photomosaic.DiskFullError):
+                    photomosaic.render_print(
+                        preview, sources, Path(directory) / "full.png",
+                        settings=settings,
+                    )
+            self.assertEqual(list(Path(directory).glob(".photomosaic-*")), [])
+            self.assertFalse((Path(directory) / "full.png").exists())
 
     def test_temporary_png_validation_requires_srgb_and_dpi(self):
         preview, _, sources = self.make_preview()

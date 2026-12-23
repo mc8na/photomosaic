@@ -68,14 +68,17 @@ class T7CliTests(unittest.TestCase):
             for candidate in sources:
                 candidates.extend(("--candidate", candidate))
             scored = run("compare", "--width", 24, "--height", 16, "--cell-limit", 2,
-                         *candidates, "--target", sources[0], "--preview", preview)
+                         *candidates, "--target", sources[0], "--preview", preview,
+                         "--compression-level", 2)
             result = run("compare", "--width", 24, "--height", 16, "--cell-limit", 2,
                          *candidates, "--target", sources[0], "--output", output,
+                         "--compression-level", 2,
                          "--expected-job-id", scored["job_id"], "--approve-grid-mismatch")
             self.assertTrue(result["assignment_id"])
             self.assertEqual(scored["preview"]["assignment_id"], result["assignment_id"])
             self.assertEqual(scored["job_id"], result["job_id"])
             self.assertEqual(result["render"]["assignment_id"], result["assignment_id"])
+            self.assertEqual(result["render"]["compression_level"], 2)
             self.assertEqual(result["status"], "complete")
             self.assertEqual(len(result["results"]), 3)
             self.assertEqual(result["chosen_target_id"], scored["chosen_target_id"])

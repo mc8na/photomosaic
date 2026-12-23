@@ -59,6 +59,7 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--preview", help="new preview PNG path")
             command.add_argument("--output", help="new print PNG path")
             command.add_argument("--dpi", type=int, default=300)
+            command.add_argument("--compression-level", type=int, choices=(1, 2, 3), default=1)
             command.add_argument("--approve-grid-mismatch", action="store_true")
             command.add_argument("--expected-job-id", help="job ID approved after reviewing the preview")
         if name == "compare":
@@ -68,6 +69,7 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--preview", help="new preview PNG path")
             command.add_argument("--output", help="new print PNG path")
             command.add_argument("--dpi", type=int, default=300)
+            command.add_argument("--compression-level", type=int, choices=(1, 2, 3), default=1)
             command.add_argument("--approve-grid-mismatch", action="store_true")
             command.add_argument("--expected-job-id", help="job ID approved after reviewing the preview")
         command.add_argument("files", nargs="+", help="source image paths")
@@ -263,8 +265,10 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
                 "total_candidates": len(candidate_items),
                 "current_target_id": target.source_id,
             }), file=sys.stderr, flush=True)
+            target = None
     finally:
         signal.signal(signal.SIGINT, previous_handler)
+    sources = ()
 
     candidate_results.sort(key=lambda result: (
         result["mean_assignment_error"], result["target_id"],
@@ -286,7 +290,8 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
 
     selected_result = next(item for item in candidate_results if item["target_id"] == chosen_id)
     layout = chosen_preview.layout
-    render_settings = RenderSettings(dpi=args.dpi)
+    render_settings = RenderSettings(dpi=args.dpi,
+                                     compression_level=args.compression_level)
     identity = {
         "assignment_id": chosen_preview.assignment.assignment_id,
         "candidate_ids": sorted(candidate_ids),
@@ -296,6 +301,7 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
         "layout_settings": asdict(layout_settings),
         "assignment_settings": asdict(assignment_settings),
         "dpi": args.dpi,
+        "compression_level": args.compression_level,
     }
     job_id = "job-v1-" + hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -305,17 +311,19 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
                   physical_size_inches={"width": layout.output_width / args.dpi,
                                         "height": layout.output_height / args.dpi},
                   warnings=_preview_warnings(layout, chosen_preview),
-                  resources=asdict(estimate_render_resources(chosen_preview, render_settings)))
+                  resources=asdict(estimate_render_resources(chosen_preview, render_settings, imported)))
     if args.output and args.expected_job_id != job_id:
         raise ValueError("Print requires --expected-job-id matching the reviewed comparison and preview")
     if args.output and layout.mismatch_requires_approval and not args.approve_grid_mismatch:
         raise ValueError("Grid aspect deviation exceeds 2%; review the comparison and preview, then pass --approve-grid-mismatch")
     result["chosen"] = selected_result
     if args.preview:
-        rendered = render_print(_small_preview(chosen_preview), imported, args.preview, dpi=args.dpi)
+        rendered = render_print(_small_preview(chosen_preview), imported, args.preview,
+                                dpi=args.dpi, settings=render_settings)
         result["preview"] = dict(asdict(rendered), assignment_id=chosen_preview.assignment.assignment_id)
     if args.output:
-        rendered = render_print(chosen_preview, imported, args.output, dpi=args.dpi)
+        rendered = render_print(chosen_preview, imported, args.output,
+                                dpi=args.dpi, settings=render_settings)
         result["render"] = dict(asdict(rendered), assignment_id=chosen_preview.assignment.assignment_id)
     return result
 
@@ -366,14 +374,18 @@ def _run(args):
         if not matches:
             raise ValueError("Target must be a successfully imported, included source")
         target = source_from_pool_item(matches[0])
+        target_id = target.source_id
         eligible = [source_from_pool_item(item) for item in pool.usable
                     if not args.exclude_target or source_item_id(item) != target.source_id]
+        eligible_source_ids = tuple(source.source_id for source in eligible)
         layout = build_layout(target.rgb, [(source.rgb.shape[1], source.rgb.shape[0]) for source in eligible],
                               args.width, args.height, settings=layout_settings)
-        preview = build_preview_data(layout, target.source_id, target.rgb, eligible,
+        preview = build_preview_data(layout, target_id, target.rgb, eligible,
                                      assignment_settings)
         pool.release_full_resolution()
-        render_settings = RenderSettings(dpi=args.dpi)
+        del eligible, target
+        render_settings = RenderSettings(dpi=args.dpi,
+                         compression_level=args.compression_level)
         result.update(_assignment_summary(preview.assignment))
         result.update(layout=_layout_summary(layout), blend_strength=preview.blend_strength,
                       cells=[{"source_id": cell.source_id, "crop": asdict(cell.crop),
@@ -381,10 +393,11 @@ def _run(args):
                              for cell in preview.cell_assignments],
                   physical_size_inches={"width": layout.output_width / args.dpi,
                             "height": layout.output_height / args.dpi},
-                      resources=asdict(estimate_render_resources(preview, render_settings)))
+                      resources=asdict(estimate_render_resources(preview, render_settings, imported)))
         identity = {"assignment": result["assignment_id"], "layout": asdict(layout),
                     "blend": preview.blend_strength, "dpi": args.dpi,
-                    "sources": sorted(source.source_id for source in eligible),
+                    "compression_level": args.compression_level,
+                    "sources": sorted(eligible_source_ids),
                     "score": result["relative_match_score"],
                     "relaxed_rmse": result["relaxed_rmse_diagnostic"]}
         result["job_id"] = "job-v1-" + hashlib.sha256(
@@ -399,10 +412,12 @@ def _run(args):
         if args.output and layout.mismatch_requires_approval and not args.approve_grid_mismatch:
             raise ValueError("Grid aspect deviation exceeds 2%; review the score and preview, then pass --approve-grid-mismatch")
         if args.preview:
-            rendered = render_print(_small_preview(preview), imported, args.preview, dpi=args.dpi)
+            rendered = render_print(_small_preview(preview), imported, args.preview,
+                                    dpi=args.dpi, settings=render_settings)
             result["preview"] = dict(asdict(rendered), assignment_id=preview.assignment.assignment_id)
         if args.output:
-            rendered = render_print(preview, imported, args.output, dpi=args.dpi)
+            rendered = render_print(preview, imported, args.output,
+                                    dpi=args.dpi, settings=render_settings)
             result["render"] = dict(asdict(rendered), assignment_id=preview.assignment.assignment_id)
         return result
 

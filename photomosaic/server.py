@@ -1530,8 +1530,9 @@ class LocalAppBackend:
             "frozen_handoff": frozen_handoff,
             "source_crop_metadata": list(preview.source_crop_metadata),
             "solver_metadata": solver_metadata,
-            "resources": asdict(estimate_render_resources(preview,
-                                                          RenderSettings(dpi=dpi))),
+            "resources": asdict(estimate_render_resources(
+                preview, RenderSettings(dpi=dpi), job["pool_inventory"],
+            )),
         }
 
     def create_render_job(self, session: Session, payload: dict) -> dict:
@@ -1553,6 +1554,10 @@ class LocalAppBackend:
         render_dpi = int(render_dpi)
         if render_dpi != preview_record["dpi"]:
             raise BackendError("Render DPI differs from the preview; rerun the preview")
+        compression_level = payload.get("compression_level", 1)
+        if (isinstance(compression_level, bool) or not isinstance(compression_level, int)
+                or compression_level not in (1, 2, 3)):
+            raise BackendError("PNG compression level must be 1, 2, or 3")
         try:
             for item in preview_record["inventory"]:
                 if item.record.success:
@@ -1589,7 +1594,7 @@ class LocalAppBackend:
                              "frozen_handoff": preview_record["frozen_handoff"]}
         session.jobs[job_id] = job
         thread = threading.Thread(target=self._run_render_process,
-                                  args=(session, job, render_dpi), daemon=True)
+                                  args=(session, job, render_dpi, compression_level), daemon=True)
         try:
             thread.start()
         except Exception as exc:
@@ -1599,12 +1604,13 @@ class LocalAppBackend:
         return {"job_id": job_id, "status": "running", "destination": str(dest),
             "frozen_handoff": preview_record["frozen_handoff"]}
 
-    def _run_render_process(self, session, job, dpi: int) -> None:
+    def _run_render_process(self, session, job, dpi: int, compression_level: int) -> None:
         queue = multiprocessing.get_context("spawn").Queue()
         process = multiprocessing.get_context("spawn").Process(
             target=_render_worker,
             args=(job["preview_record"]["preview"], job["preview_record"]["inventory"],
-                  job["destination"], session.root, dpi, job["cancellation"], queue),
+                job["destination"], session.root, dpi, compression_level,
+                job["cancellation"], queue),
         )
         job["process"] = process
         try:
@@ -1710,13 +1716,15 @@ class LocalAppBackend:
         return path, "image/png"
 
 
-def _render_worker(preview, inventory, destination, session_root, dpi,
+def _render_worker(preview, inventory, destination, session_root, dpi, compression_level,
                    cancellation, queue) -> None:
     try:
         def progress(update):
             queue.put({"kind": "progress", "progress": update})
         profile = {}
         result = render_print(preview, inventory, destination, dpi=dpi,
+                      settings=RenderSettings(dpi=dpi,
+                                  compression_level=compression_level),
                               replace=False, session_temp_dir=session_root,
                               profile=profile, cancel_event=cancellation,
                               progress_callback=progress)

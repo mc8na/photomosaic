@@ -253,6 +253,12 @@
         <div class="render-controls">
           <label for="destinationPath">New output PNG path on this Mac</label>
           <input id="destinationPath" type="text" autocomplete="off" placeholder="/Users/you/Desktop/mosaic.png">
+          <label for="compressionLevel">PNG compression</label>
+          <select id="compressionLevel">
+            <option value="1" selected>Fastest (level 1)</option>
+            <option value="2">Balanced (level 2)</option>
+            <option value="3">Smaller file (level 3)</option>
+          </select>
           <p class="field-note">Enter an absolute path. The destination filesystem is checked again when rendering begins.</p>
           <label id="warningApprovalRow" class="approval-line" hidden><input id="approveWarnings" type="checkbox"> I reviewed and approve the warnings for this preview.</label>
           <label id="gridApprovalRow" class="approval-line" hidden><input id="approveGrid" type="checkbox"> I explicitly approve the grid aspect mismatch.</label>

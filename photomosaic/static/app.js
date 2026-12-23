@@ -1171,6 +1171,7 @@ async function renderPrint() {
       preview_id: state.preview.preview_id,
       destination,
       dpi: state.preview.dimensions.dpi,
+      compression_level: Number(byId("compressionLevel").value),
       replace: false,
       approved_preview_id: state.preview.preview_id,
       approve_warnings: byId("approveWarnings").checked,
@@ -1184,7 +1185,7 @@ async function renderPrint() {
     state.renderJobId = null;
     const rendered = job.result;
     byId("renderResult").className = "render-result success";
-    byId("renderResult").textContent = `Published ${rendered.width.toLocaleString()} x ${rendered.height.toLocaleString()} px PNG at ${rendered.dpi} DPI (${formatBytes(rendered.png_bytes)}) to ${rendered.destination}.`;
+    byId("renderResult").textContent = `Published ${rendered.width.toLocaleString()} x ${rendered.height.toLocaleString()} px PNG at ${rendered.dpi} DPI, compression level ${rendered.compression_level} (${formatBytes(rendered.png_bytes)}) to ${rendered.destination}.`;
     showNotice("Print PNG rendered successfully. The destination was created without replacing an existing file.", "success");
   } catch (error) {
     state.renderJobId = null;
