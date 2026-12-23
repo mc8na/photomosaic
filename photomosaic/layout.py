@@ -69,7 +69,7 @@ class Crop:
     source_width: int
     source_height: int
     nominal_aspect: float
-    position: Literal["center", "start", "end"] = "center"
+    position: Literal["center", "start", "end", "fixed"] = "center"
 
     @property
     def width(self) -> int:
@@ -417,6 +417,66 @@ def compute_crop(width: int, height: int, nominal_aspect: float,
 def all_crop_positions(width: int, height: int, nominal_aspect: float) -> tuple[Crop, ...]:
     return tuple(compute_crop(width, height, nominal_aspect, position)
                  for position in ("start", "center", "end"))
+
+
+def fixed_crop_bounds(width: int, height: int, nominal_aspect: float,
+                      crop_x: float, crop_y: float,
+                      crop_width: float, crop_height: float) -> CropBounds:
+    """Convert normalized post-rotation fixed-crop coordinates to integer bounds."""
+    width = _require_exact_int(width, "Source width")
+    height = _require_exact_int(height, "Source height")
+    nominal_aspect = validate_nominal_aspect(nominal_aspect)
+    values = (crop_x, crop_y, crop_width, crop_height)
+    if any(isinstance(value, bool) or not isinstance(value, Real) for value in values):
+        raise LayoutError("Fixed crop coordinates must be finite numbers")
+    crop_x, crop_y, crop_width, crop_height = map(float, values)
+    if any(not math.isfinite(value) for value in values):
+        raise LayoutError("Fixed crop coordinates must be finite numbers")
+    if not (0 <= crop_x <= 1 and 0 <= crop_y <= 1):
+        raise LayoutError("Fixed crop position is outside the source")
+    if not (0 < crop_width <= 1 and 0 < crop_height <= 1):
+        raise LayoutError("Fixed crop dimensions must be greater than zero and at most one")
+    if crop_x + crop_width > 1.0000000001 or crop_y + crop_height > 1.0000000001:
+        raise LayoutError("Fixed crop must remain within the source")
+
+    x0 = min(width - 1, max(0, int(round(crop_x * width))))
+    y0 = min(height - 1, max(0, int(round(crop_y * height))))
+    x1 = min(width, max(x0 + 1, int(round((crop_x + crop_width) * width))))
+    y1 = min(height, max(y0 + 1, int(round((crop_y + crop_height) * height))))
+    if abs((x1 - x0) / (y1 - y0) - nominal_aspect) > 0.02:
+        raise LayoutError("Fixed crop aspect is incompatible with the effective tile aspect")
+    return CropBounds(x0, y0, x1, y1)
+
+
+def effective_rotation_quarter_turns(source_width: int, source_height: int,
+                                     nominal_aspect: float,
+                                     rotation_override: int | None = None) -> int:
+    nominal_aspect = validate_nominal_aspect(nominal_aspect)
+    if rotation_override is not None:
+        if isinstance(rotation_override, bool) or not isinstance(rotation_override, Integral):
+            raise LayoutError("Rotation override must be zero through three quarter turns")
+        rotation_override = int(rotation_override)
+        if not 0 <= rotation_override <= 3:
+            raise LayoutError("Rotation override must be zero through three quarter turns")
+        return rotation_override
+    source_aspect = source_width / source_height
+    needs_rotation = ((nominal_aspect < 1.0 and source_aspect > 1.0)
+                      or (nominal_aspect > 1.0 and source_aspect < 1.0))
+    return 1 if needs_rotation else 0
+
+
+def rotate_source_for_effective_shape(rgb: np.ndarray, quarter_turns: int) -> np.ndarray:
+    pixels = np.asarray(rgb)
+    if pixels.ndim != 3 or pixels.shape[2] not in (3, 4):
+        raise LayoutError("Source must be an H x W x 3/4 RGB array")
+    if isinstance(quarter_turns, bool) or not isinstance(quarter_turns, Integral):
+        raise LayoutError("Rotation quarter turns must be zero through three")
+    quarter_turns = int(quarter_turns)
+    if not 0 <= quarter_turns <= 3:
+        raise LayoutError("Rotation quarter turns must be zero through three")
+    if quarter_turns == 0:
+        return np.ascontiguousarray(pixels)
+    return np.ascontiguousarray(np.rot90(pixels, k=quarter_turns * 3).copy())
 
 
 def rotate_tile_for_shape(rgb: np.ndarray, nominal_aspect: float) -> np.ndarray:

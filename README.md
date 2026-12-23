@@ -125,6 +125,11 @@ includes separate files with identical bytes. Color fallback requires
 only as much as necessary to fill each tile, or `--tile-fit pad` to rotate as
 needed and place the entire photo on deterministic 128/128/128 padding.
 Clockwise 90-degree rotation is used when source and tile orientations differ;
+In fill/crop mode, the browser can review only mismatched source/tile ratios and
+optionally pin a subject crop or a 90/180-degree explicit rotation. Fixed crops
+are stored as normalized post-rotation coordinates and are reused unchanged in
+matching, preview and print; reset restores automatic start/center/end crop
+behavior. Pad mode ignores fixed-crop intent and preserves the full source.
 EXIF orientation is applied before that step and original files are unchanged.
 See `python -m photomosaic compare --help` and `score --help` for tile shape,
 cell limit, blending and single-target scoring.

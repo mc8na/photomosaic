@@ -188,6 +188,18 @@ class T3LayoutTests(unittest.TestCase):
         self.assertGreater(landscape.output_width, landscape.output_height)
         self.assertGreater(portrait.output_height, portrait.output_width)
 
+    def test_normalized_fixed_crop_and_effective_rotation(self):
+        bounds = photomosaic.fixed_crop_bounds(
+            12, 8, 1.5, 0.25, 0.25, 0.5, 0.5,
+        )
+        self.assertEqual((bounds.x0, bounds.y0, bounds.x1, bounds.y1), (3, 2, 9, 6))
+        rotated_3_by_2 = photomosaic.rotate_source_for_effective_shape(
+            np.arange(24, dtype=np.uint8).reshape(4, 6, 1).repeat(3, axis=2), 1,
+        )
+        self.assertEqual(rotated_3_by_2.shape[:2], (6, 4))
+        quarter = photomosaic.effective_rotation_quarter_turns(6, 4, 2 / 3)
+        self.assertEqual(quarter, 1)
+
     def test_tile_crop_and_target_geometry_contracts(self):
         tile = np.zeros((20, 40, 3), dtype=np.uint8)
         plan = photomosaic.plan_tile_crops(tile, 1.0)

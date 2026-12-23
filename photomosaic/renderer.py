@@ -27,6 +27,7 @@ from .layout import (
     pad_tile_rgb,
     resize_fitted_tile,
     rotate_tile_for_shape,
+    rotate_source_for_effective_shape,
     linear_srgb_to_lab,
     srgb_to_linear,
     validate_output_size,
@@ -275,9 +276,16 @@ def _grayscale_rgb(rgb: np.ndarray) -> np.ndarray:
 
 def _prepare_assigned_tile(source: np.ndarray, preview: PreviewData,
                            assignment, cell) -> np.ndarray:
-    prepared = (pad_tile_rgb(source, preview.layout.grid.nominal_aspect)
-                if preview.layout.tile_fit_mode == "pad"
-                else rotate_tile_for_shape(source, preview.layout.grid.nominal_aspect))
+    metadata = next((item for item in preview.source_crop_metadata
+                     if item.get("source_id") == assignment.source_id), {})
+    if preview.layout.tile_fit_mode == "pad":
+        prepared = pad_tile_rgb(source, preview.layout.grid.nominal_aspect)
+    elif metadata.get("rotation_mode") == "explicit":
+        prepared = rotate_source_for_effective_shape(
+            source, int(metadata["effective_rotation_quarter_turns"]),
+        )
+    else:
+        prepared = rotate_tile_for_shape(source, preview.layout.grid.nominal_aspect)
     crop = _rgb_crop(prepared, assignment.crop)
     if preview.blend_strength:
         if preview.correction_method == "lab_mean_shift":

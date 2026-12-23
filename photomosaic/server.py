@@ -22,7 +22,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
 
@@ -31,7 +31,9 @@ from .assignment import (AssignmentSettings, build_preview_data_from_items,
                          source_item_id)
 from .cli import (PROVISIONAL_RMSE_WARNING_THRESHOLD, _preview_warnings,
                   _rmse_warning_for, _small_preview)
-from .layout import LayoutSettings, build_layout, resolve_output_size
+from .layout import (LayoutSettings, build_layout, resolve_output_size,
+                      fixed_crop_bounds, effective_rotation_quarter_turns,
+                      normalize_nominal_shape)
 from .pool import ImagePool, NormalizationSettings, PoolLimits, PrivateAnalysisCache
 from .renderer import RenderError, RenderSettings, estimate_render_resources, publish_png, render_print
 
@@ -789,6 +791,7 @@ class LocalAppBackend:
                     "frame_count": record.metadata.frame_count,
                     "selected_frame": record.metadata.selected_frame,
                     "policy": asdict(record.policy) if record.policy else None,
+                    "crop_orientation": item.crop_orientation_metadata(),
                     "error": ({"code": "permission_denied", "message": traversal_error}
                               if traversal_error else error),
                 })
@@ -1104,15 +1107,115 @@ class LocalAppBackend:
                 "result": job["result"],
                 "error": job["error"]}
 
-    def candidate_thumbnail(self, session: Session, source_id: str) -> bytes:
+    def source_crop_orientation(self, session: Session, source_id: str) -> dict:
+        if session.pool is None:
+            raise BackendError("Import a tile pool before reading source state")
+        item = next((candidate for candidate in session.pool.inventory
+                     if candidate.record.success and source_item_id(candidate) == source_id), None)
+        if item is None:
+            raise BackendError("Pool source is unknown")
+        return {"source_id": source_id,
+                "crop_orientation": item.crop_orientation_metadata()}
+
+    def set_source_crop(self, session: Session, payload: dict) -> dict:
+        self.ensure_pool_mutation_allowed(session)
+        source_id = payload.get("source_id")
+        if not isinstance(source_id, str) or not source_id:
+            raise BackendError("source_id is required")
+        if session.pool is None:
+            raise BackendError("Import a tile pool before setting crop state")
+        item = next((candidate for candidate in session.pool.usable
+                     if source_item_id(candidate) == source_id), None)
+        if item is None:
+            raise BackendError("Pool source is unknown or not usable")
+        if payload.get("tile_fit_mode", "fill") == "pad":
+            item.reset_crop()
+            self.invalidate_comparisons(session)
+            return {"source_id": source_id, "crop_orientation": item.crop_orientation_metadata()}
+        if payload.get("reset") is True:
+            item.reset_crop()
+            self.invalidate_comparisons(session)
+            return {"source_id": source_id, "crop_orientation": item.crop_orientation_metadata()}
+        values = [payload.get(name) for name in ("crop_x", "crop_y", "crop_width", "crop_height")]
+        if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in values):
+            raise BackendError("Fixed crop coordinates must be numbers")
+        tile_aspect = payload.get("tile_aspect")
+        if isinstance(tile_aspect, bool) or not isinstance(tile_aspect, (int, float)):
+            raise BackendError("tile_aspect is required for a fixed crop")
+        tile_aspect = float(tile_aspect)
+        if not math.isfinite(tile_aspect) or tile_aspect <= 0:
+            raise BackendError("tile_aspect must be positive and finite")
+        normalized = tuple(map(float, values))
+        if item.record.size:
+            width, height = item.record.size
+            metadata = item.crop_orientation_metadata()
+            quarter_turns = int(metadata.get("effective_rotation_quarter_turns", 0))
+            if quarter_turns in (1, 3):
+                width, height = height, width
+            fixed_crop_bounds(width, height, tile_aspect, *normalized)
+        item.set_fixed_crop(tile_aspect, *normalized)
+        self.invalidate_comparisons(session)
+        return {"source_id": source_id, "crop_orientation": item.crop_orientation_metadata()}
+
+    def set_source_rotation(self, session: Session, payload: dict) -> dict:
+        self.ensure_pool_mutation_allowed(session)
+        source_id = payload.get("source_id")
+        if not isinstance(source_id, str) or not source_id:
+            raise BackendError("source_id is required")
+        if session.pool is None:
+            raise BackendError("Import a tile pool before setting rotation state")
+        item = next((candidate for candidate in session.pool.usable
+                     if source_item_id(candidate) == source_id), None)
+        if item is None:
+            raise BackendError("Pool source is unknown or not usable")
+        if payload.get("reset") is True or payload.get("quarter_turns") is None:
+            item.reset_rotation()
+            item.reset_crop()
+        else:
+            quarter_turns = payload.get("quarter_turns")
+            if isinstance(quarter_turns, bool) or not isinstance(quarter_turns, int):
+                raise BackendError("quarter_turns must be an integer")
+            if not 0 <= quarter_turns <= 3:
+                raise BackendError("quarter_turns must be from 0 through 3")
+            item.set_rotation_override(quarter_turns)
+            item.reset_crop()
+        self.invalidate_comparisons(session)
+        return {"source_id": source_id, "crop_orientation": item.crop_orientation_metadata()}
+
+    def candidate_thumbnail(self, session: Session, source_id: str,
+                            tile_shape: str = "auto", tile_fit_mode: str = "fill") -> bytes:
         if session.pool is None:
             raise BackendError("Import a tile pool before requesting thumbnails")
         item = next((candidate for candidate in session.pool.usable
                      if source_item_id(candidate) == source_id), None)
         if item is None or item.thumbnail is None:
             raise BackendError("Thumbnail is unavailable for this pool source")
+        image = Image.fromarray(item.thumbnail)
+        if tile_fit_mode != "pad":
+            metadata = item.crop_orientation_metadata()
+            if metadata.get("rotation_mode") == "explicit":
+                quarter_turns = int(metadata["effective_rotation_quarter_turns"])
+            else:
+                shape_aspects = {"square": 1.0, "3:2": 1.5, "2:3": 2.0 / 3.0}
+                nominal_aspect = shape_aspects.get(tile_shape)
+                source_aspect = image.width / image.height
+                quarter_turns = (1 if nominal_aspect is not None
+                                 and ((nominal_aspect < 1 and source_aspect > 1)
+                                      or (nominal_aspect > 1 and source_aspect < 1)) else 0)
+            if quarter_turns:
+                image = image.transpose({1: Image.Transpose.ROTATE_270,
+                                         2: Image.Transpose.ROTATE_180,
+                                         3: Image.Transpose.ROTATE_90}[quarter_turns])
+        if item.crop_mode == "fixed" and tile_fit_mode != "pad":
+            x0 = min(image.width - 1, max(0, int(round(item.crop_x * image.width))))
+            y0 = min(image.height - 1, max(0, int(round(item.crop_y * image.height))))
+            x1 = min(image.width, max(x0 + 1, int(round((item.crop_x + item.crop_width) * image.width))))
+            y1 = min(image.height, max(y0 + 1, int(round((item.crop_y + item.crop_height) * image.height))))
+            x0 = max(0, min(x0, image.width - 1))
+            y0 = max(0, min(y0, image.height - 1))
+            image = image.crop((x0, y0, x1, y1))
         output = BytesIO()
-        Image.fromarray(item.thumbnail).save(output, format="PNG")
+        image.save(output, format="PNG")
         return output.getvalue()
 
     def cancel(self, session: Session, job_id: str) -> dict:
@@ -1265,6 +1368,7 @@ class LocalAppBackend:
             "blend_strength": preview.blend_strength,
             "correction_strength": preview.blend_strength,
             "settings": dict(frozen),
+            "source_crop_metadata": list(preview.source_crop_metadata),
             "solver_metadata": _solver_metadata(
                 preview.assignment, frozen["swap_iteration_limit"]
             ),
@@ -1630,6 +1734,12 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             elif path == "/api/import":
                 payload = self._read_json()
                 self._json(202, self.backend.import_pool(session, payload))
+            elif path == "/api/source/crop":
+                payload = self._read_json()
+                self._json(200, self.backend.set_source_crop(session, payload))
+            elif path == "/api/source/rotation":
+                payload = self._read_json()
+                self._json(200, self.backend.set_source_rotation(session, payload))
             elif path == "/api/compare":
                 payload = self._read_json()
                 self._json(202, self.backend.create_comparison_job(session, payload))
@@ -1676,9 +1786,17 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/status/"):
                 job_id = path.rsplit("/", 1)[1]
                 self._json(200, self.backend.status(session, job_id))
+            elif path.startswith("/api/source/"):
+                source_id = path.rsplit("/", 1)[1]
+                self._json(200, self.backend.source_crop_orientation(session, source_id))
             elif path.startswith("/api/thumbnail/"):
                 source_id = path.rsplit("/", 1)[1]
-                data = self.backend.candidate_thumbnail(session, source_id)
+                query = parse_qs(parsed.query)
+                data = self.backend.candidate_thumbnail(
+                    session, source_id,
+                    query.get("tile_shape", ["auto"])[0],
+                    query.get("tile_fit_mode", ["fill"])[0],
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Content-Length", str(len(data)))

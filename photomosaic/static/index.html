@@ -150,6 +150,7 @@
             <div class="setting">
               <label for="tileShape">Tile shape</label>
               <select id="tileShape"><option value="auto">Automatic</option><option value="square">Square</option><option value="3:2">3:2 landscape</option><option value="2:3">2:3 portrait</option></select>
+              <button id="openCropReview" class="button secondary compact" type="button" hidden>Review source crops</button>
             </div>
             <div class="setting">
               <label for="cellLimit">Cell limit <span class="optional">optional</span></label>
@@ -264,6 +265,32 @@
       </div>
     </section>
   </main>
+  <dialog id="cropEditor" aria-labelledby="cropTitle">
+    <form method="dialog" class="crop-editor-shell">
+      <div class="crop-editor-heading">
+        <div>
+          <p class="eyebrow">SOURCE CROP REVIEW</p>
+          <h2 id="cropTitle">Choose subject area</h2>
+        </div>
+        <button class="icon-button" value="cancel" aria-label="Close crop editor">×</button>
+      </div>
+      <p id="cropStatus" class="crop-status" role="status" aria-live="polite">Automatic crop</p>
+      <div id="cropViewport" class="crop-viewport" tabindex="0" role="group" aria-label="Crop position; use arrow keys to move">
+        <img id="cropImage" alt="Oriented source preview">
+        <div id="cropOverlay" class="crop-overlay" aria-hidden="true"></div>
+      </div>
+      <div id="cropReviewList" class="crop-review-list" aria-label="Sources needing crop review"></div>
+      <div class="crop-editor-actions">
+        <button id="applyFixedCrop" class="button accent" type="button">Apply fixed crop</button>
+        <button id="fixedCenterCrop" class="button secondary" type="button">Fixed at center</button>
+        <button id="resetAutomaticCrop" class="button secondary" type="button">Reset to automatic</button>
+        <button id="rotateSource90" class="button secondary" type="button">Rotate 90° clockwise</button>
+        <button id="rotateSource180" class="button secondary" type="button">Rotate 180°</button>
+        <button id="resetSourceRotation" class="button secondary" type="button">Reset rotation</button>
+        <button id="skipCrop" class="button secondary" type="button">Skip</button>
+      </div>
+    </form>
+  </dialog>
   <footer><span>Private local session</span><span id="footerSession">No active session</span></footer>
 </body>
 </html>

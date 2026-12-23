@@ -77,6 +77,22 @@ h1 em { color: var(--coral); font-weight: 400; }
 .workflow a { padding: 15px 10px 15px 0; display: flex; align-items: center; gap: 10px; text-decoration: none; font-size: 12px; font-weight: 700; }
 .workflow a span { color: var(--coral); font-family: Georgia, serif; font-size: 17px; }
 .workflow a:hover { color: var(--green); }
+/* Source crop review */
+.crop-editor-shell { width: min(720px, calc(100vw - 32px)); }
+.crop-editor-heading { display: flex; justify-content: space-between; align-items: start; }
+.crop-editor-heading h2 { margin: 2px 0 12px; }
+.icon-button { width: 36px; height: 36px; border: 1px solid #c8c7c0; background: #fff; cursor: pointer; }
+.crop-status { margin: 0 0 10px; font-weight: 700; }
+.crop-status.fixed { color: #245c3b; }
+.crop-status.automatic { color: #5d5a4f; }
+.crop-status.pad { color: #8a4d24; }
+.crop-viewport { position: relative; width: 100%; max-height: 52vh; overflow: hidden; background: #20211e; outline-offset: 3px; }
+.crop-viewport img { display: block; width: 100%; max-height: 52vh; object-fit: contain; }
+.crop-overlay { position: absolute; border: 2px solid #fff; box-shadow: 0 0 0 9999px rgba(0, 0, 0, .48); cursor: move; }
+.crop-review-list { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.crop-review-list button { min-height: 34px; }
+.crop-editor-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; margin-top: 12px; }
+
 .notice { position: fixed; z-index: 1000; right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); display: flex; align-items: flex-start; gap: 16px; width: min(440px, calc(100vw - 32px)); margin: 0; padding: 12px 14px; border-left: 4px solid var(--blue); background: var(--soft-blue); font-size: 13px; line-height: 1.5; box-shadow: 0 4px 18px rgba(28, 41, 38, .18); }
 .notice-message { flex: 1; min-width: 0; }
 .notice-dismiss { flex: 0 0 auto; padding: 2px 0; border: 0; background: transparent; color: var(--ink); font-size: 11px; font-weight: 700; text-decoration: underline; cursor: pointer; }

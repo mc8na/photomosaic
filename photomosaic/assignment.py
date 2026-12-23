@@ -42,6 +42,9 @@ from .layout import (
     partition_axis,
     srgb_to_linear,
     target_cell_bounds,
+    effective_rotation_quarter_turns,
+    fixed_crop_bounds,
+    rotate_source_for_effective_shape,
     rotate_tile_for_shape,
     pad_tile_rgb,
     resize_fitted_tile,
@@ -127,6 +130,7 @@ class CostCalculation:
     correction_method: str = "linear_blend"
     correction_scope: str = "matching"
     correction_version: int = CORRECTION_VERSION
+    source_crop_metadata: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -189,6 +193,7 @@ class PreviewData:
     correction_method: str = "linear_blend"
     correction_scope: str = "matching"
     correction_version: int = CORRECTION_VERSION
+    source_crop_metadata: tuple[dict, ...] = ()
 
 
 def source_item_id(item: object) -> str:
@@ -1003,7 +1008,8 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
                              *, cancel_event: object | None = None,
                              progress_callback: object | None = None,
                              source_release: object | None = None,
-                             cost_profile: dict | None = None) -> CostCalculation:
+                             cost_profile: dict | None = None,
+                             source_metadata: tuple[dict, ...] = ()) -> CostCalculation:
     calculation_started = time.perf_counter()
     def cancelled() -> bool:
         return cancel_event is not None and bool(cancel_event.is_set())
@@ -1063,10 +1069,34 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
             raise LayoutError("Cost construction cancelled")
         source = _validate_rgb(source_loader(source_index), f"Source {source_id}")
         try:
-            prepared = (pad_tile_rgb(source, layout.grid.nominal_aspect)
-                        if layout.tile_fit_mode == "pad"
-                        else rotate_tile_for_shape(source, layout.grid.nominal_aspect))
-            options = tuple(
+            item_metadata = source_metadata[source_index] if source_index < len(source_metadata) else {}
+            if layout.tile_fit_mode == "pad":
+                prepared = pad_tile_rgb(source, layout.grid.nominal_aspect)
+            else:
+                rotation_mode = item_metadata.get("rotation_mode", "automatic")
+                if rotation_mode not in ("automatic", "explicit"):
+                    raise LayoutError("Invalid rotation_mode metadata")
+                quarter_turns = effective_rotation_quarter_turns(
+                    source.shape[1], source.shape[0], layout.grid.nominal_aspect,
+                    item_metadata.get("effective_rotation_quarter_turns") if rotation_mode == "explicit" else None,
+                )
+                prepared = rotate_source_for_effective_shape(source, quarter_turns)
+            if layout.tile_fit_mode == "pad":
+                options = tuple(
+                    Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
+                         prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect, position)
+                    for position in _CROP_TIE_ORDER
+                )
+            elif item_metadata.get("crop_mode", "automatic") == "fixed":
+                tile_aspect = item_metadata.get("tile_aspect")
+                if not isinstance(tile_aspect, Real) or abs(float(tile_aspect) - layout.grid.nominal_aspect) > 1e-9:
+                    raise LayoutError("Fixed crop is incompatible with the selected tile aspect")
+                fixed = fixed_crop_bounds(prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect,
+                                          item_metadata.get("crop_x"), item_metadata.get("crop_y"),
+                                          item_metadata.get("crop_width"), item_metadata.get("crop_height"))
+                options = (Crop(fixed, prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect, "fixed"),)
+            else:
+                options = tuple(
                 (Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
                       prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect, position)
                  if layout.tile_fit_mode == "pad"
@@ -1126,9 +1156,16 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
         source = _validate_rgb(source_loader(source_index),
                                f"Source {source_ids[source_index]}")
         try:
-            prepared = (pad_tile_rgb(source, layout.grid.nominal_aspect)
-                        if layout.tile_fit_mode == "pad"
-                        else rotate_tile_for_shape(source, layout.grid.nominal_aspect))
+            item_metadata = source_metadata[source_index] if source_index < len(source_metadata) else {}
+            if layout.tile_fit_mode == "pad":
+                prepared = pad_tile_rgb(source, layout.grid.nominal_aspect)
+            else:
+                rotation_mode = item_metadata.get("rotation_mode", "automatic")
+                quarter_turns = effective_rotation_quarter_turns(
+                    source.shape[1], source.shape[0], layout.grid.nominal_aspect,
+                    item_metadata.get("effective_rotation_quarter_turns") if rotation_mode == "explicit" else None,
+                )
+                prepared = rotate_source_for_effective_shape(source, quarter_turns)
             options = crop_options[source_index]
             for cell_index in cell_indices:
                 if cancelled():
@@ -1201,6 +1238,11 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
         correction_method=settings.correction_method,
         correction_scope=settings.correction_scope,
         correction_version=CORRECTION_VERSION,
+        source_crop_metadata=tuple(dict(metadata, source_id=source_ids[index])
+                                  for index, metadata in enumerate(source_metadata)
+                                  if metadata.get("crop_mode") == "fixed"
+                                  or metadata.get("rotation_mode") == "explicit"
+                                  or metadata.get("crop_mode") == "pad"),
     )
 
 
@@ -1440,6 +1482,11 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             raise LayoutError("Sparse candidate graph contains invalid or duplicate source indices")
         candidate_pairs = {(row, column) for row, choices in enumerate(sparse_candidates)
                            for column in choices}
+        if any(
+            calculation.crop_indices[row, column] >= len(calculation.crop_options[column])
+            for row, column in candidate_pairs
+        ):
+            raise LayoutError("Sparse crop index is outside fixed or automatic crop options")
         if (any(not np.isfinite(costs[row, column]) or costs[row, column] < 0.0
                   for row, column in candidate_pairs)
               or np.any(np.isfinite(costs) & (costs < 0.0))
@@ -1452,11 +1499,15 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             or len(calculation.cell_bounds) != costs.shape[0]
             or len(calculation.target_cell_mean_linear) != costs.shape[0]
             or len(calculation.crop_options) != costs.shape[1]
-            or any(len(options) != 3 for options in calculation.crop_options)
+            or any(len(options) not in (1, 3) for options in calculation.crop_options)
             or not isinstance(calculation.crop_indices, np.ndarray)
             or calculation.crop_indices.shape != costs.shape
             or calculation.crop_indices.dtype != np.uint8
             or (matching_algorithm != "sparse" and np.any(calculation.crop_indices > 2))
+            or (matching_algorithm != "sparse" and any(
+                calculation.crop_indices[row, column] >= len(calculation.crop_options[column])
+                for row in range(costs.shape[0]) for column in range(costs.shape[1])
+            ))
             or (matching_algorithm == "sparse" and any(
                 calculation.crop_indices[row, column] > 2
                 for row, column in candidate_pairs
@@ -1605,6 +1656,8 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         "algorithm_version": 1,
         "source_reuse_limit": source_reuse_limit,
         "source_ids": sorted(calculation.source_ids),
+        "source_crop_metadata": sorted(calculation.source_crop_metadata,
+                                        key=lambda value: value.get("source_id", "")),
         "repeated_source_counts": repeated_source_counts,
         "image_mode": calculation.image_mode,
         "descriptor_mode": calculation.descriptor_mode,
@@ -1731,6 +1784,8 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             cancel_event=cancel_event, progress_callback=progress_callback,
             source_release=release_sparse_source,
             cost_profile=cost_profile,
+            source_metadata=tuple(getattr(item, "crop_orientation_metadata", lambda: {})()
+                                  for item in ordered),
         )
     target_descriptor_started = time.perf_counter()
     target_cell_descriptors = tuple(
@@ -1762,6 +1817,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
     costs = np.empty((len(bounds), len(ordered)), dtype=np.float64)
     crop_indices = np.empty((len(bounds), len(ordered)), dtype=np.uint8)
     crop_options = []
+    source_crop_metadata = []
     strength = float(settings.blend_strength)
     matching_strength = strength if settings.correction_scope == "matching" else 0.0
     matching_method = (settings.correction_method
@@ -1796,21 +1852,55 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                     f"Cost and assignment working set requires {required_bytes:,} bytes, exceeding the configured "
                     f"limit of {settings.max_cost_matrix_bytes:,} bytes"
                 )
-            prepared = (pad_tile_rgb(rgb, layout.grid.nominal_aspect)
-                        if layout.tile_fit_mode == "pad"
-                        else rotate_tile_for_shape(rgb, layout.grid.nominal_aspect))
+            item_metadata = getattr(item, "crop_orientation_metadata", lambda: {})()
+            if layout.tile_fit_mode == "pad":
+                prepared = pad_tile_rgb(rgb, layout.grid.nominal_aspect)
+                metadata_for_identity = {"crop_mode": "pad", "rotation_mode": "ignored", "effective_rotation_quarter_turns": 0}
+                options = (Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
+                                prepared.shape[1], prepared.shape[0],
+                                layout.grid.nominal_aspect, position)
+                           for position in _CROP_TIE_ORDER)
+                options = tuple(options)
+            else:
+                rotation_mode = item_metadata.get("rotation_mode", "automatic")
+                if rotation_mode not in ("automatic", "explicit"):
+                    raise LayoutError("Invalid rotation_mode metadata")
+                rotation_override = (item_metadata.get("effective_rotation_quarter_turns")
+                                     if rotation_mode == "explicit" else None)
+                quarter_turns = effective_rotation_quarter_turns(
+                    rgb.shape[1], rgb.shape[0], layout.grid.nominal_aspect,
+                    rotation_override,
+                )
+                prepared = rotate_source_for_effective_shape(rgb, quarter_turns)
+                metadata_for_identity = dict(item_metadata)
+                metadata_for_identity["effective_rotation_quarter_turns"] = quarter_turns
+                crop_mode = item_metadata.get("crop_mode", "automatic")
+                if crop_mode not in ("automatic", "fixed"):
+                    raise LayoutError("Invalid crop_mode metadata")
+                if crop_mode == "fixed":
+                    tile_aspect = item_metadata.get("tile_aspect")
+                    if not isinstance(tile_aspect, Real) or isinstance(tile_aspect, bool):
+                        raise LayoutError("Fixed crop is missing a valid tile_aspect")
+                    if abs(float(tile_aspect) - layout.grid.nominal_aspect) > 1e-9:
+                        raise LayoutError("Fixed crop is incompatible with the selected tile aspect")
+                    bounds_fixed = fixed_crop_bounds(
+                        prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect,
+                        item_metadata.get("crop_x"), item_metadata.get("crop_y"),
+                        item_metadata.get("crop_width"), item_metadata.get("crop_height"),
+                    )
+                    options = (Crop(bounds_fixed, prepared.shape[1], prepared.shape[0],
+                                    layout.grid.nominal_aspect, "fixed"),)
+                else:
+                    options = tuple(next(crop for crop in all_crop_positions(
+                        prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect,
+                    ) if crop.position == position) for position in _CROP_TIE_ORDER)
             if cost_profile is not None:
                 cost_profile["source_load_seconds"] += time.perf_counter() - source_load_started
-            options = tuple(
-                (Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
-                      prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect, position)
-                 if layout.tile_fit_mode == "pad"
-                 else next(crop for crop in all_crop_positions(prepared.shape[1], prepared.shape[0],
-                                                                layout.grid.nominal_aspect)
-                           if crop.position == position))
-                for position in _CROP_TIE_ORDER
-            )
             crop_options.append(options)
+            if (metadata_for_identity.get("crop_mode") == "fixed"
+                    or metadata_for_identity.get("rotation_mode") == "explicit"
+                    or metadata_for_identity.get("crop_mode") == "pad"):
+                source_crop_metadata.append(dict(metadata_for_identity, source_id=ids[source_index]))
             for cell_index, cell in enumerate(bounds):
                 if cancelled():
                     raise LayoutError("Cost construction cancelled")
@@ -1832,6 +1922,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                             normalization_key,
                             getattr(metadata, "exif_orientation", None),
                             getattr(metadata, "original_size", None), tuple(int(value) for value in rgb.shape),
+                            json.dumps(metadata_for_identity, sort_keys=True, separators=(",", ":")),
                             crop_index, crop.position,
                             crop.bounds.x0, crop.bounds.y0, crop.bounds.x1, crop.bounds.y1,
                             int(cell.width), int(cell.height),
@@ -1933,6 +2024,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
         correction_method=settings.correction_method,
         correction_scope=settings.correction_scope,
         correction_version=CORRECTION_VERSION,
+        source_crop_metadata=tuple(source_crop_metadata),
     )
 
 
@@ -1991,6 +2083,7 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
         correction_method=calculation.correction_method,
         correction_scope=calculation.correction_scope,
         correction_version=calculation.correction_version,
+        source_crop_metadata=calculation.source_crop_metadata,
     )
 
 

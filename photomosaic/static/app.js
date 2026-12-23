@@ -27,6 +27,11 @@ const state = {
   invalidateTimer: null,
   invalidatePromise: Promise.resolve(),
   noticeTimer: null,
+  cropReview: [],
+  cropReviewIndex: 0,
+  cropSource: null,
+  cropRect: { x: 0, y: 0, width: 1, height: 1 },
+  cropDrag: null,
 };
 
 const byId = (id) => document.getElementById(id);
@@ -378,6 +383,91 @@ function loadVisibleCandidateThumbnails() {
   });
 }
 
+function selectedTileAspect() {
+  const shape = byId("tileShape")?.value || "auto";
+  if (shape === "square") return 1;
+  if (shape === "3:2") return 1.5;
+  if (shape === "2:3") return 2 / 3;
+  return null;
+}
+
+function sourceNeedsCropReview(item) {
+  if (byId("tileFitMode")?.value === "pad") return false;
+  const aspect = selectedTileAspect();
+  if (!aspect || !item?.size || item.size.length !== 2) return false;
+  let sourceAspect = item.size[0] / item.size[1];
+  const rotation = item.crop_orientation?.rotation_mode === "explicit"
+    ? item.crop_orientation.effective_rotation_quarter_turns
+    : (((aspect < 1 && sourceAspect > 1) || (aspect > 1 && sourceAspect < 1)) ? 1 : 0);
+  if (rotation === 1 || rotation === 3) sourceAspect = 1 / sourceAspect;
+  return Math.abs(sourceAspect - aspect) > 0.02;
+}
+
+function centerCropRect(aspect, sourceRatio) {
+  let width = 1;
+  let height = 1;
+  if (sourceRatio > aspect) width = aspect / sourceRatio;
+  else height = sourceRatio / aspect;
+  return { x: (1 - width) / 2, y: (1 - height) / 2, width, height };
+}
+
+function updateCropOverlay() {
+  const rect = state.cropRect;
+  const overlay = byId("cropOverlay");
+  overlay.style.left = `${rect.x * 100}%`;
+  overlay.style.top = `${rect.y * 100}%`;
+  overlay.style.width = `${rect.width * 100}%`;
+  overlay.style.height = `${rect.height * 100}%`;
+}
+
+function updateCropStatus() {
+  const status = byId("cropStatus");
+  const item = state.cropSource;
+  const mode = item?.crop_orientation?.crop_mode || "automatic";
+  status.className = `crop-status ${mode}`;
+  status.textContent = byId("tileFitMode")?.value === "pad"
+    ? "Pad-only state: the source is preserved; fixed crop is ignored"
+    : mode === "fixed" ? "Fixed crop: exactly one subject area will be used" : "Automatic crop: start / center / end candidates remain available";
+}
+
+function openCropSource(item) {
+  if (!item || byId("tileFitMode")?.value === "pad") return;
+  state.cropSource = item;
+  const aspect = selectedTileAspect();
+  const sourceRatio = item.size ? item.size[0] / item.size[1] : 1;
+  const fixed = item.crop_orientation?.crop_mode === "fixed";
+  state.cropRect = fixed
+    ? { x: item.crop_orientation.crop_x, y: item.crop_orientation.crop_y,
+        width: item.crop_orientation.crop_width, height: item.crop_orientation.crop_height }
+    : centerCropRect(aspect || 1, sourceRatio);
+  byId("cropTitle").textContent = `Choose subject area: ${recordName(item)}`;
+  byId("cropImage").src = `/api/thumbnail/${encodeURIComponent(item.id)}?tile_shape=${encodeURIComponent(byId("tileShape").value)}&tile_fit_mode=${encodeURIComponent(byId("tileFitMode").value)}&v=${Date.now()}`;
+  updateCropOverlay();
+  updateCropStatus();
+  if (!byId("cropEditor").open) byId("cropEditor").showModal();
+}
+
+function updateCropReview() {
+  if (byId("tileFitMode")?.value === "pad") {
+    state.cropReview = [];
+    return;
+  }
+  state.cropReview = state.inventory.filter((item) => item.success && item.included && item.id && sourceNeedsCropReview(item));
+  byId("openCropReview").hidden = state.cropReview.length === 0;
+  byId("openCropReview").textContent = `Review ${state.cropReview.length} source crop${state.cropReview.length === 1 ? "" : "s"}`;
+  const list = byId("cropReviewList");
+  list.replaceChildren();
+  state.cropReview.forEach((item) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "button secondary compact";
+    const fixed = item.crop_orientation?.crop_mode === "fixed";
+    button.textContent = `${fixed ? "Fixed" : "Automatic"}: ${recordName(item)}`;
+    button.addEventListener("click", () => openCropSource(item));
+    list.append(button);
+  });
+}
+
 function renderInventory() {
   clearCandidateThumbnails();
   const inventory = byId("inventory");
@@ -429,6 +519,7 @@ function renderInventory() {
     inventory.append(row);
   });
   renderCandidatePicker();
+  updateCropReview();
 }
 
 function renderCandidatePicker() {
@@ -1055,6 +1146,84 @@ async function renderPrint() {
   }
 }
 
+async function applyFixedCrop() {
+  const item = state.cropSource;
+  if (!item) return;
+  const tileAspect = selectedTileAspect();
+  if (!tileAspect) return;
+  try {
+    const result = await post("/api/source/crop", {
+      source_id: item.id,
+      tile_aspect: tileAspect,
+      tile_fit_mode: byId("tileFitMode").value,
+      crop_x: state.cropRect.x,
+      crop_y: state.cropRect.y,
+      crop_width: state.cropRect.width,
+      crop_height: state.cropRect.height,
+    });
+    item.crop_orientation = result.crop_orientation;
+    updateCropStatus();
+    updateCropReview();
+    invalidateLocalState("fixed crop changed");
+    showNotice(`Fixed crop applied to ${recordName(item)}.`, "success");
+  } catch (error) {
+    showNotice(error.message, "error");
+  }
+}
+
+async function setExplicitRotation(quarterTurns) {
+  const item = state.cropSource;
+  if (!item) return;
+  try {
+    const result = await post("/api/source/rotation", {
+      source_id: item.id,
+      quarter_turns: quarterTurns,
+    });
+    item.crop_orientation = result.crop_orientation;
+    const aspect = selectedTileAspect() || 1;
+    const sourceRatio = item.size ? item.size[0] / item.size[1] : 1;
+    const turn = quarterTurns === null
+      ? (((aspect < 1 && sourceRatio > 1) || (aspect > 1 && sourceRatio < 1)) ? 1 : 0)
+      : quarterTurns;
+    const effectiveRatio = (turn === 1 || turn === 3) ? 1 / sourceRatio : sourceRatio;
+    state.cropRect = centerCropRect(aspect, effectiveRatio);
+    updateCropOverlay();
+    updateCropStatus();
+    invalidateLocalState("source rotation changed");
+    byId("cropImage").src = `/api/thumbnail/${encodeURIComponent(item.id)}?tile_shape=${encodeURIComponent(byId("tileShape").value)}&tile_fit_mode=${encodeURIComponent(byId("tileFitMode").value)}&v=${Date.now()}`;
+  } catch (error) {
+    showNotice(error.message, "error");
+  }
+}
+
+async function resetAutomaticCrop() {
+  const item = state.cropSource;
+  if (!item) return;
+  try {
+    const result = await post("/api/source/crop", { source_id: item.id, reset: true });
+    item.crop_orientation = result.crop_orientation;
+    const aspect = selectedTileAspect() || 1;
+    const sourceRatio = item.size ? item.size[0] / item.size[1] : 1;
+    const effectiveRatio = ((aspect < 1 && sourceRatio > 1) || (aspect > 1 && sourceRatio < 1))
+      ? 1 / sourceRatio : sourceRatio;
+    state.cropRect = centerCropRect(aspect, effectiveRatio);
+    updateCropOverlay();
+    updateCropStatus();
+    updateCropReview();
+    invalidateLocalState("crop reset to automatic");
+  } catch (error) {
+    showNotice(error.message, "error");
+  }
+}
+
+function moveCropBy(deltaX, deltaY) {
+  const rect = state.cropRect;
+  rect.x = Math.min(1 - rect.width, Math.max(0, rect.x + deltaX));
+  rect.y = Math.min(1 - rect.height, Math.max(0, rect.y + deltaY));
+  updateCropOverlay();
+  updateCropStatus();
+}
+
 function selectUploadFiles(files) {
   state.selectedFiles = files;
   byId("uploadSelection").textContent = files.length
@@ -1132,6 +1301,51 @@ async function buildSelectedPool() {
 
 function bindEvents() {
   byId("dismissNotice").addEventListener("click", dismissNotice);
+  byId("openCropReview").addEventListener("click", () => {
+    if (state.cropReview.length) openCropSource(state.cropReview[0]);
+  });
+  byId("applyFixedCrop").addEventListener("click", applyFixedCrop);
+  byId("fixedCenterCrop").addEventListener("click", () => {
+    const item = state.cropSource;
+    if (!item) return;
+    const aspect = selectedTileAspect() || 1;
+    const sourceRatio = item.size ? item.size[0] / item.size[1] : 1;
+    const effectiveRatio = ((aspect < 1 && sourceRatio > 1) || (aspect > 1 && sourceRatio < 1))
+      ? 1 / sourceRatio : sourceRatio;
+    state.cropRect = centerCropRect(aspect, effectiveRatio);
+    updateCropOverlay();
+    applyFixedCrop();
+  });
+  byId("resetAutomaticCrop").addEventListener("click", resetAutomaticCrop);
+  byId("rotateSource90").addEventListener("click", () => setExplicitRotation(1));
+  byId("rotateSource180").addEventListener("click", () => setExplicitRotation(2));
+  byId("resetSourceRotation").addEventListener("click", () => setExplicitRotation(null));
+  byId("skipCrop").addEventListener("click", () => byId("cropEditor").close());
+  byId("cropViewport").addEventListener("keydown", (event) => {
+    const step = event.shiftKey ? 0.05 : 0.01;
+    const movement = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
+    if (!movement[event.key]) return;
+    event.preventDefault();
+    moveCropBy(...movement[event.key]);
+  });
+  byId("cropViewport").addEventListener("pointerdown", (event) => {
+    if (!state.cropSource) return;
+    const rect = byId("cropViewport").getBoundingRect?.() || byId("cropViewport").getBoundingClientRect();
+    state.cropDrag = { x: event.clientX, y: event.clientY, rect, crop: { ...state.cropRect } };
+    byId("cropViewport").setPointerCapture(event.pointerId);
+  });
+  byId("cropViewport").addEventListener("pointermove", (event) => {
+    if (!state.cropDrag) return;
+    const drag = state.cropDrag;
+    const rect = drag.rect;
+    moveCropBy((event.clientX - drag.x) / rect.width, (event.clientY - drag.y) / rect.height);
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+  });
+  byId("cropViewport").addEventListener("pointerup", (event) => {
+    state.cropDrag = null;
+    if (byId("cropViewport").hasPointerCapture(event.pointerId)) byId("cropViewport").releasePointerCapture(event.pointerId);
+  });
   byId("candidateSearch").addEventListener("input", renderCandidatePicker);
   byId("candidateList").addEventListener("scroll", loadVisibleCandidateThumbnails, { passive: true });
   byId("browsePhotos").addEventListener("click", async () => {
@@ -1244,6 +1458,15 @@ function bindEvents() {
     updateDimensionReadout();
   });
   byId("paperUnit").addEventListener("change", () => { invalidateLocalState("paper units changed"); updateDimensionReadout(); });
+  const resetCropSettings = async () => {
+    const fixedItems = state.inventory.filter((item) => item.crop_orientation?.crop_mode === "fixed");
+    await Promise.allSettled(fixedItems.map((item) => post("/api/source/crop", { source_id: item.id, reset: true })));
+    fixedItems.forEach((item) => { item.crop_orientation = { ...(item.crop_orientation || {}), crop_mode: "automatic", tile_aspect: null, crop_x: null, crop_y: null, crop_width: null, crop_height: null }; });
+    invalidateLocalState("tile shape or fit changed");
+    updateCropReview();
+  };
+  byId("tileShape").addEventListener("change", resetCropSettings);
+  byId("tileFitMode").addEventListener("change", resetCropSettings);
   ["paperWidth", "paperHeight", "fitMode", "tileFitMode", "dpi", "tileShape", "cellLimit", "blend", "matchingAlgorithm", "sourceReuseLimit", "imageMode", "descriptorMode", "correctionMethod", "correctionScope"].forEach((id) => {
     byId(id).addEventListener("input", () => {
       if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;

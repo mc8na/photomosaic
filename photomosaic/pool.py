@@ -93,6 +93,15 @@ class PoolItem:
     snapshot: SourceSnapshot | None = None
     normalization: NormalizationSettings | None = None
     full_resolution_released: bool = False
+    exif_orientation_applied: bool = False
+    effective_rotation_quarter_turns: int = 0
+    rotation_mode: str = "automatic"
+    tile_aspect: float | None = None
+    crop_mode: str = "automatic"
+    crop_x: float | None = None
+    crop_y: float | None = None
+    crop_width: float | None = None
+    crop_height: float | None = None
 
     @property
     def path(self) -> str:
@@ -158,6 +167,47 @@ class PoolItem:
         self.record.rgb_srgb = None
         self.full_resolution_released = True
         return True
+
+    def crop_orientation_metadata(self) -> dict:
+        policy = self.record.policy
+        exif_applied = bool(self.exif_orientation_applied
+                            or (policy is not None and bool(getattr(policy, "orientation_applied", False))))
+        return {
+            "exif_orientation_applied": exif_applied,
+            "effective_rotation_quarter_turns": int(self.effective_rotation_quarter_turns),
+            "rotation_mode": self.rotation_mode,
+            "tile_aspect": self.tile_aspect,
+            "crop_mode": self.crop_mode,
+            "crop_x": self.crop_x,
+            "crop_y": self.crop_y,
+            "crop_width": self.crop_width,
+            "crop_height": self.crop_height,
+        }
+
+    def set_fixed_crop(self, tile_aspect: float, crop_x: float, crop_y: float,
+                       crop_width: float, crop_height: float) -> None:
+        self.tile_aspect = float(tile_aspect)
+        self.crop_mode = "fixed"
+        self.crop_x = float(crop_x)
+        self.crop_y = float(crop_y)
+        self.crop_width = float(crop_width)
+        self.crop_height = float(crop_height)
+
+    def reset_crop(self) -> None:
+        self.crop_mode = "automatic"
+        self.tile_aspect = None
+        self.crop_x = None
+        self.crop_y = None
+        self.crop_width = None
+        self.crop_height = None
+
+    def set_rotation_override(self, quarter_turns: int) -> None:
+        self.rotation_mode = "explicit"
+        self.effective_rotation_quarter_turns = int(quarter_turns)
+
+    def reset_rotation(self) -> None:
+        self.rotation_mode = "automatic"
+        self.effective_rotation_quarter_turns = 0
 
     def verify(self) -> None:
         if not self.record.success:
@@ -672,7 +722,8 @@ class ImagePool:
                 except OSError:
                     snapshot = None
             item = PoolItem(record=record, content_hash=digest, snapshot=snapshot,
-                            normalization=self.settings)
+                            normalization=self.settings,
+                            exif_orientation_applied=bool(record.policy and record.policy.orientation_applied))
             if digest:
                 group = self.duplicate_groups.get(digest)
                 item.duplicate = group is not None
