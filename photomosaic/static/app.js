@@ -32,6 +32,8 @@ const state = {
   cropSource: null,
   cropRect: { x: 0, y: 0, width: 1, height: 1 },
   cropDrag: null,
+  matchingPresetActive: false,
+  matchingPresetBackup: null,
 };
 
 const byId = (id) => document.getElementById(id);
@@ -646,6 +648,35 @@ function updateCorrectionControls() {
   method.disabled = grayscale;
 }
 
+function updateMatchingPresetControls() {
+  const fast = byId("matchingAlgorithm").value === "fast_sparse";
+  const fixedControls = {
+    sourceReuseLimit: "unlimited",
+    sparseCandidateCount: "30",
+    sparseFallback: "none",
+    descriptorMode: "4x4",
+    blend: "0",
+  };
+  if (fast && !state.matchingPresetActive) {
+    state.matchingPresetBackup = Object.fromEntries(
+      Object.keys(fixedControls).map((id) => [id, byId(id).value]),
+    );
+  } else if (!fast && state.matchingPresetActive && state.matchingPresetBackup) {
+    Object.entries(state.matchingPresetBackup).forEach(([id, value]) => {
+      byId(id).value = value;
+    });
+    state.matchingPresetBackup = null;
+  }
+  Object.entries(fixedControls).forEach(([id, value]) => {
+    const control = byId(id);
+    if (fast) control.value = value;
+    control.disabled = fast;
+  });
+  state.matchingPresetActive = fast;
+  byId("blendValue").textContent = Number(byId("blend").value) === 0
+    ? "Off" : `${byId("blend").value}%`;
+}
+
 function paperSettings() {
   const preset = byId("paperPreset").value;
   let width;
@@ -739,7 +770,7 @@ function renderComparison(result) {
     const exact = document.createElement("p");
     exact.className = "result-extra";
     const solver = candidate.solver_metadata;
-    const solverText = solver ? `; ${matchingDescription(solver)}, ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}, ${solver.descriptor_mode}, ${solver.correction_method}, ${solver.correction_scope}, reuse ${solver.reuse_limit}` : "";
+    const solverText = solver ? `; ${matchingDescription(solver)}, ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}, ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}, ${solver.correction_method}, ${solver.correction_scope}, reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `, ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : ""}; ${optimalityDescription(solver)}` : "";
     exact.textContent = `Mean assignment error: ${Number(candidate.mean_assignment_error).toFixed(3)}. Tile pool: ${candidate.eligible_source_ids.length} eligible sources${solverText}. Nominal ${candidate.layout.tile_shape}; actual cell aspect ${candidate.layout.actual_cell_aspect.toFixed(3)}; deviation ${(candidate.layout.relative_aspect_error * 100).toFixed(2)}%. Target area retained ${(candidate.layout.target_retained_fraction * 100).toFixed(1)}%.`;
     card.append(title, dimension, metrics, exact);
     grid.append(card);
@@ -805,7 +836,7 @@ async function pollJob(jobId, kind, generation) {
     byId(titleId).textContent = kind === "render" && total ? "Rendering print PNG" : kind === "compare" ? "Comparing selected targets" : job.stage?.startsWith("copying Photos") ? "Copying Photos originals" : "Analyzing photographs";
     if (statusTerminal.has(job.status)) {
       byId(blockId).hidden = true;
-      if (job.status === "failed") throw new Error(job.error?.message || "The job failed");
+      if (job.status === "failed") throw new Error(`${job.error?.code ? `${job.error.code}: ` : ""}${job.error?.message || "The job failed"}`);
       if (job.status === "cancelled") throw new Error(job.error?.message || "The job was cancelled");
       return job;
     }
@@ -894,18 +925,20 @@ async function uploadSelectedFiles(files) {
 }
 
 function effectiveComparisonSettings(paper) {
+  const fast = byId("matchingAlgorithm").value === "fast_sparse";
   return {
     ...paper,
     tile_shape: byId("tileShape").value,
-    correction_strength: Number(byId("blend").value) / 100,
-    blend: Number(byId("blend").value) / 100,
+    correction_strength: fast ? 0 : Number(byId("blend").value) / 100,
+    blend: fast ? 0 : Number(byId("blend").value) / 100,
     cell_limit: byId("cellLimit").value ? Number(byId("cellLimit").value) : null,
-    matching_algorithm: byId("matchingAlgorithm").value,
-    source_reuse_limit: byId("sourceReuseLimit").value,
+    matching_algorithm: fast ? "sparse" : byId("matchingAlgorithm").value,
+    matching_preset: fast ? "fast_sparse" : null,
+    source_reuse_limit: fast ? "unlimited" : byId("sourceReuseLimit").value,
     swap_iteration_limit: 100,
-    sparse_candidate_count: byId("sparseCandidateCount")?.value ? Number(byId("sparseCandidateCount").value) : 20,
-    sparse_fallback: byId("sparseFallback")?.value || "greedy_swaps",
-    descriptor_mode: byId("descriptorMode").value,
+    sparse_candidate_count: fast ? 30 : (byId("sparseCandidateCount")?.value ? Number(byId("sparseCandidateCount").value) : 20),
+    sparse_fallback: fast ? "none" : (byId("sparseFallback")?.value || "greedy_swaps"),
+    descriptor_mode: fast ? "4x4" : byId("descriptorMode").value,
     image_mode: byId("imageMode").value,
     correction_method: byId("correctionMethod").value,
     correction_scope: byId("correctionScope").value,
@@ -913,6 +946,7 @@ function effectiveComparisonSettings(paper) {
 }
 
 function matchingDescription(solver) {
+  if (solver.matching_preset === "fast_sparse") return "Fast preview (Sparse)";
   const labels = {
     exact: "Exact",
     greedy: "Greedy approximate",
@@ -923,6 +957,23 @@ function matchingDescription(solver) {
   return solver.algorithm === "sparse" && solver.fallback_used
     ? `${label} (fallback: ${labels[solver.fallback_used] || solver.fallback_used})`
     : label;
+}
+
+function sparseMatchingDetails(solver) {
+  const expansion = (solver.attempted_k || []).join(" -> ");
+  const expansionBudget = solver.sparse_expansion_budget_applies
+    ? `${solver.expansion_time_limit_seconds}s feasibility/K checks`
+    : `${solver.expansion_time_limit_seconds}s expansion budget not applied with unlimited reuse`;
+  const solverBudget = solver.sparse_solver_budget_applies
+    ? `${solver.solver_time_limit_seconds}s stable solve/fallback checks`
+    : `${solver.solver_time_limit_seconds}s solver budget not applied with unlimited reuse`;
+  return `K ${solver.candidate_count} (${expansion}), max ${solver.max_k}; ${solver.edge_count}/${solver.edge_budget} retained edges; ${expansionBudget}; ${solverBudget}; checked, not hard timeouts`;
+}
+
+function optimalityDescription(solver) {
+  if (solver.optimality_scope === "retained_sparse_graph") return "approximate over retained graph";
+  if (solver.optimality_scope === "global_exact_assignment") return "global Exact optimum";
+  return "heuristic assignment";
 }
 
 function assignmentUsageText(usage) {
@@ -992,7 +1043,7 @@ function renderPreviewDetails(preview) {
   const layout = preview.layout;
   const targetCrop = layout.target_crop;
   const solver = preview.solver_metadata;
-  const solverText = solver ? ` Matching ${matchingDescription(solver)}; ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}; ${solver.descriptor_mode}; ${solver.correction_method}; ${solver.correction_scope}; reuse ${solver.reuse_limit}.` : "";
+  const solverText = solver ? ` Matching ${matchingDescription(solver)}; ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}; ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}; ${solver.correction_method}; ${solver.correction_scope}; reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `; ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : ""}; ${optimalityDescription(solver)}.` : "";
   details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${(dims.physical_height_inches).toFixed(2)} in after rounding. Selected grid ${layout.columns} x ${layout.rows}; ${assignmentUsageText(preview)}. ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation); tile fit ${layout.tile_fit_mode === "pad" ? "rotate and pad" : "rotate and crop"}. Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Correction strength ${(preview.blend_strength * 100).toFixed(0)}%.${solverText}`;
   const warnings = byId("previewWarnings");
   warnings.replaceChildren();
@@ -1471,15 +1522,18 @@ function bindEvents() {
     byId(id).addEventListener("input", () => {
       if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
       if (id === "imageMode") updateCorrectionControls();
+      if (id === "matchingAlgorithm") updateMatchingPresetControls();
       invalidateLocalState("mosaic settings changed");
       updateDimensionReadout();
     });
     byId(id).addEventListener("change", () => {
       if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
       if (id === "imageMode") updateCorrectionControls();
+      if (id === "matchingAlgorithm") updateMatchingPresetControls();
       updateDimensionReadout();
     });
   });
+  updateMatchingPresetControls();
   updateCorrectionControls();
   byId("endSession").addEventListener("click", async () => {
     if (!state.session) {

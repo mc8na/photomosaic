@@ -12,6 +12,7 @@ from PIL import Image
 
 from photomosaic import assignment as assignment_module
 from photomosaic import cli
+from photomosaic import ranking as ranking_module
 from photomosaic import server as server_module
 from photomosaic.layout import LayoutError
 from photomosaic.server import create_server
@@ -181,6 +182,167 @@ class T9WorkflowTests(unittest.TestCase):
         self.assertEqual(preview["blend_strength"], 0.0)
         self.assertEqual(preview["layout"]["width"], expected["layout"]["width"])
         self.assertEqual(preview["dimensions"]["dpi"], 300)
+
+    def test_fast_preset_handoff_preserves_assignment_geometry_and_settings(self):
+        target = self.candidate_ids[0]
+        job_id, result = self.compare(
+            [target], matching_preset="fast_sparse", matching_algorithm="sparse",
+            source_reuse_limit="unlimited", sparse_candidate_count=30,
+            sparse_fallback="none", descriptor_mode="4x4", correction_strength=0.0,
+        )
+        candidate = next(row for row in result["results"] if row["target_id"] == target)
+        frozen = candidate["frozen_handoff"]
+        settings = result["effective_settings"]
+        solver = candidate["solver_metadata"]
+
+        self.assertEqual(settings["matching_preset"], "fast_sparse")
+        self.assertEqual(settings["matching_algorithm"], "sparse")
+        self.assertEqual(settings["sparse_candidate_count"], 30)
+        self.assertEqual(settings["descriptor_mode"], "4x4")
+        self.assertEqual(settings["correction_strength"], 0.0)
+        self.assertEqual(settings["source_reuse_limit"], "unlimited")
+        self.assertEqual(settings["sparse_fallback"], "none")
+        self.assertEqual(solver["algorithm_identity"], "sparse-retained-graph")
+        self.assertEqual(solver["optimality_scope"], "retained_sparse_graph")
+        self.assertEqual(solver["status"], "complete")
+        self.assertEqual(solver["exact_fallback_used"], False)
+        self.assertEqual(solver["expansion_time_limit_seconds"], 30.0)
+        self.assertEqual(solver["solver_time_limit_seconds"], 30.0)
+        self.assertFalse(solver["sparse_expansion_budget_applies"])
+        self.assertFalse(solver["sparse_solver_budget_applies"])
+        self.assertIn("not preempted", solver["sparse_budget_enforcement"])
+        self.assertIn("before detailed costs", solver["sparse_expansion_budget_scope"])
+        self.assertIn("detailed retained-edge costs", solver["sparse_budget_excludes"])
+        self.assertEqual(solver["edge_count"], len(frozen["cells"]) * len(self.pool_ids))
+        self.assertEqual(candidate["distinct_sources_used"],
+                         len(set(candidate["assigned_source_ids"])))
+        self.assertEqual(candidate["repeated_source_counts"], [
+            [source_id, count] for source_id, count in sorted(
+                (source_id, candidate["assigned_source_ids"].count(source_id))
+                for source_id in set(candidate["assigned_source_ids"])
+                if candidate["assigned_source_ids"].count(source_id) > 1
+            )
+        ])
+
+        stale_status, stale = self.request("POST", "/api/preview", {
+            "comparison_job_id": job_id, "target_id": target, "dpi": 300,
+            "matching_preset": None,
+        })
+        self.assertEqual(stale_status, 400)
+        self.assertIn("settings differ", stale["error"])
+
+        status, preview = self.create_preview(job_id, target)
+        self.assertEqual(status, 200)
+        self.assertEqual(preview["assignment_id"], frozen["assignment_id"])
+        self.assertEqual(preview["frozen_handoff"], frozen)
+        self.assertEqual(preview["settings"], settings)
+        self.assertEqual(preview["solver_metadata"], solver)
+        self.assertEqual(
+            [(cell["source_id"], cell["crop"]) for cell in preview["cells"]],
+            [(cell["source_id"], cell["crop"]) for cell in frozen["cells"]],
+        )
+        self.assertEqual(preview["layout"]["target_crop"], frozen["target_crop"])
+        self.assertEqual(preview["layout"]["columns"], frozen["grid"]["columns"])
+        self.assertEqual(preview["layout"]["rows"], frozen["grid"]["rows"])
+        self.assertEqual(preview["source_crop_metadata"], frozen["source_crop_metadata"])
+
+        destination = str(Path(self.storage.name) / "fast-preset.png")
+        status, render = self.request("POST", "/api/render", {
+            "preview_id": preview["preview_id"], "destination": destination,
+            "dpi": 300, "replace": False,
+            "approved_preview_id": preview["preview_id"],
+            "approve_warnings": True, "approve_grid_mismatch": True,
+        })
+        self.assertEqual(status, 202)
+        self.assertEqual(render["frozen_handoff"], frozen)
+        rendered = self.wait_status(render["job_id"])
+        self.assertEqual(rendered["status"], "complete", rendered)
+        self.assertEqual(rendered["result"]["frozen_handoff"], frozen)
+
+    def test_fast_preset_rejects_conflicting_explicit_values(self):
+        status, response = self.request("POST", "/api/compare", {
+            "candidate_ids": [self.candidate_ids[0]], "width": 12, "height": 12,
+            "matching_preset": "fast_sparse", "matching_algorithm": "sparse",
+            "sparse_candidate_count": 20,
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("conflicts with the fast_sparse preset", response["error"])
+
+    def test_source_mutation_after_preview_is_rejected_before_render(self):
+        target = self.candidate_ids[0]
+        job_id, _ = self.compare([target])
+        status, preview = self.create_preview(job_id, target)
+        self.assertEqual(status, 200)
+        self.paths[0].write_bytes(b"changed after preview")
+        status, response = self.request("POST", "/api/render", {
+            "preview_id": preview["preview_id"],
+            "destination": str(Path(self.storage.name) / "mutated.png"),
+            "dpi": 300, "replace": False,
+            "approved_preview_id": preview["preview_id"],
+            "approve_warnings": True, "approve_grid_mismatch": True,
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("source verification failed", response["error"].lower())
+
+    def test_preview_and_render_job_creation_do_not_rebuild_matching_data(self):
+        target = self.candidate_ids[0]
+        job_id, result = self.compare([target])
+        expected = next(row["frozen_handoff"] for row in result["results"]
+                        if row["target_id"] == target)
+        with patch.object(ranking_module, "rank_targets", side_effect=AssertionError("ranking rerun")), \
+                patch.object(assignment_module, "calculate_costs", side_effect=AssertionError("costs rebuilt")), \
+                patch.object(assignment_module, "calculate_costs_from_items", side_effect=AssertionError("costs rebuilt")), \
+                patch.object(assignment_module, "_actual_crop_descriptor", side_effect=AssertionError("descriptor rebuilt")), \
+                patch.object(assignment_module, "_descriptors_for_bounds", side_effect=AssertionError("descriptor rebuilt")), \
+                patch.object(server_module, "build_preview_data_from_items", side_effect=AssertionError("assignment rebuilt")):
+            status, preview = self.create_preview(job_id, target)
+            self.assertEqual(status, 200)
+            status, render = self.request("POST", "/api/render", {
+                "preview_id": preview["preview_id"],
+                "destination": str(Path(self.storage.name) / "frozen-job.png"),
+                "dpi": 300, "replace": False,
+                "approved_preview_id": preview["preview_id"],
+                "approve_warnings": True, "approve_grid_mismatch": True,
+            })
+            self.assertEqual(status, 202)
+            self.assertEqual(preview["frozen_handoff"], expected)
+            self.assertEqual(render["frozen_handoff"], expected)
+        rendered = self.wait_status(render["job_id"])
+        self.assertEqual(rendered["status"], "complete", rendered)
+        self.assertEqual(rendered["result"]["frozen_handoff"], expected)
+
+    def test_sparse_budget_failures_are_explicit_and_never_use_exact_fallback(self):
+        payload = {
+            "candidate_ids": [self.candidate_ids[0]], "width": 12, "height": 12,
+            "tile_shape": "square", "cell_limit": 1,
+            "matching_algorithm": "sparse", "source_reuse_limit": "one",
+            "sparse_candidate_count": 1, "sparse_fallback": "none",
+        }
+        failures = (
+            ("expansion", "_expanded_sparse_candidates",
+             "Sparse expansion time budget exhausted before feasibility",
+             "sparse_expansion_budget_exhausted"),
+              ("K expansion", "_expanded_sparse_candidates",
+               "Sparse K expansion budget exhausted before feasibility",
+               "sparse_k_budget_exhausted"),
+              ("edge cap", "_expanded_sparse_candidates",
+               "Sparse retained-edge budget exhausted before feasibility",
+               "sparse_edge_budget_exhausted"),
+            ("solver", "_stable_sparse_assignment",
+             "Sparse solver time budget exhausted", "sparse_solver_budget_exhausted"),
+        )
+        for _, function_name, message, expected_code in failures:
+            with self.subTest(stage=function_name), patch.object(
+                    assignment_module, function_name, side_effect=LayoutError(message)):
+                status, started = self.request("POST", "/api/compare", payload)
+                self.assertEqual(status, 202)
+                state = self.wait_status(started["job_id"])
+                self.assertEqual(state["status"], "failed")
+                self.assertEqual(state["error"]["status"], "failed")
+                self.assertEqual(state["error"]["code"], expected_code)
+                self.assertEqual(state["error"]["algorithm"], "sparse")
+                self.assertFalse(state["error"]["exact_fallback_used"])
+                self.assertEqual(state["error"]["fallback_policy"], "none")
 
     def test_blending_and_settings_change_invalidate_old_preview(self):
         first_job, first = self.compare(self.candidate_ids[:2], blend=0.0)

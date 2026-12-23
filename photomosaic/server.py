@@ -88,10 +88,22 @@ def _require_strength(payload: dict) -> float:
     return value
 
 
-def _solver_metadata(assignment, swap_limit: int | None = None) -> dict:
+def _solver_metadata(assignment, swap_limit: int | None = None,
+                     matching_preset: str | None = None) -> dict:
     return {
         "algorithm": assignment.matching_algorithm,
+        "algorithm_identity": (
+            "sparse-retained-graph" if assignment.matching_algorithm == "sparse"
+            else assignment.matching_algorithm
+        ),
         "algorithm_version": assignment.algorithm_version,
+        "status": "complete",
+        "optimality_scope": (
+            "retained_sparse_graph" if assignment.matching_algorithm == "sparse"
+            else "global_exact_assignment" if assignment.matching_algorithm == "exact"
+            else "heuristic_assignment"
+        ),
+        "matching_preset": matching_preset,
         "cost_version": assignment.cost_version,
         "descriptor_version": assignment.descriptor_version,
         "fallback_used": assignment.sparse_fallback_used,
@@ -113,7 +125,22 @@ def _solver_metadata(assignment, swap_limit: int | None = None) -> dict:
         "correction_version": assignment.correction_version,
         "blend_strength": assignment.blend_strength,
         "reuse_limit": assignment.source_reuse_limit,
+        "assigned_cells": len(assignment.cell_assignments),
+        "distinct_sources_used": len({cell.source_id for cell in assignment.cell_assignments}),
         "repeated_source_counts": list(assignment.repeated_source_counts),
+        "exact_fallback_used": False,
+        "sparse_expansion_budget_applies": (
+            assignment.matching_algorithm == "sparse"
+            and assignment.source_reuse_limit != "unlimited"
+        ),
+        "sparse_solver_budget_applies": (
+            assignment.matching_algorithm == "sparse"
+            and assignment.source_reuse_limit != "unlimited"
+        ),
+        "sparse_expansion_budget_scope": "feasibility checks and K growth after coarse ranking, before detailed costs",
+        "sparse_solver_budget_scope": "stable assignment and configured greedy-swap fallback after detailed costs",
+        "sparse_budget_enforcement": "checked deadlines; blocking SciPy calls are not preempted",
+        "sparse_budget_excludes": ["coarse descriptor ranking", "detailed retained-edge costs"],
     }
 IDLE_CHECK_INTERVAL_SECONDS = 15
 STATIC_FILES = {"/": "index.html", "/app.css": "app.css", "/app.js": "app.js"}
@@ -911,6 +938,9 @@ class LocalAppBackend:
             if cell_limit is not None:
                 if isinstance(cell_limit, bool) or not isinstance(cell_limit, int):
                     raise BackendError("cell_limit must be an integer or null")
+            matching_preset = payload.get("matching_preset")
+            if matching_preset not in (None, "fast_sparse"):
+                raise BackendError("matching_preset must be 'fast_sparse' or null")
             matching_algorithm = _require_choice(payload, "matching_algorithm", ("exact", "greedy", "greedy_swaps", "sparse"), "exact")
             source_reuse_limit = _require_choice(payload, "source_reuse_limit", ("one", "two", "three", "unlimited"), "one")
             swap_iteration_limit = _require_integer(payload, "swap_iteration_limit", 100, 0)
@@ -920,6 +950,34 @@ class LocalAppBackend:
             image_mode = _require_choice(payload, "image_mode", ("full_color", "grayscale"), "full_color")
             correction_method = _require_choice(payload, "correction_method", ("linear_blend", "lab_mean_shift"), "linear_blend")
             correction_scope = _require_choice(payload, "correction_scope", ("matching", "render_only"), "matching")
+            if matching_preset == "fast_sparse":
+                preset_values = {
+                    "matching_algorithm": "sparse",
+                    "source_reuse_limit": "unlimited",
+                    "sparse_candidate_count": 30,
+                    "sparse_fallback": "none",
+                    "descriptor_mode": "4x4",
+                    "correction_strength": 0.0,
+                }
+                supplied_strength = _require_strength(payload)
+                actual_values = {
+                    "matching_algorithm": matching_algorithm,
+                    "source_reuse_limit": source_reuse_limit,
+                    "sparse_candidate_count": sparse_candidate_count,
+                    "sparse_fallback": sparse_fallback,
+                    "descriptor_mode": descriptor_mode,
+                    "correction_strength": supplied_strength,
+                }
+                for key, expected in preset_values.items():
+                    supplied = (key in payload or key == "correction_strength" and "blend" in payload)
+                    if supplied and actual_values[key] != expected:
+                        raise BackendError(f"{key} conflicts with the fast_sparse preset")
+                matching_algorithm = preset_values["matching_algorithm"]
+                source_reuse_limit = preset_values["source_reuse_limit"]
+                sparse_candidate_count = preset_values["sparse_candidate_count"]
+                sparse_fallback = preset_values["sparse_fallback"]
+                descriptor_mode = preset_values["descriptor_mode"]
+                blend = preset_values["correction_strength"]
             if image_mode == "grayscale" and correction_method == "lab_mean_shift":
                 raise BackendError("lab_mean_shift correction is unsupported with grayscale image_mode")
             layout_settings = LayoutSettings(fit_mode=fit_mode, tile_shape=tile_shape,
@@ -991,6 +1049,7 @@ class LocalAppBackend:
                             "fit_mode": fit_mode, "tile_fit_mode": tile_fit_mode, "dpi": dpi,
                             "paper": paper_settings,
                             "matching_algorithm": matching_algorithm,
+                            "matching_preset": matching_preset,
                             "source_reuse_limit": source_reuse_limit,
                             "swap_iteration_limit": swap_iteration_limit,
                             "sparse_candidate_count": sparse_candidate_count,
@@ -1084,9 +1143,14 @@ class LocalAppBackend:
                     **usage,
                     "eligible_source_ids": [source_item_id(item) for item in sources],
                     "solver_metadata": _solver_metadata(
-                        assignment, job["settings"]["swap_iteration_limit"]
+                        assignment, job["settings"]["swap_iteration_limit"],
+                        job["settings"].get("matching_preset"),
                     ),
                 })
+                results[-1]["frozen_handoff"] = self._frozen_handoff(
+                    job["previews"][target.source_id], job["settings"],
+                    results[-1]["solver_metadata"],
+                )
                 job["completed"] = len(results)
                 session.pool.release_full_resolution()
             results.sort(key=lambda value: (value["mean_assignment_error"], value["target_id"]))
@@ -1122,7 +1186,27 @@ class LocalAppBackend:
                 job["status"] = "cancelled"
                 job["stage"] = "cancelled"
             else:
-                job["error"] = {"type": type(exc).__name__, "message": str(exc)}
+                message = str(exc)
+                lowered = message.lower()
+                failure_code = (
+                    "sparse_expansion_budget_exhausted"
+                    if "sparse expansion" in lowered and "budget exhausted" in lowered
+                    else "sparse_k_budget_exhausted"
+                    if "sparse k expansion budget exhausted" in lowered
+                    else "sparse_edge_budget_exhausted"
+                    if "sparse retained-edge budget exhausted" in lowered
+                    else "sparse_solver_budget_exhausted"
+                    if "sparse solver" in lowered and "budget exhausted" in lowered
+                    else "sparse_matching_failed"
+                    if job["settings"].get("matching_algorithm") == "sparse"
+                    else "comparison_failed"
+                )
+                job["error"] = {"type": type(exc).__name__, "code": failure_code,
+                                 "status": "failed", "message": message,
+                                 "algorithm": job["settings"].get("matching_algorithm"),
+                                 "fallback_policy": job["settings"].get("sparse_fallback"),
+                                 "fallback_used": None,
+                                 "exact_fallback_used": False}
                 job["status"] = "failed"
                 job["stage"] = "failed"
         finally:
@@ -1327,6 +1411,31 @@ class LocalAppBackend:
             "output_warning_requires_resource_review": layout.output_warning_requires_resource_review,
         }
 
+    @classmethod
+    def _frozen_handoff(cls, preview, settings: dict, solver_metadata: dict) -> dict:
+        layout = preview.layout
+        return {
+            "assignment_id": preview.assignment.assignment_id,
+            "target_id": preview.target_id,
+            "source_ids": list(preview.source_ids),
+            "target_crop": asdict(layout.target_crop),
+            "grid": {"columns": layout.grid.columns, "rows": layout.grid.rows,
+                     "width": layout.output_width, "height": layout.output_height},
+            "cells": [{
+                "cell_index": cell.cell_index,
+                "row": cell.row,
+                "column": cell.column,
+                "source_id": cell.source_id,
+                "crop": asdict(cell.crop),
+                "target_cell_bounds": asdict(cell.target_cell_bounds),
+            } for cell in preview.cell_assignments],
+            "source_crop_metadata": list(preview.source_crop_metadata),
+            "fit_settings": {"fit_mode": layout.fit_mode,
+                             "tile_fit_mode": layout.tile_fit_mode},
+            "matching_settings": dict(settings),
+            "solver_metadata": dict(solver_metadata),
+        }
+
     def create_preview(self, session: Session, payload: dict) -> dict:
         job_id = payload.get("comparison_job_id")
         job = session.jobs.get(job_id)
@@ -1342,6 +1451,7 @@ class LocalAppBackend:
         frozen = job["settings"]
         flat_keys = ("width", "height", "fit_mode", "tile_shape", "tile_fit_mode",
                      "blend", "correction_strength", "cell_limit", "matching_algorithm",
+                     "matching_preset",
                      "source_reuse_limit", "swap_iteration_limit", "sparse_candidate_count",
                      "sparse_fallback", "descriptor_mode", "image_mode",
                      "correction_method", "correction_scope")
@@ -1380,8 +1490,14 @@ class LocalAppBackend:
         rendered = render_print(_small_preview(preview), job["pool_inventory"], preview_path,
                                 dpi=dpi, replace=False)
         preview_id = "preview-" + secrets.token_hex(12)
+        solver_metadata = _solver_metadata(
+            preview.assignment, frozen["swap_iteration_limit"],
+            frozen.get("matching_preset"),
+        )
+        frozen_handoff = self._frozen_handoff(preview, frozen, solver_metadata)
         session.results[preview_id] = {"kind": "preview", "path": preview_path,
                                        "preview": preview, "assignment_id": preview.assignment.assignment_id,
+                                       "frozen_handoff": frozen_handoff,
                                        "comparison_job_id": job_id,
                                        "pool_generation": job["pool_generation"],
                                        "comparison_generation": job["comparison_generation"],
@@ -1411,10 +1527,9 @@ class LocalAppBackend:
             "blend_strength": preview.blend_strength,
             "correction_strength": preview.blend_strength,
             "settings": dict(frozen),
+            "frozen_handoff": frozen_handoff,
             "source_crop_metadata": list(preview.source_crop_metadata),
-            "solver_metadata": _solver_metadata(
-                preview.assignment, frozen["swap_iteration_limit"]
-            ),
+            "solver_metadata": solver_metadata,
             "resources": asdict(estimate_render_resources(preview,
                                                           RenderSettings(dpi=dpi))),
         }
@@ -1470,7 +1585,8 @@ class LocalAppBackend:
         job = {"id": job_id, "status": "running", "completed": 0, "total": 1,
              "stage": "starting", "cancellation": cancellation,
              "result": None, "error": None,
-               "preview_record": preview_record, "destination": dest}
+                             "preview_record": preview_record, "destination": dest,
+                             "frozen_handoff": preview_record["frozen_handoff"]}
         session.jobs[job_id] = job
         thread = threading.Thread(target=self._run_render_process,
                                   args=(session, job, render_dpi), daemon=True)
@@ -1480,7 +1596,8 @@ class LocalAppBackend:
             self.job_slots.release()
             raise BackendError(f"Could not start render worker: {exc}")
         job["thread"] = thread
-        return {"job_id": job_id, "status": "running", "destination": str(dest)}
+        return {"job_id": job_id, "status": "running", "destination": str(dest),
+            "frozen_handoff": preview_record["frozen_handoff"]}
 
     def _run_render_process(self, session, job, dpi: int) -> None:
         queue = multiprocessing.get_context("spawn").Queue()
@@ -1524,6 +1641,7 @@ class LocalAppBackend:
                 elif worker_result["ok"]:
                     job["result"] = dict(worker_result["result"])
                     job["result"]["profile"] = worker_result.get("profile", {})
+                    job["result"]["frozen_handoff"] = job["frozen_handoff"]
                     job["status"] = "complete"
                     job["stage"] = "complete"
                     job["completed"] = job["total"]

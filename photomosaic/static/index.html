@@ -158,11 +158,11 @@
             </div>
             <div class="setting">
               <label for="matchingAlgorithm">Matching</label>
-              <select id="matchingAlgorithm"><option value="exact" selected>Exact</option><option value="greedy_swaps">Fast Approximate</option><option value="greedy">Greedy Approximate</option><option value="sparse">Sparse Approximate</option></select>
+              <select id="matchingAlgorithm"><option value="exact" selected>Exact</option><option value="fast_sparse">Fast preview (Sparse)</option><option value="greedy_swaps">Fast Approximate</option><option value="greedy">Greedy Approximate</option><option value="sparse">Sparse Approximate (configurable)</option></select>
             </div>
             <div class="setting">
               <label for="sparseCandidateCount">Sparse candidates</label>
-              <input id="sparseCandidateCount" type="number" min="1" max="1500" value="20" inputmode="numeric">
+              <input id="sparseCandidateCount" type="number" min="1" max="256" value="20" inputmode="numeric">
             </div>
             <div class="setting">
               <label for="sparseFallback">Sparse fallback</label>

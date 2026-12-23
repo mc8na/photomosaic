@@ -374,6 +374,86 @@ test("Stage 9 UI maps Fast Approximate and sends effective settings", async () =
   assert.equal(calls[0].payload.blend, 0.35);
 });
 
+test("Fast preview preset locks its effective Sparse settings in the existing matcher", async () => {
+  const app = setup();
+  const calls = [];
+  app.context.globalPost = async (url, payload) => {
+    calls.push({ url, payload });
+    return { job_id: "comparison" };
+  };
+  app.evaluate(`
+    state.inventory = [{ id: "photo-1", success: true, included: true }];
+    state.selectedCandidates = ["photo-1"];
+    clearComparison = () => {};
+    paperSettings = () => ({ paper_width_inches: 24, paper_height_inches: 36, dpi: 300, fit_mode: "fill_paper", tile_fit_mode: "fill" });
+    renderComparison = () => {};
+    pollJob = async () => ({ result: {
+      candidate_count: 1, completed_candidates: 1,
+      pool_source_ids: ["photo-1"],
+      results: [{ eligible_source_ids: ["photo-1"] }],
+    } });
+  `);
+  app.element("matchingAlgorithm").value = "fast_sparse";
+  app.element("sourceReuseLimit").value = "three";
+  app.element("sparseCandidateCount").value = "9";
+  app.element("sparseFallback").value = "greedy_swaps";
+  app.element("descriptorMode").value = "multiscale";
+  app.element("blend").value = "45";
+
+  app.evaluate("updateMatchingPresetControls()");
+  const settings = app.evaluate(`effectiveComparisonSettings({
+    paper_width_inches: 24, paper_height_inches: 36, dpi: 300,
+    fit_mode: "fill_paper", tile_fit_mode: "fill",
+  })`);
+
+  assert.equal(settings.matching_preset, "fast_sparse");
+  assert.equal(settings.matching_algorithm, "sparse");
+  assert.equal(settings.source_reuse_limit, "unlimited");
+  assert.equal(settings.sparse_candidate_count, 30);
+  assert.equal(settings.sparse_fallback, "none");
+  assert.equal(settings.descriptor_mode, "4x4");
+  assert.equal(settings.correction_strength, 0);
+  assert.equal(settings.blend, 0);
+  for (const id of ["sourceReuseLimit", "sparseCandidateCount", "sparseFallback", "descriptorMode", "blend"]) {
+    assert.equal(app.element(id).disabled, true);
+  }
+  assert.equal(app.evaluate('matchingDescription({ algorithm: "sparse", matching_preset: "fast_sparse" })'), "Fast preview (Sparse)");
+  const sparseDetails = app.evaluate(`sparseMatchingDetails({
+    candidate_count: 30, attempted_k: [30], max_k: 256,
+    edge_count: 300, edge_budget: 100000,
+    sparse_expansion_budget_applies: false,
+    expansion_time_limit_seconds: 30,
+    sparse_solver_budget_applies: false,
+    solver_time_limit_seconds: 30,
+  })`);
+  assert.match(sparseDetails, /K 30 \(30\), max 256/);
+  assert.match(sparseDetails, /300\/100000 retained edges/);
+  assert.match(sparseDetails, /not applied with unlimited reuse/);
+  assert.match(sparseDetails, /not hard timeouts/);
+  assert.equal(app.evaluate('optimalityDescription({ optimality_scope: "retained_sparse_graph" })'), "approximate over retained graph");
+  assert.equal(app.evaluate('optimalityDescription({ optimality_scope: "global_exact_assignment" })'), "global Exact optimum");
+  assert.equal(app.evaluate('optimalityDescription({ optimality_scope: "heuristic_assignment" })'), "heuristic assignment");
+  await app.evaluate("startComparison()");
+  const request = calls.find((call) => call.url === "/api/compare").payload;
+  assert.equal(request.matching_preset, "fast_sparse");
+  assert.equal(request.matching_algorithm, "sparse");
+  assert.equal(request.sparse_candidate_count, 30);
+  assert.equal(request.sparse_fallback, "none");
+  assert.equal(request.source_reuse_limit, "unlimited");
+  assert.equal(request.descriptor_mode, "4x4");
+  assert.equal(request.correction_strength, 0);
+
+  app.element("matchingAlgorithm").value = "sparse";
+  app.evaluate("updateMatchingPresetControls()");
+  assert.equal(app.element("sparseCandidateCount").disabled, false);
+  assert.equal(app.element("sourceReuseLimit").value, "three");
+  assert.equal(app.element("sparseCandidateCount").value, "9");
+  assert.equal(app.element("sparseFallback").value, "greedy_swaps");
+  assert.equal(app.element("descriptorMode").value, "multiscale");
+  assert.equal(app.element("blend").value, "45");
+  assert.equal(app.evaluate('effectiveComparisonSettings({}).matching_preset'), null);
+});
+
 test("a matching setting change clears old comparison and preview before comparing the same pool", async () => {
   const app = setup();
   const calls = [];
