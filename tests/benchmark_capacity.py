@@ -8,6 +8,7 @@ import resource
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -34,6 +35,64 @@ class Timer:
 def peak_rss_bytes() -> int:
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak if sys.platform != "darwin" else peak
+
+
+class ProcessTreeMemorySampler:
+    def __init__(self) -> None:
+        self.root_pid = os.getpid()
+        self.peak_bytes = 0
+        self.samples = 0
+        self.error = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._sample_loop, daemon=True)
+
+    def _sample(self) -> None:
+        try:
+            output = subprocess.run(
+                ["ps", "-axo", "pid=,ppid=,rss="],
+                check=True, capture_output=True, text=True,
+            ).stdout
+            processes = {}
+            for line in output.splitlines():
+                fields = line.split()
+                if len(fields) == 3:
+                    pid, parent_pid, rss_kib = map(int, fields)
+                    processes[pid] = (parent_pid, rss_kib)
+            tree = {self.root_pid}
+            while True:
+                children = {pid for pid, (parent_pid, _) in processes.items()
+                            if parent_pid in tree}
+                expanded = tree | children
+                if expanded == tree:
+                    break
+                tree = expanded
+            rss_bytes = sum(processes[pid][1] * 1024 for pid in tree
+                            if pid in processes)
+            self.peak_bytes = max(self.peak_bytes, rss_bytes)
+            self.samples += 1
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+
+    def _sample_loop(self) -> None:
+        while not self._stop.wait(0.25):
+            self._sample()
+
+    def start(self) -> None:
+        self._sample()
+        self._thread.start()
+
+    def stop(self) -> dict:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+        self._sample()
+        return {"bytes": self.peak_bytes, "samples": self.samples,
+                "error": self.error}
+
+
+def record_memory(report: dict, sampler: ProcessTreeMemorySampler) -> None:
+    report["peak_rss_bytes"] = peak_rss_bytes()
+    report["peak_process_tree_rss"] = sampler.stop()
 
 
 def disk_usage(path: Path) -> dict:
@@ -154,6 +213,17 @@ def main() -> int:
     parser.add_argument("--import-only", action="store_true")
     parser.add_argument("--source-dir", type=Path)
     parser.add_argument("--trial-type", choices=("cold", "warm"), default="cold")
+    parser.add_argument("--matching-algorithm",
+                        choices=("exact", "greedy", "greedy_swaps", "sparse"),
+                        default="exact")
+    parser.add_argument("--source-reuse-limit",
+                        choices=("one", "two", "three", "unlimited"), default="one")
+    parser.add_argument("--sparse-candidate-count", type=int, default=30)
+    parser.add_argument("--sparse-fallback",
+                        choices=("none", "greedy_swaps", "exact"), default="none")
+    parser.add_argument("--descriptor-mode", choices=("4x4", "multiscale"), default="4x4")
+    parser.add_argument("--image-mode", choices=("full_color", "grayscale"), default="full_color")
+    parser.add_argument("--cell-limit", type=int, default=300)
     args = parser.parse_args()
 
     work = Path(tempfile.mkdtemp(prefix="photomosaic-benchmark-"))
@@ -185,6 +255,16 @@ def main() -> int:
         "numpy": np.__version__,
         "count_requested": args.count,
         "candidate_count_requested": args.candidate_count,
+        "effective_settings_requested": {
+            "matching_algorithm": args.matching_algorithm,
+            "source_reuse_limit": args.source_reuse_limit,
+            "sparse_candidate_count": args.sparse_candidate_count,
+            "sparse_fallback": args.sparse_fallback,
+            "descriptor_mode": args.descriptor_mode,
+            "image_mode": args.image_mode,
+            "blend": 0.0,
+            "cell_limit": args.cell_limit,
+        },
         "dataset_format": "real JPEG/MPO files" if args.source_dir else "synthetic JPEG fixtures",
         "dataset_dimensions": "source-native" if args.source_dir else f"{args.width}x{args.height}",
         "dataset_bytes": sum(p.stat().st_size for p in paths),
@@ -193,6 +273,8 @@ def main() -> int:
     }
 
     started = time.perf_counter()
+    memory_sampler = ProcessTreeMemorySampler()
+    memory_sampler.start()
     backend = LocalAppBackend(storage_root=work / "app")
     session_id, session_data = backend.create_session()
     token = session_data["token"]
@@ -225,7 +307,7 @@ def main() -> int:
     }
     if import_status["status"] != "complete":
         report["end_to_end_seconds"] = time.perf_counter() - started
-        report["peak_rss_bytes"] = peak_rss_bytes()
+        record_memory(report, memory_sampler)
         report["disk"] = disk_usage(work)
         report_path = work / "report.json"
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -237,7 +319,7 @@ def main() -> int:
     if args.import_only:
         report["usable_count"] = len(session.pool.usable)
         report["end_to_end_seconds"] = time.perf_counter() - started
-        report["peak_rss_bytes"] = peak_rss_bytes()
+        record_memory(report, memory_sampler)
         report["disk"] = disk_usage(work)
         report_path = work / "report.json"
         report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
@@ -283,6 +365,13 @@ def main() -> int:
             "paper_follow_target": False,
             "width": 1,
             "height": 1,
+            "cell_limit": args.cell_limit,
+            "matching_algorithm": args.matching_algorithm,
+            "source_reuse_limit": args.source_reuse_limit,
+            "sparse_candidate_count": args.sparse_candidate_count,
+            "sparse_fallback": args.sparse_fallback,
+            "descriptor_mode": args.descriptor_mode,
+            "image_mode": args.image_mode,
         })
         try:
             compare_status = wait_job(backend, session_id, token, comparison["job_id"], args.timeout)
@@ -311,7 +400,7 @@ def main() -> int:
 
     if compare_status["status"] == "timeout":
         report["end_to_end_seconds"] = time.perf_counter() - started
-        report["peak_rss_bytes"] = peak_rss_bytes()
+        record_memory(report, memory_sampler)
         report["disk"] = disk_usage(work)
         report_path = work / "report.json"
         report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
@@ -374,7 +463,7 @@ def main() -> int:
                 report["png_parameter_profile"] = profile_png_encoding(destination)
 
     report["end_to_end_seconds"] = time.perf_counter() - started
-    report["peak_rss_bytes"] = peak_rss_bytes()
+    record_memory(report, memory_sampler)
     report["disk"] = disk_usage(work)
     report_path = work / "report.json"
     report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")

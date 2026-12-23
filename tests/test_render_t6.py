@@ -64,9 +64,11 @@ class T6RenderTests(unittest.TestCase):
         preview, _, sources = self.make_preview(13, 9)
         with tempfile.TemporaryDirectory() as directory:
             destination = Path(directory) / "mosaic.png"
+            profile = {}
             result = photomosaic.render_print(preview, sources, destination,
                                               settings=photomosaic.RenderSettings(dpi=300,
-                                                                                strip_height=3))
+                                                                                strip_height=3),
+                                              profile=profile)
             with Image.open(destination) as image:
                 image.verify()
             with Image.open(destination) as image:
@@ -83,6 +85,13 @@ class T6RenderTests(unittest.TestCase):
             self.assertEqual(result.width, 13)
             self.assertEqual(result.height, 9)
             self.assertGreater(result.png_bytes, 0)
+            self.assertGreater(profile["row_generation_seconds"], 0)
+            self.assertGreater(profile["png_encode_seconds"], 0)
+            self.assertGreater(profile["png_validation_seconds"], 0)
+            self.assertAlmostEqual(
+                profile["png_write_seconds"],
+                profile["row_generation_seconds"] + profile["png_encode_seconds"],
+            )
 
     def test_strip_height_and_compression_variants_preserve_exact_pixels(self):
         for fit_mode in ("fill", "pad"):

@@ -488,7 +488,10 @@ def render_print(preview: PreviewData,
         profile["source_load_seconds"] = time.perf_counter() - source_load_started
         profile.setdefault("tile_prepare_seconds", 0.0)
         profile.setdefault("strip_copy_seconds", 0.0)
+        profile.setdefault("row_generation_seconds", 0.0)
         profile.setdefault("png_write_seconds", 0.0)
+        profile.setdefault("png_encode_seconds", 0.0)
+        profile.setdefault("png_validation_seconds", 0.0)
         profile["strip_height"] = settings.strip_height
         profile["compression_level"] = settings.compression_level
     warnings = _warnings(preview, source_map)
@@ -526,6 +529,7 @@ def render_print(preview: PreviewData,
                 for strip_index, strip_y0 in enumerate(range(0, height, settings.strip_height), start=1):
                     if _is_cancelled(cancel_event):
                         raise CancelledRenderError("Print rendering cancelled")
+                    generation_started = time.perf_counter()
                     strip_y1 = min(strip_y0 + settings.strip_height, height)
                     strip = np.zeros((strip_y1 - strip_y0, width, 3), dtype=np.uint8)
                     for assignment in preview.cell_assignments:
@@ -580,8 +584,14 @@ def render_print(preview: PreviewData,
                         if profile is not None:
                             profile["strip_copy_seconds"] += time.perf_counter() - strip_copy_started
                         del tile
+                    if profile is not None:
+                        profile["row_generation_seconds"] += time.perf_counter() - generation_started
                     for row in strip:
-                        yield row.tobytes()
+                        row_started = time.perf_counter()
+                        row_bytes = row.tobytes()
+                        if profile is not None:
+                            profile["row_generation_seconds"] += time.perf_counter() - row_started
+                        yield row_bytes
                     del strip
                     if progress_callback is not None:
                         progress_callback({"completed": strip_index, "total": strip_count,
@@ -592,8 +602,15 @@ def render_print(preview: PreviewData,
             os.fsync(output.fileno())
             if profile is not None:
                 profile["png_write_seconds"] = time.perf_counter() - png_write_started
+                profile["png_encode_seconds"] = max(
+                    0.0,
+                    profile["png_write_seconds"] - profile["row_generation_seconds"],
+                )
 
+        validation_started = time.perf_counter()
         _validate_temp_png(staging, width, height, settings.dpi)
+        if profile is not None:
+            profile["png_validation_seconds"] += time.perf_counter() - validation_started
 
         if session_dir.resolve() == dest.parent.resolve():
             destination_temp = staging
@@ -608,7 +625,10 @@ def render_print(preview: PreviewData,
                     os.fsync(dest_file.fileno())
             except OSError as exc:
                 raise _disk_error(exc)
+            validation_started = time.perf_counter()
             _validate_temp_png(destination_temp, width, height, settings.dpi)
+            if profile is not None:
+                profile["png_validation_seconds"] += time.perf_counter() - validation_started
 
         png_bytes = destination_temp.stat().st_size
         publish_started = time.perf_counter()
