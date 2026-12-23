@@ -392,6 +392,7 @@ function effectiveTileShape() {
     { value: "3:2", aspect: 1.5, order: 1 },
     { value: "2:3", aspect: 2 / 3, order: 2 },
     { value: "3:4", aspect: 3 / 4, order: 3 },
+    { value: "4:3", aspect: 4 / 3, order: 4 },
   ];
   if (selected !== "auto") return selected;
   const target = selectedTargetRecord();
@@ -421,7 +422,7 @@ function effectiveTileShape() {
 }
 
 function selectedTileAspect() {
-  const aspects = { square: 1, "3:2": 1.5, "2:3": 2 / 3, "3:4": 3 / 4 };
+  const aspects = { square: 1, "3:2": 1.5, "2:3": 2 / 3, "3:4": 3 / 4, "4:3": 4 / 3 };
   return aspects[effectiveTileShape()] ?? null;
 }
 

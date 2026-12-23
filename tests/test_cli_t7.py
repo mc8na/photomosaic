@@ -105,6 +105,15 @@ class T7CliTests(unittest.TestCase):
         self.assertGreaterEqual(result["entries_removed"], 1)
         self.assertGreater(result["bytes_removed"], 0)
 
+    def test_cli_accepts_supported_landscape_and_portrait_tile_shapes(self):
+        for shape in ("3:4", "4:3"):
+            with self.subTest(shape=shape):
+                args = cli._parser().parse_args([
+                    "compare", "--width", "8", "--height", "6", "--tile-shape", shape,
+                    "--candidate", "target.png", "source.png",
+                ])
+                self.assertEqual(args.tile_shape, shape)
+
     def test_one_two_and_three_candidates_share_entire_pool_and_fit_only_selected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 import photomosaic
+from photomosaic.layout import normalize_nominal_shape
 
 
 class T3LayoutTests(unittest.TestCase):
@@ -226,6 +228,41 @@ class T3LayoutTests(unittest.TestCase):
 
         matching = photomosaic.compute_crop(240, 320, 3 / 4)
         self.assertEqual(matching.retained_fraction, 1.0)
+
+    def test_four_three_shape_normalizes_and_can_be_selected_manually(self):
+        shape = normalize_nominal_shape(" 4:3 ")
+        self.assertEqual(shape, photomosaic.NominalShape.LANDSCAPE_4_3)
+        self.assertEqual(normalize_nominal_shape(photomosaic.TileShape.LANDSCAPE_4_3), shape)
+
+        target = np.zeros((10, 10, 3), dtype=np.uint8)
+        layout = photomosaic.build_layout(
+            target, [(100, 100)] * 4, 10, 10,
+            photomosaic.LayoutSettings(tile_shape="4:3"),
+        )
+        self.assertEqual(layout.shape.shape, shape)
+        self.assertEqual(layout.shape.nominal_aspect, 4 / 3)
+
+    def test_auto_shape_selects_four_three_exactly_and_nearby(self):
+        sources = [(400, 300)] * 4
+        exact = photomosaic.select_tile_shape(sources, 4 / 3)
+        nearby = photomosaic.select_tile_shape(sources, 1.32)
+        self.assertEqual(exact.shape, photomosaic.NominalShape.LANDSCAPE_4_3)
+        self.assertEqual(nearby.shape, photomosaic.NominalShape.LANDSCAPE_4_3)
+
+    def test_auto_shape_preserves_existing_tie_order(self):
+        midpoint = ((2 / 3) * (3 / 4)) ** 0.5
+        lower = (2 / 3) / midpoint
+        upper = (3 / 4) / midpoint
+        with patch("photomosaic.layout.retained_area_fraction", return_value=0.5), \
+                patch("photomosaic.layout.math.log", side_effect=lambda value: (
+                    0.1 if abs(value - lower) < 1e-12 or abs(value - upper) < 1e-12 else 0.5
+                )):
+            selection = photomosaic.select_tile_shape([(100, 100)], midpoint)
+        self.assertEqual(selection.shape, photomosaic.NominalShape.PORTRAIT_2_3)
+
+    def test_four_three_normalization_rejects_unknown_shapes(self):
+        with self.assertRaisesRegex(photomosaic.LayoutError, "4:3"):
+            normalize_nominal_shape("5:4")
 
     def test_grid_is_deterministic_and_extreme_mismatch_requires_approval(self):
         grid = photomosaic.select_grid(100, 100, 1.0, 4)

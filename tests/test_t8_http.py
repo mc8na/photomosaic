@@ -523,7 +523,7 @@ class T8HTTPTests(unittest.TestCase):
             "candidate_ids": candidates,
             "width": 32,
             "height": 32,
-            "tile_shape": "square",
+            "tile_shape": "4:3",
             "blend": 0.0,
         }, token)
         self.assertEqual(status, 202)
@@ -535,6 +535,7 @@ class T8HTTPTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(polled["status"], "complete")
         self.assertEqual(len(polled["result"]["results"]), 2)
+        self.assertEqual(polled["result"]["results"][0]["layout"]["tile_shape"], "4:3")
         self.assertEqual(polled["result"]["rmse_warning_state"], "provisional")
         self.assertEqual(polled["result"]["rmse_warning_threshold"], 20.0)
         self.assertIn("cost_version", polled["result"]["results"][0])
@@ -545,11 +546,12 @@ class T8HTTPTests(unittest.TestCase):
             "target_id": target_id,
             "width": 32,
             "height": 32,
-            "tile_shape": "square",
+            "tile_shape": "4:3",
             "blend": 0.0,
             "dpi": 300,
         }, token)
         self.assertEqual(status, 200)
+        self.assertEqual(preview["layout"]["tile_shape"], "4:3")
         status, download = self.request("GET", preview["download_url"].replace("/api/", "/api/"), token=token)
         self.assertEqual(status, 200)
 
@@ -699,7 +701,7 @@ class T8HTTPTests(unittest.TestCase):
         token = session["token"]
         with tempfile.TemporaryDirectory() as directory:
             photo = Path(directory) / "photo.png"
-            Image.new("RGB", (32, 24), (40, 60, 80)).save(photo)
+            Image.new("RGB", (24, 32), (40, 60, 80)).save(photo)
             status, _ = self.request("POST", "/api/authorize-folder",
                                      {"folder": directory}, token)
             self.assertEqual(status, 200)
@@ -711,9 +713,15 @@ class T8HTTPTests(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertIn("Session token", unauthorized["error"])
 
-            status, thumbnail = self.request("GET", f"/api/thumbnail/{source_id}", token=token)
+            status, thumbnail = self.request(
+                "GET", f"/api/thumbnail/{source_id}?tile_shape=4%3A3", token=token,
+            )
             self.assertEqual(status, 200)
             self.assertTrue(thumbnail.startswith(b"\x89PNG\r\n\x1a\n"))
+            from io import BytesIO
+            with Image.open(BytesIO(thumbnail)) as image:
+                self.assertGreater(image.width, image.height)
+                self.assertAlmostEqual(image.width / image.height, 4 / 3)
 
             status, missing = self.request("GET", "/api/thumbnail/not-in-this-pool", token=token)
             self.assertEqual(status, 400)

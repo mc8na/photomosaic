@@ -47,7 +47,7 @@ def _parser() -> argparse.ArgumentParser:
         if name != "import":
             command.add_argument("--width", type=int, required=True, help="output width in pixels")
             command.add_argument("--height", type=int, required=True, help="output height in pixels")
-            command.add_argument("--tile-shape", choices=("auto", "square", "3:2", "2:3"), default="auto")
+            command.add_argument("--tile-shape", choices=("auto", "square", "3:2", "2:3", "3:4", "4:3"), default="auto")
             command.add_argument("--tile-fit", choices=("fill", "pad"), default="fill",
                                  help="fill tiles by rotating/cropping, or pad by rotating/padding")
             command.add_argument("--cell-limit", type=int)

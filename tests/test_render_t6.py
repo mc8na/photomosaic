@@ -149,6 +149,35 @@ class T6RenderTests(unittest.TestCase):
                 profile["row_generation_seconds"] + profile["png_encode_seconds"],
             )
 
+    def test_four_three_render_applies_fill_crop_and_pad_preservation(self):
+        target = np.zeros((6, 8, 3), dtype=np.uint8)
+        source = photomosaic.SourceImage(
+            "wide-source", np.full((6, 12, 3), 90, dtype=np.uint8),
+        )
+        rendered = {}
+        with tempfile.TemporaryDirectory() as directory:
+            for mode in ("fill", "pad"):
+                layout = photomosaic.build_layout(
+                    target, [(12, 6)], 8, 6,
+                    photomosaic.LayoutSettings(
+                        tile_shape="4:3", tile_fit_mode=mode, cell_limit=1,
+                    ),
+                )
+                preview = photomosaic.build_preview_data(
+                    layout, "target", target, (source,),
+                    photomosaic.AssignmentSettings(),
+                )
+                destination = Path(directory) / f"{mode}.png"
+                photomosaic.render_print(preview, (source,), destination)
+                with Image.open(destination) as image:
+                    rendered[mode] = np.asarray(image).copy()
+
+        self.assertEqual(rendered["fill"].shape, (6, 8, 3))
+        self.assertEqual(rendered["pad"].shape, (6, 8, 3))
+        self.assertTrue(np.all(rendered["fill"] == 90))
+        self.assertTrue(np.any(rendered["pad"] > 90))
+        self.assertTrue(np.any(rendered["pad"] < 128))
+
     def test_strip_height_and_compression_variants_preserve_exact_pixels(self):
         for fit_mode in ("fill", "pad"):
             for blend in (0.0, 0.25):

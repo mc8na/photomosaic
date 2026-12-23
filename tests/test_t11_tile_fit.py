@@ -59,6 +59,35 @@ class T11TileFitTests(unittest.TestCase):
         self.assertEqual(filled.shape, padded.shape)
         self.assertFalse(np.array_equal(filled, padded))
 
+    def test_four_three_rotation_crop_and_fill_pad_geometry(self):
+        aspect = 4 / 3
+        self.assertEqual(photomosaic.effective_rotation_quarter_turns(8, 6, aspect), 0)
+        self.assertEqual(photomosaic.effective_rotation_quarter_turns(6, 8, aspect), 1)
+
+        landscape = np.full((6, 8, 3), 40, dtype=np.uint8)
+        portrait = np.full((8, 6, 3), 80, dtype=np.uint8)
+        self.assertEqual(photomosaic.rotate_tile_for_shape(landscape, aspect).shape, (6, 8, 3))
+        rotated_portrait = photomosaic.rotate_tile_for_shape(portrait, aspect)
+        self.assertEqual(rotated_portrait.shape, (6, 8, 3))
+        self.assertEqual(photomosaic.compute_crop(12, 6, aspect).bounds.width, 8)
+        self.assertEqual(photomosaic.compute_crop(12, 6, aspect).bounds.height, 6)
+
+        layout = photomosaic.build_layout(
+            np.zeros((6, 8, 3), dtype=np.uint8), [(8, 6)], 8, 6,
+            photomosaic.LayoutSettings(tile_shape="4:3", tile_fit_mode="fill"),
+        )
+        self.assertEqual(layout.shape.shape.value, "4:3")
+        self.assertAlmostEqual(layout.grid.nominal_aspect, aspect)
+        self.assertEqual((layout.cells[0].width, layout.cells[0].height), (8, 6))
+
+        mismatched = np.full((6, 12, 3), 120, dtype=np.uint8)
+        filled = photomosaic.resize_fitted_tile(mismatched, 8, 6, "fill")
+        padded = photomosaic.resize_fitted_tile(mismatched, 8, 6, "pad")
+        self.assertEqual(filled.shape, (6, 8, 3))
+        self.assertEqual(padded.shape, (6, 8, 3))
+        self.assertFalse(np.array_equal(filled, padded))
+        self.assertTrue(np.any(np.all(padded == 128, axis=2)))
+
     def test_grid_selects_largest_regular_grid_within_500_sources(self):
         grid = photomosaic.select_grid(2400, 3600, 2 / 3, 500)
         self.assertEqual((grid.columns, grid.rows), (22, 22))

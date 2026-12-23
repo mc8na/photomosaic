@@ -85,11 +85,12 @@ function setup() {
     } };
 }
 
-test("Fast preview is the browser default and 3:4 is an explicit tile shape", () => {
+test("Fast preview is the browser default and supported shapes are explicit", () => {
   const html = fs.readFileSync(path.join(__dirname, "../photomosaic/static/index.html"), "utf8");
   assert.match(html, /value="fast_sparse" selected>Fast preview \(Sparse\)/);
   assert.match(html, /value="exact">Exact/);
   assert.match(html, /value="3:4">3:4 portrait/);
+  assert.match(html, /value="4:3">4:3 landscape/);
 });
 
 test("Automatic tile shape follows paper output for Fill and target aspect for Keep", () => {
@@ -104,6 +105,29 @@ test("Automatic tile shape follows paper output for Fill and target aspect for K
   app.element("fitMode").value = "keep_target_shape";
   app.evaluate('paperSettings = () => ({ paper_width_inches: 12, paper_height_inches: 18, dpi: 300, fit_mode: "keep_target_shape" })');
   assert.equal(app.evaluate("effectiveTileShape()"), "3:4");
+
+  app.element("fitMode").value = "fill_paper";
+  app.evaluate('paperSettings = () => ({ paper_width_inches: 12, paper_height_inches: 9, dpi: 300, fit_mode: "fill_paper" })');
+  assert.equal(app.evaluate("effectiveTileShape()"), "4:3");
+  app.evaluate('paperSettings = () => ({ paper_width_inches: 13.2, paper_height_inches: 10, dpi: 300, fit_mode: "fill_paper" })');
+  assert.equal(app.evaluate("effectiveTileShape()"), "4:3");
+});
+
+test("Manual 4:3 remains an override and updates crop review geometry", () => {
+  const app = setup();
+  app.evaluate(`
+    state.inventory = [{ id: "square", success: true, included: true, size: [100, 100] }];
+    state.selectedCandidates = ["square"];
+    paperSettings = () => ({ paper_width_inches: 10, paper_height_inches: 10,
+      dpi: 300, fit_mode: "fill_paper" });
+  `);
+  assert.equal(app.evaluate("effectiveTileShape()"), "square");
+  app.element("tileShape").value = "4:3";
+  assert.equal(app.evaluate("effectiveTileShape()"), "4:3");
+  assert.equal(app.evaluate("selectedTileAspect()"), 4 / 3);
+  assert.equal(app.evaluate("sourceNeedsCropReview(state.inventory[0])"), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(app.evaluate("centerCropRect(4 / 3, 1)"))),
+    { x: 0, y: 0.125, width: 1, height: 0.75 });
 });
 
 test("paper warning follows candidates, paper dimensions, fit and final target", async () => {

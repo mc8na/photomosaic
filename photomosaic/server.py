@@ -1321,7 +1321,8 @@ class LocalAppBackend:
                 quarter_turns = int(metadata["effective_rotation_quarter_turns"])
             else:
                 shape_aspects = {"square": 1.0, "3:2": 1.5,
-                                 "2:3": 2.0 / 3.0, "3:4": 3.0 / 4.0}
+                                 "2:3": 2.0 / 3.0, "3:4": 3.0 / 4.0,
+                                 "4:3": 4.0 / 3.0}
                 nominal_aspect = shape_aspects.get(tile_shape)
                 source_aspect = image.width / image.height
                 quarter_turns = (1 if nominal_aspect is not None

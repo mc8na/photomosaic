@@ -34,6 +34,7 @@ class NominalShape(str, Enum):
     LANDSCAPE_3_2 = "3:2"
     PORTRAIT_2_3 = "2:3"
     PORTRAIT_3_4 = "3:4"
+    LANDSCAPE_4_3 = "4:3"
 
 
 TILE_SHAPE_ASPECTS = {
@@ -41,6 +42,7 @@ TILE_SHAPE_ASPECTS = {
     NominalShape.LANDSCAPE_3_2: 3.0 / 2.0,
     NominalShape.PORTRAIT_2_3: 2.0 / 3.0,
     NominalShape.PORTRAIT_3_4: 3.0 / 4.0,
+    NominalShape.LANDSCAPE_4_3: 4.0 / 3.0,
 }
 
 
@@ -213,6 +215,7 @@ class TileShape(str, Enum):
     LANDSCAPE_3_2 = "3:2"
     PORTRAIT_2_3 = "2:3"
     PORTRAIT_3_4 = "3:4"
+    LANDSCAPE_4_3 = "4:3"
 
 
 def normalize_nominal_shape(shape: str | NominalShape | TileShape) -> NominalShape:
@@ -230,9 +233,10 @@ def normalize_nominal_shape(shape: str | NominalShape | TileShape) -> NominalSha
         "2:3": NominalShape.PORTRAIT_2_3,
         "portrait": NominalShape.PORTRAIT_2_3,
         "3:4": NominalShape.PORTRAIT_3_4,
+        "4:3": NominalShape.LANDSCAPE_4_3,
     }
     if text not in aliases:
-        raise LayoutError("Tile shape must be one of: square, 3:2, 2:3, 3:4")
+        raise LayoutError("Tile shape must be one of: square, 3:2, 2:3, 3:4, 4:3")
     return aliases[text]
 
 
@@ -586,7 +590,7 @@ def retained_area_fraction(width: int, height: int, nominal_aspect: float) -> fl
 
 def select_tile_shape(sources: Iterable[np.ndarray | tuple[int, int]],
                       output_aspect: float | None = None) -> ShapeSelection:
-    """Match output ratio exactly; otherwise rank by log-distance, mean retained area, then square, 3:2, 2:3, 3:4."""
+    """Match output ratio exactly; otherwise rank by log-distance, retained area, then shape order."""
     dimensions: list[tuple[int, int]] = []
     for source in sources:
         if isinstance(source, np.ndarray):
