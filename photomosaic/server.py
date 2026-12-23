@@ -953,7 +953,7 @@ class LocalAppBackend:
             if matching_preset == "fast_sparse":
                 preset_values = {
                     "matching_algorithm": "sparse",
-                    "source_reuse_limit": "unlimited",
+                    "source_reuse_limit": "one",
                     "sparse_candidate_count": 30,
                     "sparse_fallback": "none",
                     "descriptor_mode": "4x4",
@@ -1323,7 +1323,8 @@ class LocalAppBackend:
             if metadata.get("rotation_mode") == "explicit":
                 quarter_turns = int(metadata["effective_rotation_quarter_turns"])
             else:
-                shape_aspects = {"square": 1.0, "3:2": 1.5, "2:3": 2.0 / 3.0}
+                shape_aspects = {"square": 1.0, "3:2": 1.5,
+                                 "2:3": 2.0 / 3.0, "3:4": 3.0 / 4.0}
                 nominal_aspect = shape_aspects.get(tile_shape)
                 source_aspect = image.width / image.height
                 quarter_turns = (1 if nominal_aspect is not None

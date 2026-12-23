@@ -164,6 +164,69 @@ class T3LayoutTests(unittest.TestCase):
         self.assertEqual(portrait.shape.value, "2:3")
         self.assertEqual(landscape.shape.value, "3:2")
 
+    def test_auto_shape_tracks_effective_aspect_and_one_use_capacity(self):
+        for width, height, aspect, expected_shape in (
+            (200, 300, 2 / 3, "2:3"),
+            (240, 320, 3 / 4, "3:4"),
+        ):
+            target = np.zeros((height, width, 3), dtype=np.uint8)
+            source_size = (120, 180) if aspect == 2 / 3 else (120, 160)
+            sources = [photomosaic.SourceImage(
+                f"source-{index:03}",
+                np.full((source_size[1], source_size[0], 3), index, dtype=np.uint8),
+            ) for index in range(100)]
+            layout = photomosaic.build_layout(
+                target,
+                [(source.rgb.shape[1], source.rgb.shape[0]) for source in sources],
+                width, height,
+                photomosaic.LayoutSettings(tile_shape="auto"),
+            )
+            self.assertEqual(layout.shape.shape.value, expected_shape)
+            self.assertEqual((layout.grid.columns, layout.grid.rows), (10, 10))
+            self.assertEqual(len(layout.cells), 100)
+            preview = photomosaic.build_preview_data(
+                layout, "target", target, sources,
+                photomosaic.AssignmentSettings(
+                    matching_algorithm="sparse", source_reuse_limit="one",
+                    sparse_candidate_count=30, sparse_fallback="none",
+                ),
+            )
+            assigned_ids = [cell.source_id for cell in preview.cell_assignments]
+            self.assertEqual(len(assigned_ids), 100)
+            self.assertEqual(len(set(assigned_ids)), 100)
+
+        layout_99 = photomosaic.build_layout(
+            np.zeros((300, 200, 3), dtype=np.uint8), [(120, 180)] * 99,
+            200, 300, photomosaic.LayoutSettings(tile_shape="auto"),
+        )
+        self.assertEqual((layout_99.grid.columns, layout_99.grid.rows), (9, 9))
+        self.assertEqual(len(layout_99.cells), 81)
+
+        limited = photomosaic.build_layout(
+            np.zeros((300, 200, 3), dtype=np.uint8), [(120, 180)] * 100,
+            200, 300, photomosaic.LayoutSettings(tile_shape="auto", cell_limit=64),
+        )
+        self.assertEqual((limited.grid.columns, limited.grid.rows), (8, 8))
+        self.assertEqual(len(limited.cells), 64)
+
+    def test_auto_shape_uses_fill_output_or_keep_target_aspect(self):
+        target = np.zeros((320, 240, 3), dtype=np.uint8)
+        sources = [(240, 320)] * 4
+        filled = photomosaic.build_layout(
+            target, sources, 240, 360,
+            photomosaic.LayoutSettings(fit_mode="fill_paper", tile_shape="auto"),
+        )
+        kept = photomosaic.build_layout(
+            target, sources, 240, 360,
+            photomosaic.LayoutSettings(fit_mode="keep_target_shape", tile_shape="auto"),
+        )
+        self.assertEqual(filled.shape.shape.value, "2:3")
+        self.assertEqual(kept.shape.shape.value, "3:4")
+        self.assertAlmostEqual(filled.target_crop.actual_aspect, 2 / 3, places=2)
+
+        matching = photomosaic.compute_crop(240, 320, 3 / 4)
+        self.assertEqual(matching.retained_fraction, 1.0)
+
     def test_grid_is_deterministic_and_extreme_mismatch_requires_approval(self):
         grid = photomosaic.select_grid(100, 100, 1.0, 4)
         self.assertEqual((grid.columns, grid.rows), (2, 2))

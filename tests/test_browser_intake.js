@@ -85,6 +85,27 @@ function setup() {
     } };
 }
 
+test("Fast preview is the browser default and 3:4 is an explicit tile shape", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../photomosaic/static/index.html"), "utf8");
+  assert.match(html, /value="fast_sparse" selected>Fast preview \(Sparse\)/);
+  assert.match(html, /value="exact">Exact/);
+  assert.match(html, /value="3:4">3:4 portrait/);
+});
+
+test("Automatic tile shape follows paper output for Fill and target aspect for Keep", () => {
+  const app = setup();
+  app.evaluate(`
+    state.inventory = [{ id: "target", success: true, included: true, size: [240, 320] }];
+    state.selectedCandidates = ["target"];
+    paperSettings = () => ({ paper_width_inches: 12, paper_height_inches: 18,
+      dpi: 300, fit_mode: "fill_paper" });
+  `);
+  assert.equal(app.evaluate("effectiveTileShape()"), "2:3");
+  app.element("fitMode").value = "keep_target_shape";
+  app.evaluate('paperSettings = () => ({ paper_width_inches: 12, paper_height_inches: 18, dpi: 300, fit_mode: "keep_target_shape" })');
+  assert.equal(app.evaluate("effectiveTileShape()"), "3:4");
+});
+
 test("pagehide sends a close beacon for the current private session", () => {
   const app = setup();
   const calls = [];
@@ -408,7 +429,7 @@ test("Fast preview preset locks its effective Sparse settings in the existing ma
 
   assert.equal(settings.matching_preset, "fast_sparse");
   assert.equal(settings.matching_algorithm, "sparse");
-  assert.equal(settings.source_reuse_limit, "unlimited");
+  assert.equal(settings.source_reuse_limit, "one");
   assert.equal(settings.sparse_candidate_count, 30);
   assert.equal(settings.sparse_fallback, "none");
   assert.equal(settings.descriptor_mode, "4x4");
@@ -421,14 +442,14 @@ test("Fast preview preset locks its effective Sparse settings in the existing ma
   const sparseDetails = app.evaluate(`sparseMatchingDetails({
     candidate_count: 30, attempted_k: [30], max_k: 256,
     edge_count: 300, edge_budget: 100000,
-    sparse_expansion_budget_applies: false,
+    sparse_expansion_budget_applies: true,
     expansion_time_limit_seconds: 30,
-    sparse_solver_budget_applies: false,
+    sparse_solver_budget_applies: true,
     solver_time_limit_seconds: 30,
   })`);
   assert.match(sparseDetails, /K 30 \(30\), max 256/);
   assert.match(sparseDetails, /300\/100000 retained edges/);
-  assert.match(sparseDetails, /not applied with unlimited reuse/);
+  assert.doesNotMatch(sparseDetails, /not applied with unlimited reuse/);
   assert.match(sparseDetails, /not hard timeouts/);
   assert.equal(app.evaluate('optimalityDescription({ optimality_scope: "retained_sparse_graph" })'), "approximate over retained graph");
   assert.equal(app.evaluate('optimalityDescription({ optimality_scope: "global_exact_assignment" })'), "global Exact optimum");
@@ -439,7 +460,7 @@ test("Fast preview preset locks its effective Sparse settings in the existing ma
   assert.equal(request.matching_algorithm, "sparse");
   assert.equal(request.sparse_candidate_count, 30);
   assert.equal(request.sparse_fallback, "none");
-  assert.equal(request.source_reuse_limit, "unlimited");
+  assert.equal(request.source_reuse_limit, "one");
   assert.equal(request.descriptor_mode, "4x4");
   assert.equal(request.correction_strength, 0);
 

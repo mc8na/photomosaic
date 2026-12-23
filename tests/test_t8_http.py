@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -147,12 +148,21 @@ class T8HTTPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             mock_open = Path(directory) / "open"
             arguments = Path(directory) / "arguments"
-            mock_open.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$OPEN_ARGUMENTS"\nread -r ignored\n')
+            release = Path(directory) / "release"
+            mock_open.write_text(
+                f'#!{sys.executable}\n'
+                'import os, sys, time\n'
+                'from pathlib import Path\n'
+                'Path(os.environ["OPEN_ARGUMENTS"]).write_text("\\n".join(sys.argv[1:]) + "\\n")\n'
+                'while not Path(os.environ["OPEN_RELEASE"]).exists():\n'
+                '    time.sleep(0.05)\n'
+            )
             mock_open.chmod(0o755)
             environment = os.environ.copy()
             environment.update({
                 "PATH": directory + os.pathsep + environment.get("PATH", ""),
                 "OPEN_ARGUMENTS": str(arguments),
+                "OPEN_RELEASE": str(release),
                 "PHOTOMOSAIC_PORT": "0",
             })
             process = subprocess.Popen([str(project / "launch-macos.command")],
@@ -171,8 +181,7 @@ class T8HTTPTests(unittest.TestCase):
                     session = json.load(response)
                 session_root = Path(session["session_root"])
                 self.assertTrue(session_root.exists())
-                process.stdin.write("quit\n")
-                process.stdin.flush()
+                release.touch()
                 stdout, stderr = process.communicate(timeout=15)
                 self.assertEqual(process.returncode, 0, stdout + stderr)
                 self.assertFalse(session_root.exists())
@@ -189,12 +198,21 @@ class T8HTTPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             mock_open = Path(directory) / "open"
             arguments = Path(directory) / "arguments"
-            mock_open.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$OPEN_ARGUMENTS"\nread -r ignored\n')
+            release = Path(directory) / "release"
+            mock_open.write_text(
+                f'#!{sys.executable}\n'
+                'import os, sys, time\n'
+                'from pathlib import Path\n'
+                'Path(os.environ["OPEN_ARGUMENTS"]).write_text("\\n".join(sys.argv[1:]) + "\\n")\n'
+                'while not Path(os.environ["OPEN_RELEASE"]).exists():\n'
+                '    time.sleep(0.05)\n'
+            )
             mock_open.chmod(0o755)
             environment = os.environ.copy()
             environment.update({
                 "PATH": directory + os.pathsep + environment.get("PATH", ""),
                 "OPEN_ARGUMENTS": str(arguments),
+                "OPEN_RELEASE": str(release),
                 "PHOTOMOSAIC_PORT": "0",
             })
             process = subprocess.Popen([str(project / "launch-macos.command")],

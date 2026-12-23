@@ -385,12 +385,44 @@ function loadVisibleCandidateThumbnails() {
   });
 }
 
+function effectiveTileShape() {
+  const selected = byId("tileShape")?.value || "auto";
+  const shapes = [
+    { value: "square", aspect: 1, order: 0 },
+    { value: "3:2", aspect: 1.5, order: 1 },
+    { value: "2:3", aspect: 2 / 3, order: 2 },
+    { value: "3:4", aspect: 3 / 4, order: 3 },
+  ];
+  if (selected !== "auto") return selected;
+  const target = selectedTargetRecord();
+  const dimensions = resolveDimensions(target, paperSettings());
+  if (!dimensions || !target?.size) return "auto";
+  const outputAspect = byId("fitMode").value === "keep_target_shape"
+    ? target.size[0] / target.size[1]
+    : dimensions[0] / dimensions[1];
+  const exact = shapes.find((shape) => shape.aspect === outputAspect);
+  if (exact) return exact.value;
+  const eligible = state.inventory.filter((item) => item.success && item.included
+    && item.id && item.size?.length === 2);
+  const retainedArea = (aspect) => eligible.length
+    ? eligible.reduce((total, item) => {
+      const sourceAspect = item.size[0] / item.size[1];
+      return total + Math.min(sourceAspect / aspect, aspect / sourceAspect);
+    }, 0) / eligible.length
+    : 0;
+  shapes.sort((left, right) => {
+    const distance = Math.abs(Math.log(left.aspect / outputAspect))
+      - Math.abs(Math.log(right.aspect / outputAspect));
+    if (distance) return distance;
+    const retained = retainedArea(right.aspect) - retainedArea(left.aspect);
+    return retained || left.order - right.order;
+  });
+  return shapes[0].value;
+}
+
 function selectedTileAspect() {
-  const shape = byId("tileShape")?.value || "auto";
-  if (shape === "square") return 1;
-  if (shape === "3:2") return 1.5;
-  if (shape === "2:3") return 2 / 3;
-  return null;
+  const aspects = { square: 1, "3:2": 1.5, "2:3": 2 / 3, "3:4": 3 / 4 };
+  return aspects[effectiveTileShape()] ?? null;
 }
 
 function sourceNeedsCropReview(item) {
@@ -443,7 +475,7 @@ function openCropSource(item) {
         width: item.crop_orientation.crop_width, height: item.crop_orientation.crop_height }
     : centerCropRect(aspect || 1, sourceRatio);
   byId("cropTitle").textContent = `Choose subject area: ${recordName(item)}`;
-  byId("cropImage").src = `/api/thumbnail/${encodeURIComponent(item.id)}?tile_shape=${encodeURIComponent(byId("tileShape").value)}&tile_fit_mode=${encodeURIComponent(byId("tileFitMode").value)}&v=${Date.now()}`;
+  byId("cropImage").src = `/api/thumbnail/${encodeURIComponent(item.id)}?tile_shape=${encodeURIComponent(effectiveTileShape())}&tile_fit_mode=${encodeURIComponent(byId("tileFitMode").value)}&v=${Date.now()}`;
   updateCropOverlay();
   updateCropStatus();
   if (!byId("cropEditor").open) byId("cropEditor").showModal();
@@ -651,7 +683,7 @@ function updateCorrectionControls() {
 function updateMatchingPresetControls() {
   const fast = byId("matchingAlgorithm").value === "fast_sparse";
   const fixedControls = {
-    sourceReuseLimit: "unlimited",
+    sourceReuseLimit: "one",
     sparseCandidateCount: "30",
     sparseFallback: "none",
     descriptorMode: "4x4",
@@ -934,7 +966,7 @@ function effectiveComparisonSettings(paper) {
     cell_limit: byId("cellLimit").value ? Number(byId("cellLimit").value) : null,
     matching_algorithm: fast ? "sparse" : byId("matchingAlgorithm").value,
     matching_preset: fast ? "fast_sparse" : null,
-    source_reuse_limit: fast ? "unlimited" : byId("sourceReuseLimit").value,
+    source_reuse_limit: fast ? "one" : byId("sourceReuseLimit").value,
     swap_iteration_limit: 100,
     sparse_candidate_count: fast ? 30 : (byId("sparseCandidateCount")?.value ? Number(byId("sparseCandidateCount").value) : 20),
     sparse_fallback: fast ? "none" : (byId("sparseFallback")?.value || "greedy_swaps"),
@@ -1242,7 +1274,7 @@ async function setExplicitRotation(quarterTurns) {
     updateCropOverlay();
     updateCropStatus();
     invalidateLocalState("source rotation changed");
-    byId("cropImage").src = `/api/thumbnail/${encodeURIComponent(item.id)}?tile_shape=${encodeURIComponent(byId("tileShape").value)}&tile_fit_mode=${encodeURIComponent(byId("tileFitMode").value)}&v=${Date.now()}`;
+    byId("cropImage").src = `/api/thumbnail/${encodeURIComponent(item.id)}?tile_shape=${encodeURIComponent(effectiveTileShape())}&tile_fit_mode=${encodeURIComponent(byId("tileFitMode").value)}&v=${Date.now()}`;
   } catch (error) {
     showNotice(error.message, "error");
   }

@@ -187,7 +187,7 @@ class T9WorkflowTests(unittest.TestCase):
         target = self.candidate_ids[0]
         job_id, result = self.compare(
             [target], matching_preset="fast_sparse", matching_algorithm="sparse",
-            source_reuse_limit="unlimited", sparse_candidate_count=30,
+            source_reuse_limit="one", sparse_candidate_count=30,
             sparse_fallback="none", descriptor_mode="4x4", correction_strength=0.0,
         )
         candidate = next(row for row in result["results"] if row["target_id"] == target)
@@ -200,7 +200,7 @@ class T9WorkflowTests(unittest.TestCase):
         self.assertEqual(settings["sparse_candidate_count"], 30)
         self.assertEqual(settings["descriptor_mode"], "4x4")
         self.assertEqual(settings["correction_strength"], 0.0)
-        self.assertEqual(settings["source_reuse_limit"], "unlimited")
+        self.assertEqual(settings["source_reuse_limit"], "one")
         self.assertEqual(settings["sparse_fallback"], "none")
         self.assertEqual(solver["algorithm_identity"], "sparse-retained-graph")
         self.assertEqual(solver["optimality_scope"], "retained_sparse_graph")
@@ -208,12 +208,12 @@ class T9WorkflowTests(unittest.TestCase):
         self.assertEqual(solver["exact_fallback_used"], False)
         self.assertEqual(solver["expansion_time_limit_seconds"], 30.0)
         self.assertEqual(solver["solver_time_limit_seconds"], 30.0)
-        self.assertFalse(solver["sparse_expansion_budget_applies"])
-        self.assertFalse(solver["sparse_solver_budget_applies"])
+        self.assertTrue(solver["sparse_expansion_budget_applies"])
+        self.assertTrue(solver["sparse_solver_budget_applies"])
         self.assertIn("not preempted", solver["sparse_budget_enforcement"])
         self.assertIn("before detailed costs", solver["sparse_expansion_budget_scope"])
         self.assertIn("detailed retained-edge costs", solver["sparse_budget_excludes"])
-        self.assertEqual(solver["edge_count"], len(frozen["cells"]) * len(self.pool_ids))
+        self.assertLessEqual(solver["edge_count"], len(frozen["cells"]) * len(self.pool_ids))
         self.assertEqual(candidate["distinct_sources_used"],
                          len(set(candidate["assigned_source_ids"])))
         self.assertEqual(candidate["repeated_source_counts"], [
@@ -270,13 +270,17 @@ class T9WorkflowTests(unittest.TestCase):
         self.assertEqual(rendered["result"]["compression_level"], 2)
 
     def test_fast_preset_rejects_conflicting_explicit_values(self):
-        status, response = self.request("POST", "/api/compare", {
-            "candidate_ids": [self.candidate_ids[0]], "width": 12, "height": 12,
-            "matching_preset": "fast_sparse", "matching_algorithm": "sparse",
-            "sparse_candidate_count": 20,
-        })
-        self.assertEqual(status, 400)
-        self.assertIn("conflicts with the fast_sparse preset", response["error"])
+        conflicts = ({"sparse_candidate_count": 20},
+                     {"source_reuse_limit": "unlimited"})
+        for conflict in conflicts:
+            with self.subTest(conflict=conflict):
+                status, response = self.request("POST", "/api/compare", {
+                    "candidate_ids": [self.candidate_ids[0]], "width": 12, "height": 12,
+                    "matching_preset": "fast_sparse", "matching_algorithm": "sparse",
+                    **conflict,
+                })
+                self.assertEqual(status, 400)
+                self.assertIn("conflicts with the fast_sparse preset", response["error"])
 
     def test_source_mutation_after_preview_is_rejected_before_render(self):
         target = self.candidate_ids[0]

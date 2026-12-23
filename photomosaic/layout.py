@@ -32,12 +32,14 @@ class NominalShape(str, Enum):
     SQUARE = "square"
     LANDSCAPE_3_2 = "3:2"
     PORTRAIT_2_3 = "2:3"
+    PORTRAIT_3_4 = "3:4"
 
 
 TILE_SHAPE_ASPECTS = {
     NominalShape.SQUARE: 1.0,
     NominalShape.LANDSCAPE_3_2: 3.0 / 2.0,
     NominalShape.PORTRAIT_2_3: 2.0 / 3.0,
+    NominalShape.PORTRAIT_3_4: 3.0 / 4.0,
 }
 
 
@@ -209,6 +211,7 @@ class TileShape(str, Enum):
     SQUARE = "square"
     LANDSCAPE_3_2 = "3:2"
     PORTRAIT_2_3 = "2:3"
+    PORTRAIT_3_4 = "3:4"
 
 
 def normalize_nominal_shape(shape: str | NominalShape | TileShape) -> NominalShape:
@@ -225,9 +228,10 @@ def normalize_nominal_shape(shape: str | NominalShape | TileShape) -> NominalSha
         "landscape": NominalShape.LANDSCAPE_3_2,
         "2:3": NominalShape.PORTRAIT_2_3,
         "portrait": NominalShape.PORTRAIT_2_3,
+        "3:4": NominalShape.PORTRAIT_3_4,
     }
     if text not in aliases:
-        raise LayoutError("Tile shape must be one of: square, 3:2, 2:3")
+        raise LayoutError("Tile shape must be one of: square, 3:2, 2:3, 3:4")
     return aliases[text]
 
 
@@ -579,7 +583,9 @@ def retained_area_fraction(width: int, height: int, nominal_aspect: float) -> fl
     return compute_crop(width, height, nominal_aspect).retained_fraction
 
 
-def select_tile_shape(sources: Iterable[np.ndarray | tuple[int, int]]) -> ShapeSelection:
+def select_tile_shape(sources: Iterable[np.ndarray | tuple[int, int]],
+                      output_aspect: float | None = None) -> ShapeSelection:
+    """Match output ratio exactly; otherwise rank by log-distance, mean retained area, then square, 3:2, 2:3, 3:4."""
     dimensions: list[tuple[int, int]] = []
     for source in sources:
         if isinstance(source, np.ndarray):
@@ -598,18 +604,28 @@ def select_tile_shape(sources: Iterable[np.ndarray | tuple[int, int]]) -> ShapeS
         raise LayoutError("Cannot select a tile shape for an empty eligible pool")
 
     retained: dict[str, float] = {}
-    for shape in (NominalShape.SQUARE,
-                  NominalShape.LANDSCAPE_3_2,
-                  NominalShape.PORTRAIT_2_3):
+    shapes = tuple(TILE_SHAPE_ASPECTS)
+    for shape in shapes:
         retained[shape.value] = float(np.mean([
             retained_area_fraction(width, height, TILE_SHAPE_ASPECTS[shape])
             for width, height in dimensions
         ]))
-    # Tie order is intentional and documented: square, 3:2, 2:3.
-    selected = max((NominalShape.SQUARE,
-                    NominalShape.LANDSCAPE_3_2,
-                    NominalShape.PORTRAIT_2_3),
-                   key=lambda shape: (retained[shape.value], -list(TILE_SHAPE_ASPECTS).index(shape)))
+    if output_aspect is None:
+        selected = max(shapes, key=lambda shape: (
+            retained[shape.value], -shapes.index(shape),
+        ))
+    else:
+        output_aspect = validate_nominal_aspect(output_aspect)
+        exact = [shape for shape in shapes
+                 if TILE_SHAPE_ASPECTS[shape] == output_aspect]
+        if exact:
+            selected = exact[0]
+        else:
+            selected = min(shapes, key=lambda shape: (
+                abs(math.log(TILE_SHAPE_ASPECTS[shape] / output_aspect)),
+                -retained[shape.value],
+                shapes.index(shape),
+            ))
     return ShapeSelection(selected, TILE_SHAPE_ASPECTS[selected], retained)
 
 
@@ -760,7 +776,10 @@ def build_layout(target: np.ndarray,
                                   settings.tile_fit_mode)
 
     if settings.tile_shape == "auto" or isinstance(settings.tile_shape, TileShape) and settings.tile_shape == TileShape.AUTO:
-        shape = select_tile_shape(sources)
+        effective_aspect = (target_width / target_height
+                            if settings.fit_mode == "keep_target_shape"
+                            else output_width / output_height)
+        shape = select_tile_shape(sources, effective_aspect)
     else:
         selected = normalize_nominal_shape(settings.tile_shape)
         shape = ShapeSelection(selected, TILE_SHAPE_ASPECTS[selected], {})
