@@ -134,14 +134,29 @@ EXIF orientation is applied before that step and original files are unchanged.
 See `python -m photomosaic compare --help` and `score --help` for tile shape,
 cell limit, blending and single-target scoring.
 
+Matching modes expose Exact as the quality reference and Fast Approximate,
+Greedy Approximate, or Sparse Approximate for larger pools. Sparse mode is
+available through the API and UI with an explicit candidate count and fallback;
+it does not silently change to exact matching. Repeated-source use remains
+"once per source" by default; advanced reuse settings are separate.
+
+The private session cache stores thumbnails and compact immutable descriptor
+payloads, with bounded session storage and automatic cleanup. Cache keys include
+source content, normalization, EXIF/container orientation, effective rotation,
+fixed crop, tile aspect, fit, blend/correction, image/descriptor mode, chunk
+settings, cost and correction versions. Full-resolution RGB pixels are never
+persisted in the descriptor cache. Cache entries are invalidated when source
+content or descriptor-affecting settings change.
+
 The Python API also accepts `AssignmentSettings(matching_algorithm="greedy")`
 for preview building and target ranking, or `matching_algorithm="greedy"` in
 `solve_assignment`. Exact remains the default. Greedy sorts the existing full
 cost matrix by cost, cell index, and source ID, and uses each source at most
 once; its result need not be optimal. Reuse settings other than `"one"` and
 other assignment algorithms are not supported. Assignment results include the
-algorithm and its version; assignment IDs now use `assignment-v2` and differ
-from Stage 1 IDs, including for exact results. The CLI and UI remain exact-only.
+algorithm and its version; assignment IDs use `assignment-v2` and differ from
+Stage 1 IDs, including for exact results. The CLI is exact-only; the browser
+exposes exact and approximate matching presets.
 
 Width and height are explicit output pixels; DPI determines physical size.
 The app selects the largest regular grid within the eligible source count and

@@ -407,6 +407,107 @@ class PrivateAnalysisCache:
             self._remove_entry(entry)
             return None
 
+    def _descriptor_key(self, descriptor_key: object) -> str:
+        def normalize(value):
+            if isinstance(value, dict):
+                return {str(key): normalize(item) for key, item in sorted(value.items())}
+            if isinstance(value, (tuple, list)):
+                return [normalize(item) for item in value]
+            if isinstance(value, np.generic):
+                value = value.item()
+            if isinstance(value, float):
+                return value.hex()
+            if isinstance(value, bytes):
+                return {"bytes_hex": value.hex()}
+            return value
+
+        encoded = json.dumps(normalize(descriptor_key), sort_keys=True,
+                             separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def descriptor_cache_stats(self) -> dict:
+        entries = [entry for entry in self.entries_dir.glob("descriptor-*") if entry.is_dir()]
+        payload_bytes = sum(self._entry_bytes(entry) for entry in entries)
+        descriptor_bytes = sum(
+            path.stat().st_size for path in entries
+            for path in path.rglob("descriptor.bin")
+        )
+        return {
+            "hits": getattr(self, "_descriptor_hits", 0),
+            "misses": getattr(self, "_descriptor_misses", 0),
+            "entries": len(entries),
+            "bytes": descriptor_bytes,
+            "storage_bytes": payload_bytes,
+        }
+
+    def get_descriptor(self, descriptor_key: object) -> bytes | None:
+        key = self._descriptor_key(descriptor_key)
+        entry = self.entries_dir / f"descriptor-{key}"
+        payload_path = entry / "descriptor.bin"
+        metadata_path = entry / "metadata.json"
+        if not payload_path.is_file() or not metadata_path.is_file():
+            self._descriptor_misses = getattr(self, "_descriptor_misses", 0) + 1
+            return None
+        try:
+            metadata = json.loads(metadata_path.read_text("utf-8"))
+            payload = payload_path.read_bytes()
+            if (metadata.get("cache_key") != key
+                    or not isinstance(payload, bytes)
+                    or len(payload) not in (
+                        8, 32, 128, 24, 96, 384,
+                        168, 504,
+                    )):
+                raise ValueError("descriptor payload is stale")
+            self._descriptor_hits = getattr(self, "_descriptor_hits", 0) + 1
+            os.utime(entry, None)
+            return payload
+        except (OSError, ValueError, json.JSONDecodeError):
+            self._remove_entry(entry)
+            self._descriptor_misses = getattr(self, "_descriptor_misses", 0) + 1
+            return None
+
+    def put_descriptor(self, descriptor_key: object, payload: bytes,
+                       content_hash: str | None = None) -> bool:
+        if not isinstance(payload, bytes):
+            return False
+        valid_lengths = (
+            8, 32, 128, 24, 96, 384,
+            168, 504,
+        )
+        if len(payload) not in valid_lengths:
+            return False
+        key = self._descriptor_key(descriptor_key)
+        entry = self.entries_dir / f"descriptor-{key}"
+        metadata_bytes = json.dumps(
+            {"cache_key": key, "kind": "compact_descriptor",
+             "content_hash": content_hash},
+            sort_keys=True,
+        ).encode("utf-8")
+        added = len(payload) + len(metadata_bytes)
+        while added + self._session_bytes > self.storage_limit:
+            descriptors = [item for item in self.entries_dir.glob("descriptor-*")
+                          if item.is_dir() and item != entry]
+            if not descriptors:
+                return False
+            oldest = min(descriptors, key=lambda item: item.stat().st_mtime)
+            self._remove_entry(oldest)
+        try:
+            entry.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(entry, 0o700)
+            payload_tmp = entry / "descriptor.bin.tmp"
+            metadata_tmp = entry / "metadata.json.tmp"
+            payload_tmp.write_bytes(payload)
+            os.chmod(payload_tmp, 0o600)
+            metadata_tmp.write_bytes(metadata_bytes)
+            os.chmod(metadata_tmp, 0o600)
+            payload_tmp.replace(entry / "descriptor.bin")
+            metadata_tmp.replace(metadata_path := entry / "metadata.json")
+            self._session_bytes += added
+            return True
+        except (OSError, ValueError, MemoryError):
+            self._remove_entry(entry)
+            return False
+
     def invalidate(self, content_hash: str | None = None) -> int:
         if content_hash is None:
             entries = [entry for entry in self.entries_dir.iterdir() if entry.is_dir()]
@@ -426,7 +527,9 @@ class PrivateAnalysisCache:
             try:
                 metadata = json.loads(metadata_path.read_text("utf-8"))
                 record = metadata.get("record", {})
-                if record.get("content_hash") == content_hash:
+                descriptor_hash = metadata.get("content_hash")
+                if (record.get("content_hash") == content_hash
+                        or descriptor_hash == content_hash):
                     entry_bytes = self._entry_bytes(entry)
                     shutil.rmtree(entry, ignore_errors=True)
                     self._session_bytes = max(0, self._session_bytes - entry_bytes)

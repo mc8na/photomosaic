@@ -903,8 +903,8 @@ function effectiveComparisonSettings(paper) {
     matching_algorithm: byId("matchingAlgorithm").value,
     source_reuse_limit: byId("sourceReuseLimit").value,
     swap_iteration_limit: 100,
-    sparse_candidate_count: 20,
-    sparse_fallback: "greedy_swaps",
+    sparse_candidate_count: byId("sparseCandidateCount")?.value ? Number(byId("sparseCandidateCount").value) : 20,
+    sparse_fallback: byId("sparseFallback")?.value || "exact",
     descriptor_mode: byId("descriptorMode").value,
     image_mode: byId("imageMode").value,
     correction_method: byId("correctionMethod").value,
@@ -1467,7 +1467,7 @@ function bindEvents() {
   };
   byId("tileShape").addEventListener("change", resetCropSettings);
   byId("tileFitMode").addEventListener("change", resetCropSettings);
-  ["paperWidth", "paperHeight", "fitMode", "tileFitMode", "dpi", "tileShape", "cellLimit", "blend", "matchingAlgorithm", "sourceReuseLimit", "imageMode", "descriptorMode", "correctionMethod", "correctionScope"].forEach((id) => {
+  ["paperWidth", "paperHeight", "fitMode", "tileFitMode", "dpi", "tileShape", "cellLimit", "blend", "matchingAlgorithm", "sourceReuseLimit", "sparseCandidateCount", "sparseFallback", "imageMode", "descriptorMode", "correctionMethod", "correctionScope"].forEach((id) => {
     byId(id).addEventListener("input", () => {
       if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
       if (id === "imageMode") updateCorrectionControls();

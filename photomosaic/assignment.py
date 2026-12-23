@@ -225,6 +225,12 @@ def source_from_pool_item(item: object) -> SourceImage:
             raise LayoutError(str(exc)) from exc
     if rgb is None:
         raise LayoutError("Source item needs decoded RGB pixels")
+    verifier = getattr(item, "verify", None)
+    if callable(verifier):
+        try:
+            verifier()
+        except Exception as exc:
+            raise LayoutError(str(exc)) from exc
     return SourceImage(source_item_id(item), rgb)
 
 
@@ -1720,7 +1726,8 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                               descriptor_cache: dict | None = None,
                               descriptor_cache_limit: int = 262144,
                               descriptor_cache_stats: dict | None = None,
-                              cost_profile: dict | None = None) -> CostCalculation:
+                              cost_profile: dict | None = None,
+                              persistent_descriptor_cache: object | None = None) -> CostCalculation:
     """Build exact costs without retaining every pool item's full RGB array."""
     if settings is None:
         settings = AssignmentSettings()
@@ -1926,11 +1933,18 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                             crop_index, crop.position,
                             crop.bounds.x0, crop.bounds.y0, crop.bounds.x1, crop.bounds.y1,
                             int(cell.width), int(cell.height),
-                            layout.tile_fit_mode, float(layout.grid.nominal_aspect).hex(),
+                            layout.tile_fit_mode,
                             CORRECTION_VERSION, matching_method, matching_strength.hex(),
-                            int(settings.descriptor_chunk_pixels), mean_key,
+                            int(settings.descriptor_chunk_pixels),
+                            float(layout.grid.nominal_aspect).hex(), mean_key,
                         )
                         payload = descriptor_cache.get(descriptor_key)
+                        persistent_hit = False
+                        if payload is None and persistent_descriptor_cache is not None:
+                            getter = getattr(persistent_descriptor_cache, "get_descriptor", None)
+                            if callable(getter):
+                                payload = getter(descriptor_key)
+                                persistent_hit = payload is not None
                         if payload is None:
                             descriptor = None
                         elif settings.descriptor_mode == "multiscale":
@@ -1970,6 +1984,19 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                             _insert_descriptor_cache(descriptor_cache, descriptor_key, descriptor,
                                                      int(descriptor_cache_limit),
                                                      descriptor_cache_stats)
+                        if persistent_descriptor_cache is not None:
+                            if descriptor is not None:
+                                if isinstance(descriptor, tuple):
+                                    persistent_payload = b"".join(
+                                        np.ascontiguousarray(scale).tobytes()
+                                        for scale in descriptor
+                                    )
+                                else:
+                                    persistent_payload = np.ascontiguousarray(descriptor).tobytes()
+                                putter = getattr(persistent_descriptor_cache, "put_descriptor", None)
+                                if callable(putter):
+                                    putter(descriptor_key, persistent_payload,
+                                           getattr(ordered[source_index], "content_hash", None))
                     cost_started = time.perf_counter()
                     if settings.descriptor_mode == "multiscale":
                         target_descriptor = tuple(scale[cell_index]
@@ -2036,14 +2063,16 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                   descriptor_cache: dict | None = None,
                                   descriptor_cache_limit: int = 262144,
                                   descriptor_cache_stats: dict | None = None,
-                                  cost_profile: dict | None = None) -> PreviewData:
+                                  cost_profile: dict | None = None,
+                                  persistent_descriptor_cache: object | None = None) -> PreviewData:
     calculation = calculate_costs_from_items(layout, target, items, settings,
                                              cancel_event=cancel_event,
                                              progress_callback=progress_callback,
                                              descriptor_cache=descriptor_cache,
                                              descriptor_cache_limit=descriptor_cache_limit,
                                              descriptor_cache_stats=descriptor_cache_stats,
-                                             cost_profile=cost_profile)
+                                             cost_profile=cost_profile,
+                                             persistent_descriptor_cache=persistent_descriptor_cache)
     assignment_started = time.perf_counter()
     effective_settings = settings if settings is not None else AssignmentSettings()
     assignment = solve_assignment(layout, target_id, calculation,

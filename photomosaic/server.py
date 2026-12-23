@@ -1027,7 +1027,8 @@ class LocalAppBackend:
                                                         progress_callback=target_progress,
                                                         descriptor_cache=job["descriptor_cache"],
                                                         descriptor_cache_stats=job["descriptor_cache_stats"],
-                                                        cost_profile=job["cost_profile"])
+                                                        cost_profile=job["cost_profile"],
+                                                        persistent_descriptor_cache=session.cache)
                 job["previews"][target.source_id] = replace(preview, cost_calculation=None)
                 assignment = preview.assignment
                 layout_summary = self._layout_summary(layout, assignment)
@@ -1059,6 +1060,12 @@ class LocalAppBackend:
             descriptor_stats["bytes"] = sum(
                 len(value) for value in job.get("descriptor_cache", {}).values()
             )
+            persistent_stats = session.cache.descriptor_cache_stats()
+            descriptor_stats["persistent_entries"] = persistent_stats["entries"]
+            descriptor_stats["persistent_bytes"] = persistent_stats["bytes"]
+            descriptor_stats["persistent_storage_bytes"] = persistent_stats["storage_bytes"]
+            descriptor_stats["persistent_hits"] = persistent_stats["hits"]
+            descriptor_stats["persistent_misses"] = persistent_stats["misses"]
             job["result"] = {
                 "status": "complete" if complete else "cancelled",
                 "candidate_count": len(candidates),

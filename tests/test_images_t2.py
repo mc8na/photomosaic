@@ -82,6 +82,28 @@ class T2PoolAndCacheTests(unittest.TestCase):
         finally:
             cache.cleanup()
 
+    def test_persistent_descriptor_payload_hit_miss_and_invalidation(self):
+        cache = photomosaic.PrivateAnalysisCache(storage_limit=1024 * 1024)
+        try:
+            key = ("descriptor-v4", "cost-v2", "4x4", "full_color",
+                   "hash-a", "fixed-crop")
+            payload = np.arange(48, dtype=np.float64).tobytes()
+            self.assertTrue(cache.put_descriptor(key, payload, "hash-a"))
+            self.assertEqual(cache.get_descriptor(key), payload)
+            stats = cache.descriptor_cache_stats()
+            self.assertEqual(stats["hits"], 1)
+            self.assertEqual(stats["entries"], 1)
+            self.assertEqual(stats["bytes"], 384)
+
+            self.assertIsNone(cache.get_descriptor(("miss",)))
+            self.assertEqual(cache.invalidate("hash-a"), 1)
+            self.assertIsNone(cache.get_descriptor(key))
+            stats = cache.descriptor_cache_stats()
+            self.assertEqual(stats["entries"], 0)
+            self.assertEqual(stats["bytes"], 0)
+        finally:
+            cache.cleanup()
+
     def test_broken_files_do_not_stop_other_files(self):
         broken = self.root / "broken.jpg"
         broken.write_bytes(b"not an image")
