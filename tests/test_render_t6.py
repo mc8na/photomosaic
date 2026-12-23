@@ -448,12 +448,13 @@ class T6RenderTests(unittest.TestCase):
             }
             self.assertEqual(counts, expected)
 
-    def test_memory_preflight_rejects_before_source_decode(self):
+    def test_memory_preflight_uses_frozen_dimensions_and_rejects_before_decode(self):
         preview, _, sources = self.make_preview()
-        with self.assertRaises(photomosaic.ResourceLimitError):
-            photomosaic.estimate_render_resources(
-                preview, photomosaic.RenderSettings(),
-            )
+        estimate = photomosaic.estimate_render_resources(
+            preview, photomosaic.RenderSettings(),
+        )
+        self.assertLess(estimate.source_working_set_bytes,
+                        photomosaic.RenderSettings().max_render_memory_bytes)
         source_id = preview.cell_assignments[0].source_id
         source = next(item for item in sources if item.source_id == source_id)
         lazy_item, counts = self._lazy_item(source, dimensions=(10_000, 10_000))

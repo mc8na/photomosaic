@@ -319,8 +319,13 @@ def validate_render_settings(preview: PreviewData,
         )
     else:
         if sources is None:
-            source_working_bytes = _dimensions_working_bytes(
-                250_000_000, 1, preview, preview.cell_assignments,
+            source_working_bytes = max(
+                (_dimensions_working_bytes(
+                    assignments[0].crop.source_width,
+                    assignments[0].crop.source_height,
+                    preview, assignments,
+                ) for assignments in assignments_by_source.values()),
+                default=0,
             )
         else:
             source_working_bytes = max(
