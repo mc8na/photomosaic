@@ -170,10 +170,15 @@ See `python -m photomosaic compare --help` and `score --help` for tile shape,
 cell limit, blending and single-target scoring.
 
 Matching modes expose Exact as the quality reference and Fast Approximate,
-Greedy Approximate, or Sparse Approximate for larger pools. Sparse mode is
-available through the API and UI with an explicit candidate count and fallback;
-it does not silently change to exact matching. Repeated-source use remains
-"once per source" by default; advanced reuse settings are separate.
+Greedy Approximate, or Sparse Approximate for larger pools. Sparse mode uses
+bounded coarse-to-fine candidate search, versioned persistent descriptors, and
+never falls back to Exact matching. Its optional greedy-swap fallback is
+restricted to retained edges. Repeated-source use remains "once per source"
+by default; finite and unlimited reuse settings are supported.
+Sparse search is capped at K=256, 100,000 retained cell/source edges, and 30
+seconds each for graph-feasibility expansion and assignment solving. A result
+optimizes only the retained graph; it is not claimed to be the global Exact
+optimum. Exhausted budgets and proven graph infeasibility fail explicitly.
 
 The app keeps normalized thumbnails and compact immutable descriptors in a
 private, versioned persistent cache. On macOS its default location is

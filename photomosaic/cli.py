@@ -123,6 +123,23 @@ def _assignment_summary(assignment):
         "relaxed_rmse_diagnostic": assignment.relaxed_rmse,
         "relaxed_score_diagnostic": assignment.relaxed_relative_match_score,
         "score_version": assignment.score_version,
+        "cost_version": assignment.cost_version,
+        "descriptor_version": assignment.descriptor_version,
+        "matching_algorithm": assignment.matching_algorithm,
+        "algorithm_version": assignment.algorithm_version,
+        "source_reuse_limit": assignment.source_reuse_limit,
+        "repeated_source_counts": list(assignment.repeated_source_counts),
+        "sparse_candidate_count": assignment.sparse_candidate_count,
+        "sparse_attempted_k": list(assignment.sparse_attempted_k),
+        "sparse_final_k": assignment.sparse_final_k,
+        "sparse_edge_count": assignment.sparse_edge_count,
+        "sparse_fallback_policy": assignment.sparse_fallback_policy,
+        "sparse_fallback_used": assignment.sparse_fallback_used,
+        "sparse_max_k": assignment.sparse_max_k,
+        "sparse_edge_budget": assignment.sparse_edge_budget,
+        "sparse_expansion_time_limit_seconds": assignment.sparse_expansion_time_limit_seconds,
+        "sparse_solver_time_limit_seconds": assignment.sparse_solver_time_limit_seconds,
+        "blend_strength": assignment.blend_strength,
     }
 
 

@@ -904,7 +904,7 @@ function effectiveComparisonSettings(paper) {
     source_reuse_limit: byId("sourceReuseLimit").value,
     swap_iteration_limit: 100,
     sparse_candidate_count: byId("sparseCandidateCount")?.value ? Number(byId("sparseCandidateCount").value) : 20,
-    sparse_fallback: byId("sparseFallback")?.value || "exact",
+    sparse_fallback: byId("sparseFallback")?.value || "greedy_swaps",
     descriptor_mode: byId("descriptorMode").value,
     image_mode: byId("imageMode").value,
     correction_method: byId("correctionMethod").value,

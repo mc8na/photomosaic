@@ -92,9 +92,18 @@ def _solver_metadata(assignment, swap_limit: int | None = None) -> dict:
     return {
         "algorithm": assignment.matching_algorithm,
         "algorithm_version": assignment.algorithm_version,
+        "cost_version": assignment.cost_version,
+        "descriptor_version": assignment.descriptor_version,
         "fallback_used": assignment.sparse_fallback_used,
+        "fallback_policy": assignment.sparse_fallback_policy,
+        "candidate_count": assignment.sparse_candidate_count,
         "effective_k": assignment.sparse_final_k,
         "attempted_k": list(assignment.sparse_attempted_k),
+        "edge_count": assignment.sparse_edge_count,
+        "max_k": assignment.sparse_max_k,
+        "edge_budget": assignment.sparse_edge_budget,
+        "expansion_time_limit_seconds": assignment.sparse_expansion_time_limit_seconds,
+        "solver_time_limit_seconds": assignment.sparse_solver_time_limit_seconds,
         "swaps": assignment.swap_count,
         "swap_limit": swap_limit,
         "image_mode": assignment.image_mode,
@@ -102,6 +111,7 @@ def _solver_metadata(assignment, swap_limit: int | None = None) -> dict:
         "correction_method": assignment.correction_method,
         "correction_scope": assignment.correction_scope,
         "correction_version": assignment.correction_version,
+        "blend_strength": assignment.blend_strength,
         "reuse_limit": assignment.source_reuse_limit,
         "repeated_source_counts": list(assignment.repeated_source_counts),
     }
@@ -905,7 +915,7 @@ class LocalAppBackend:
             source_reuse_limit = _require_choice(payload, "source_reuse_limit", ("one", "two", "three", "unlimited"), "one")
             swap_iteration_limit = _require_integer(payload, "swap_iteration_limit", 100, 0)
             sparse_candidate_count = _require_integer(payload, "sparse_candidate_count", 20, 1)
-            sparse_fallback = _require_choice(payload, "sparse_fallback", ("exact", "greedy_swaps", "none"), "exact")
+            sparse_fallback = _require_choice(payload, "sparse_fallback", ("greedy_swaps", "none"), "greedy_swaps")
             descriptor_mode = _require_choice(payload, "descriptor_mode", ("4x4", "multiscale"), "4x4")
             image_mode = _require_choice(payload, "image_mode", ("full_color", "grayscale"), "full_color")
             correction_method = _require_choice(payload, "correction_method", ("linear_blend", "lab_mean_shift"), "linear_blend")

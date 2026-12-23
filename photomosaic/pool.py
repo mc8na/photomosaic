@@ -603,6 +603,7 @@ class PrivateAnalysisCache:
                     or not isinstance(payload, bytes)
                     or len(payload) not in (
                         8, 32, 128, 24, 96, 384,
+                        40, 120,
                         168, 504,
                     )):
                 raise ValueError("descriptor payload is stale")
@@ -625,6 +626,7 @@ class PrivateAnalysisCache:
             return False
         valid_lengths = (
             8, 32, 128, 24, 96, 384,
+            40, 120,
             168, 504,
         )
         if len(payload) not in valid_lengths:

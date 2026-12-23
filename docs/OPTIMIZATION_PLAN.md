@@ -24,7 +24,7 @@ Use the repository's existing settings/data-class patterns. The names below desc
 ```python
 matching_algorithm: Literal["exact", "greedy", "greedy_swaps", "sparse"] = "exact"
 sparse_candidate_count: int = 20
-sparse_fallback: Literal["greedy_swaps", "exact", "none"] = "exact"
+sparse_fallback: Literal["greedy_swaps", "none"] = "greedy_swaps"
 swap_iteration_limit: int = 100
 image_mode: Literal["full_color", "grayscale"] = "full_color"
 descriptor_mode: Literal["4x4", "multiscale"] = "4x4"
@@ -41,7 +41,7 @@ The primary algorithm choice applies to the whole generation run and is persiste
 
 Other user-selectable visual/output options include 4x4 versus Multiscale descriptors, the supported correction mode and strength, source reuse limit, tile shape and fill/pad fitting, output dimensions, and target candidates. Show only controls supported by the selected settings, and reject unsupported combinations rather than silently changing them.
 
-For visual-feature development, use a fixed imported pool and target/layout fixture while iterating. Prefer the selected Fast Approximate preset; use Sparse when avoiding detailed all-pairs costs is useful, with K/fallback explicit (use `sparse_fallback="none"` when a development run must not unexpectedly fall back to exact). Keep an Exact run with identical visual settings as the reference. Stage 10 should inform the recommended Fast Approximate preset for representative workloads, not claim one solver is universally best. These are workflow recommendations, not measured speed claims; Sparse may expand K or fall back, and visual quality still requires representative examples.
+For visual-feature development, use a fixed imported pool and target/layout fixture while iterating. Prefer the selected Fast Approximate preset; use Sparse when avoiding detailed all-pairs costs is useful, with K/fallback explicit (use `sparse_fallback="none"` to fail when the retained graph cannot be assigned). Keep an Exact run with identical visual settings as the reference. Stage 10 should inform the recommended Fast Approximate preset for representative workloads, not claim one solver is universally best. These are workflow recommendations, not measured speed claims; Sparse may expand K or use retained-graph greedy swaps, and visual quality still requires representative examples.
 
 ### Cost and assignment boundary
 
@@ -147,15 +147,15 @@ For full color, each scale's bin error is `2 * dL^2 + da^2 + db^2`, averaged ove
 
 ### Scope
 
-Add `matching_algorithm="sparse"` for one-use assignment. Unlike dense greedy modes, sparse must avoid computing detailed cost entries for every source/slot pair. Compute cheap coarse per-slot/per-source descriptors first, rank sources deterministically for each slot, retain the best K candidates, and compute the selected detailed objective only for graph edges. Use the same detailed objective as the configured descriptor mode; coarse ranking is candidate selection only and must not silently replace final edge costs.
+Add `matching_algorithm="sparse"`. Unlike dense greedy modes, sparse must avoid computing detailed cost entries for every source/slot pair. Compute/cache cheap coarse per-slot/per-source descriptors first, rank sources deterministically for each slot, retain the best K candidates, and compute/cache the selected detailed objective only for graph edges. Use the same detailed objective as the configured descriptor mode; coarse ranking is candidate selection only and must not silently replace final edge costs.
 
 Rank candidates using independently computed 1x1 and 2x2 descriptors, with coarse score `0.625 * C_1x1 + 0.375 * C_2x2` (the Stage 4 weights renormalized to sum to one). For each slot/source candidate pair, choose the crop with the lowest coarse score using the existing crop tie order. Retain up to K distinct source IDs per slot, then compute the full configured descriptor objective for every retained edge, selecting its best crop by that detailed objective. Coarse scores select graph edges only; they are not returned as assignment costs.
 
 Use a complete bipartite matching implementation that can consume the sparse graph (for example SciPy's sparse full bipartite matching API). Represent absent edges structurally, never as an ordinary high/zero cost. Ensure zero-cost edges remain valid; if the chosen library requires positive stored weights, use a documented order-preserving transformation and recompute/report the original objective from the untransformed costs. Apply the deterministic tie policy after matching or through a tested stable resolution method.
 
-Start at `sparse_candidate_count`. If no full matching exists, expand deterministically, for example `K = min(source_count, max(K + 1, 2*K))`, until a complete matching is found or all eligible sources are included. A complete matching at a given K is the sparse solver's result; do not expand solely to improve quality. If all-source graph construction still cannot match, report infeasibility. Then apply the configured fallback (`greedy_swaps`, `exact`, or `none`) and record whether it was used. Exact fallback may be expensive; preserve it as the default for the public workflow, but do not invoke it in tests that explicitly select `none`.
+Start at `sparse_candidate_count`. For capacity-constrained reuse, if no full matching exists, expand deterministically, for example `K = min(source_count, max(K + 1, 2*K))`, until a complete matching is found or a configured K/edge budget is exhausted. Unlimited reuse selects each cell's best retained detailed edge independently and does not expand source columns. A complete matching at a given K is the sparse solver's result; do not expand solely to improve quality. Distinguish proven infeasibility from exhausted search/time budgets. Any greedy-swap fallback remains within the retained graph and preserves capacities; Fast sparse never invokes Exact matching.
 
-The sparse graph/matcher must report attempted/final K, edge count, and fallback metadata. The first implementation supports one-use mode only. Reject reuse limits above one until Stage 8 adds capacity-aware sparse matching.
+The sparse graph/matcher reports attempted/final K, retained edge count, fallback policy/use, reuse counts, descriptor/cost versions, and fixed K/edge/time budgets (K=256, 100,000 edges, 30 seconds for expansion and solving). A result optimizes only its retained graph and is not claimed to be the global Exact optimum. Cache keys cover content identity, normalization/EXIF/frame state, crop and fit geometry, cell dimensions, descriptor mode, and correction dependencies. Source decoding is avoided when all required descriptors are cached. Tie order is deterministic for fixed source IDs, settings, NumPy/SciPy versions, and floating-point environment; cross-version reproducibility is not promised.
 
 ### Tests and done criteria
 

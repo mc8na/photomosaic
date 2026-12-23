@@ -280,7 +280,7 @@ def main() -> int:
                         choices=("one", "two", "three", "unlimited"), default="one")
     parser.add_argument("--sparse-candidate-count", type=int, default=30)
     parser.add_argument("--sparse-fallback",
-                        choices=("none", "greedy_swaps", "exact"), default="none")
+                        choices=("none", "greedy_swaps"), default="none")
     parser.add_argument("--descriptor-mode", choices=("4x4", "multiscale"), default="4x4")
     parser.add_argument("--image-mode", choices=("full_color", "grayscale"), default="full_color")
     parser.add_argument("--cell-limit", type=int, default=300)

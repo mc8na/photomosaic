@@ -169,12 +169,16 @@ class T4AssignmentTests(unittest.TestCase):
     def test_sparse_settings_coarse_score_and_deterministic_candidate_expansion(self):
         defaults = photomosaic.AssignmentSettings(matching_algorithm="sparse")
         self.assertEqual((defaults.sparse_candidate_count, defaults.sparse_fallback),
-                         (20, "exact"))
+                         (20, "greedy_swaps"))
         for count in (0, -1, 1.5, True, "2"):
             with self.subTest(count=count), self.assertRaisesRegex(
                     photomosaic.LayoutError, "sparse_candidate_count"):
                 photomosaic.AssignmentSettings(sparse_candidate_count=count)
-        for fallback in ("greedy", "approximate", None):
+        with self.assertRaisesRegex(photomosaic.LayoutError, "sparse_candidate_count"):
+            photomosaic.AssignmentSettings(
+                sparse_candidate_count=photomosaic.assignment.MAX_SPARSE_K + 1,
+            )
+        for fallback in ("exact", "greedy", "approximate", None):
             with self.subTest(fallback=fallback), self.assertRaisesRegex(
                     photomosaic.LayoutError, "sparse_fallback"):
                 photomosaic.AssignmentSettings(sparse_fallback=fallback)
@@ -193,6 +197,15 @@ class T4AssignmentTests(unittest.TestCase):
         self.assertEqual(candidates, ((0, 1), (0, 1)))
         self.assertTrue(photomosaic.assignment._has_complete_sparse_matching(candidates, 3))
         self.assertFalse(photomosaic.assignment._has_complete_sparse_matching(((0,), (0,)), 2))
+        with self.assertRaisesRegex(photomosaic.LayoutError, "edge budget"):
+            photomosaic.assignment._expanded_sparse_candidates(
+                ((0, 1), (0, 1)), 2, 1, max_edges=1,
+            )
+        with self.assertRaisesRegex(photomosaic.LayoutError, "time budget"):
+            photomosaic.assignment._stable_sparse_assignment(
+                np.zeros((1, 1)), ((0,),), ("a",),
+                deadline=photomosaic.assignment.time.perf_counter() - 1,
+            )
 
     def test_sparse_matching_zero_costs_ties_rectangular_costs_and_source_order(self):
         target = np.zeros((8, 16, 3), dtype=np.uint8)
@@ -271,7 +284,8 @@ class T4AssignmentTests(unittest.TestCase):
             calculation = photomosaic.calculate_costs(layout, target, sources, settings)
         edge_count = sum(map(len, calculation.sparse_candidates))
         self.assertEqual(edge_count, 4)
-        self.assertEqual(detailed.call_count, edge_count * 3)
+        self.assertGreater(detailed.call_count, 0)
+        self.assertLess(detailed.call_count, edge_count * 3)
         self.assertEqual(np.isfinite(calculation.costs).sum(), edge_count)
         self.assertEqual(np.isnan(calculation.costs).sum(),
                          calculation.costs.size - edge_count)
@@ -309,7 +323,7 @@ class T4AssignmentTests(unittest.TestCase):
                 self.pixels = pixels.copy()
                 self.record = SimpleNamespace(
                     success=True, rgb_srgb=self.pixels.copy(),
-                    path=f"/tmp/sparse-source-{index}.jpg",
+                    path=f"/tmp/sparse-source-{index}.jpg", size=(16, 8),
                 )
                 self.content_hash = f"sparse-hash-{index}"
                 self.included = True
@@ -339,7 +353,120 @@ class T4AssignmentTests(unittest.TestCase):
         np.testing.assert_allclose(lazy.costs, direct.costs, rtol=0, atol=0, equal_nan=True)
         self.assertTrue(all(item.record.rgb_srgb is None for item in items))
 
+    def test_sparse_persistent_descriptor_hits_skip_source_decode(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 3, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+
+        class Item:
+            def __init__(self, index):
+                self.pixels = np.full_like(target, index * 50)
+                self.record = SimpleNamespace(
+                    success=True, rgb_srgb=self.pixels.copy(),
+                    path=f"/tmp/sparse-cache-source-{index}.jpg", size=(16, 8),
+                )
+                self.content_hash = f"sparse-cache-hash-{index}"
+                self.included = True
+                self.decode_calls = 0
+
+            def load_full_resolution(self):
+                self.decode_calls += 1
+                self.record.rgb_srgb = self.pixels.copy()
+                return self.record.rgb_srgb
+
+            def release_full_resolution(self):
+                self.record.rgb_srgb = None
+
+        items = [Item(index) for index in range(3)]
+        settings = photomosaic.AssignmentSettings(
+            matching_algorithm="sparse", sparse_candidate_count=2,
+        )
+        with tempfile.TemporaryDirectory() as cache_root:
+            cache = photomosaic.PrivateAnalysisCache(persistent_root=cache_root)
+            try:
+                first = photomosaic.calculate_costs_from_items(
+                    layout, target, items, settings, persistent_descriptor_cache=cache,
+                )
+                for item in items:
+                    item.record.rgb_srgb = None
+                decode_counts = tuple(item.decode_calls for item in items)
+                second = photomosaic.calculate_costs_from_items(
+                    layout, target, items, settings, persistent_descriptor_cache=cache,
+                )
+                self.assertGreater(cache.descriptor_cache_stats()["hits"], 0)
+                self.assertEqual(tuple(item.decode_calls for item in items), decode_counts)
+                self.assertEqual(first.sparse_candidates, second.sparse_candidates)
+                np.testing.assert_array_equal(first.crop_indices, second.crop_indices)
+                np.testing.assert_allclose(first.costs, second.costs, rtol=0, atol=0, equal_nan=True)
+            finally:
+                cache.cleanup()
+
+    def test_sparse_finite_and_unlimited_reuse_are_capacity_safe(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [
+            photomosaic.SourceImage("a", target.copy()),
+            photomosaic.SourceImage("b", np.full_like(target, 100)),
+        ]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 2, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        settings = photomosaic.AssignmentSettings(
+            matching_algorithm="sparse", sparse_candidate_count=1,
+            source_reuse_limit="two",
+        )
+        calculation = photomosaic.calculate_costs(layout, target, sources, settings)
+        self.assertEqual(calculation.sparse_candidates, ((0,), (0,)))
+        finite = photomosaic.solve_assignment(
+            layout, "target", calculation, matching_algorithm="sparse",
+            source_reuse_limit="two", sparse_candidate_count=1,
+        )
+        self.assertEqual([cell.source_id for cell in finite.cell_assignments], ["a", "a"])
+        self.assertEqual(finite.repeated_source_counts, (("a", 2),))
+
+        unlimited_calculation = photomosaic.calculate_costs(
+            layout, target, sources,
+            replace(settings, source_reuse_limit="unlimited"),
+        )
+        with patch("photomosaic.assignment._stable_sparse_assignment",
+                   side_effect=AssertionError("unlimited reuse must not expand solver columns")):
+            unlimited = photomosaic.solve_assignment(
+                layout, "target", unlimited_calculation,
+                matching_algorithm="sparse", source_reuse_limit="unlimited",
+                sparse_candidate_count=1,
+            )
+        self.assertEqual([cell.source_id for cell in unlimited.cell_assignments], ["a", "a"])
+        self.assertEqual(unlimited.sparse_edge_count, 2)
+        self.assertEqual(unlimited.sparse_candidate_count, 1)
+
+    def test_sparse_rejects_incomplete_solver_output(self):
+        target = np.zeros((8, 16, 3), dtype=np.uint8)
+        sources = [photomosaic.SourceImage(source_id, target.copy())
+                   for source_id in ("a", "b")]
+        layout = photomosaic.build_layout(
+            target, [(16, 8)] * 2, 16, 8,
+            photomosaic.LayoutSettings(tile_shape="square"),
+        )
+        calculation = photomosaic.calculate_costs(
+            layout, target, sources,
+            photomosaic.AssignmentSettings(matching_algorithm="sparse", sparse_candidate_count=2),
+        )
+        with patch("photomosaic.assignment._stable_sparse_assignment", return_value=(0,)):
+            with self.assertRaisesRegex(photomosaic.LayoutError, "complete assignment"):
+                photomosaic.solve_assignment(
+                    layout, "target", calculation, matching_algorithm="sparse",
+                    sparse_candidate_count=2,
+                )
+
     def test_sparse_fallback_policies_and_one_use_restriction(self):
+        augmenting = photomosaic.assignment._sparse_greedy_swaps_assignment(
+            np.array([[0.0, 1.0], [0.0, np.nan]]),
+            ((0, 1), (0,)), ("a", "b"), 0,
+        )
+        self.assertEqual(augmenting, ((1, 0), 0))
+
         target = np.zeros((8, 16, 3), dtype=np.uint8)
         sources = [photomosaic.SourceImage(source_id, target.copy())
                    for source_id in ("a", "b")]
@@ -352,10 +479,11 @@ class T4AssignmentTests(unittest.TestCase):
             dense_calculation, sparse_candidates=((0, 1), (0, 1)), sparse_attempted_k=(2,),
             sparse_final_k=2,
         )
-        fallback_ids = []
-        for fallback in ("exact", "greedy_swaps"):
+        for fallback in ("greedy_swaps",):
             with self.subTest(fallback=fallback), patch(
-                    "photomosaic.assignment._stable_sparse_assignment", return_value=None):
+                    "photomosaic.assignment._stable_sparse_assignment", return_value=None), patch(
+                    "photomosaic.assignment._stable_assignment",
+                    side_effect=AssertionError("Fast sparse must not invoke Exact")):
                 result = photomosaic.solve_assignment(
                     layout, "target", sparse_calculation, matching_algorithm="sparse",
                     sparse_candidate_count=2, sparse_fallback=fallback,
@@ -363,8 +491,6 @@ class T4AssignmentTests(unittest.TestCase):
                 self.assertEqual(result.matching_algorithm, "sparse")
                 self.assertEqual(result.sparse_fallback_used, fallback)
                 self.assertEqual(len({cell.source_id for cell in result.cell_assignments}), 2)
-                fallback_ids.append(result.assignment_id)
-        self.assertNotEqual(fallback_ids[0], fallback_ids[1])
 
         tied = replace(sparse_calculation, costs=np.zeros_like(sparse_calculation.costs))
         swapped_ids = []
@@ -389,13 +515,13 @@ class T4AssignmentTests(unittest.TestCase):
             crop_indices=np.array([[0, 255], [0, 255]], dtype=np.uint8),
             sparse_attempted_k=(1,), sparse_final_k=1,
         )
-        with self.assertRaisesRegex(photomosaic.LayoutError, "expand to all sources"):
+        with self.assertRaisesRegex(photomosaic.LayoutError, "retained graph"):
             photomosaic.solve_assignment(
                 layout, "target", incomplete,
                 matching_algorithm="sparse", sparse_candidate_count=1,
-                sparse_fallback="exact",
+                sparse_fallback="greedy_swaps",
             )
-        with self.assertRaisesRegex(photomosaic.LayoutError, "no complete matching"), patch(
+        with self.assertRaisesRegex(photomosaic.LayoutError, "failed on a feasible"), patch(
                 "photomosaic.assignment._stable_sparse_assignment", return_value=None):
             photomosaic.solve_assignment(
                 layout, "target", sparse_calculation, matching_algorithm="sparse",

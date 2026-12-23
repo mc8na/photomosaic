@@ -53,9 +53,15 @@ from .layout import (
 
 COST_VERSION = 2
 SCORE_VERSION = 1
-DESCRIPTOR_CACHE_VERSION = 4
+DESCRIPTOR_CACHE_VERSION = 5
+DESCRIPTOR_VERSION = 1
+NORMALIZATION_VERSION = 1
+COLOR_NORMALIZATION_VERSION = 1
 CORRECTION_VERSION = 1
 DESCRIPTOR_SCALE_WEIGHTS = (0.50, 0.30, 0.20)
+MAX_SPARSE_K = 256
+MAX_SPARSE_EDGE_COUNT = 100_000
+MAX_SPARSE_SOLVER_SECONDS = 30.0
 DEFAULT_COST_MATRIX_LIMIT_BYTES = 512 * 1024 * 1024
 DEFAULT_DESCRIPTOR_CHUNK_PIXELS = 262_144
 _CROP_TIE_ORDER = ("center", "start", "end")
@@ -81,7 +87,7 @@ class AssignmentSettings:
     swap_iteration_limit: int = 100
     descriptor_mode: Literal["4x4", "multiscale"] = "4x4"
     sparse_candidate_count: int = 20
-    sparse_fallback: str = "exact"
+    sparse_fallback: str = "greedy_swaps"
     image_mode: Literal["full_color", "grayscale"] = "full_color"
     correction_method: Literal["linear_blend", "lab_mean_shift"] = "linear_blend"
     correction_scope: Literal["matching", "render_only"] = "matching"
@@ -131,6 +137,7 @@ class CostCalculation:
     correction_scope: str = "matching"
     correction_version: int = CORRECTION_VERSION
     source_crop_metadata: tuple[dict, ...] = ()
+    descriptor_version: int = DESCRIPTOR_VERSION
 
 
 @dataclass(frozen=True)
@@ -173,6 +180,14 @@ class AssignmentResult:
     correction_scope: str = "matching"
     correction_version: int = CORRECTION_VERSION
     repeated_source_counts: tuple[tuple[str, int], ...] = ()
+    descriptor_version: int = DESCRIPTOR_VERSION
+    sparse_candidate_count: int | None = None
+    sparse_fallback_policy: str | None = None
+    sparse_solver_time_limit_seconds: float | None = None
+    sparse_max_k: int | None = None
+    sparse_edge_budget: int | None = None
+    sparse_expansion_time_limit_seconds: float | None = None
+    blend_strength: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -639,11 +654,93 @@ def _normalize_descriptor_cache(cache: dict) -> None:
         elif isinstance(value, bytes) and len(value) in (
             1 * 1 * 1 * 8, 2 * 2 * 1 * 8, 4 * 4 * 1 * 8,
             1 * 1 * 3 * 8, 2 * 2 * 3 * 8, 4 * 4 * 3 * 8,
+            (1 + 4) * 1 * 8, (1 + 4) * 3 * 8,
             (1 + 4 + 16) * 1 * 8, (1 + 4 + 16) * 3 * 8):
             if not np.isfinite(np.frombuffer(value, dtype=np.float64)).all():
                 raise LayoutError("Descriptor cache contains an invalid descriptor")
         else:
             raise LayoutError("Descriptor cache contains an invalid descriptor")
+
+
+def _sparse_descriptor_payload(descriptor) -> bytes:
+    values = descriptor if isinstance(descriptor, tuple) else (descriptor,)
+    return b"".join(np.ascontiguousarray(value).tobytes() for value in values)
+
+
+def _decode_sparse_descriptor(payload: bytes, kind: str,
+                              settings: AssignmentSettings):
+    channels = 1 if settings.image_mode == "grayscale" else 3
+    shapes = ((1, 1, channels), (2, 2, channels)) if kind == "coarse" else (
+        ((1, 1, channels), (2, 2, channels), (4, 4, channels))
+        if settings.descriptor_mode == "multiscale" else ((4, 4, channels),)
+    )
+    expected = sum(int(np.prod(shape)) for shape in shapes) * 8
+    if len(payload) != expected:
+        raise LayoutError("Descriptor cache contains a descriptor with the wrong size")
+    values = np.frombuffer(payload, dtype=np.float64)
+    if not np.isfinite(values).all():
+        raise LayoutError("Descriptor cache contains an invalid descriptor")
+    offset = 0
+    arrays = []
+    for shape in shapes:
+        count = int(np.prod(shape))
+        arrays.append(values[offset:offset + count].reshape(shape))
+        offset += count
+    return tuple(arrays) if len(arrays) > 1 else arrays[0]
+
+
+def _sparse_descriptor_key(source_identity: str, source_metadata: str,
+                           crop: Crop, crop_index: int, cell: CropBounds,
+                           layout: LayoutResult, settings: AssignmentSettings,
+                           kind: str, strength: float, method: str,
+                           target_mean: np.ndarray | None,
+                           target_lab_mean: np.ndarray | None) -> tuple:
+    mean = None
+    if strength:
+        dependency = target_mean if method == "linear_blend" else target_lab_mean
+        mean = tuple(float(value).hex() for value in dependency)
+    return (
+        DESCRIPTOR_CACHE_VERSION, DESCRIPTOR_VERSION, COST_VERSION, kind,
+        settings.descriptor_mode,
+        settings.image_mode, DESCRIPTOR_SCALE_WEIGHTS, source_identity,
+        source_metadata, crop_index, crop.position,
+        crop.bounds.x0, crop.bounds.y0, crop.bounds.x1, crop.bounds.y1,
+        crop.source_width, crop.source_height, int(cell.width), int(cell.height),
+        layout.tile_fit_mode, float(layout.grid.nominal_aspect).hex(),
+        CORRECTION_VERSION, settings.correction_scope, method,
+        float(strength).hex(), mean,
+        int(settings.descriptor_chunk_pixels),
+    )
+
+
+def _get_sparse_descriptor(key: tuple, kind: str, settings: AssignmentSettings,
+                           cache: dict, cache_limit: int, cache_stats: dict | None,
+                           persistent_cache: object | None):
+    payload = cache.get(key)
+    if payload is None and persistent_cache is not None:
+        getter = getattr(persistent_cache, "get_descriptor", None)
+        if callable(getter):
+            payload = getter(key)
+    descriptor = None if payload is None else _decode_sparse_descriptor(payload, kind, settings)
+    if cache_stats is not None:
+        cache_stats["hits"] = cache_stats.get("hits", 0) + (descriptor is not None)
+        cache_stats["misses"] = cache_stats.get("misses", 0) + (descriptor is None)
+    if descriptor is not None:
+        if isinstance(cache, OrderedDict) and key in cache:
+            cache.move_to_end(key)
+        if key not in cache:
+            _insert_descriptor_cache(cache, key, descriptor, cache_limit, cache_stats)
+    return descriptor
+
+
+def _put_sparse_descriptor(key: tuple, descriptor, source_identity: str,
+                           settings: AssignmentSettings, cache: dict,
+                           cache_limit: int, cache_stats: dict | None,
+                           persistent_cache: object | None) -> None:
+    _insert_descriptor_cache(cache, key, descriptor, cache_limit, cache_stats)
+    putter = getattr(persistent_cache, "put_descriptor", None)
+    if callable(putter):
+        putter(key, _sparse_descriptor_payload(descriptor), source_identity)
 
 
 def _insert_descriptor_cache(cache: dict, key: tuple, descriptor: np.ndarray,
@@ -700,6 +797,11 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
             lambda source_index: sorted_sources[source_index].rgb,
             settings, cancel_event=cancel_event,
             progress_callback=progress_callback,
+            source_shapes=tuple(source.rgb.shape[:2] for source in sorted_sources),
+            source_identities=tuple(hashlib.sha256(
+                np.ascontiguousarray(source.rgb).tobytes()).hexdigest()
+                for source in sorted_sources),
+            source_cache_metadata=tuple("normalized-rgb-array-v1" for _ in sorted_sources),
         )
     target_cell_descriptors = tuple(
         _descriptors_for_bounds(target_pixels, cell, None, 0.0,
@@ -898,10 +1000,10 @@ def _validate_solver_settings(matching_algorithm: str, source_reuse_limit: str,
 def _validate_sparse_settings(sparse_candidate_count: int, sparse_fallback: str) -> None:
     if (isinstance(sparse_candidate_count, bool)
             or not isinstance(sparse_candidate_count, Integral)
-            or sparse_candidate_count < 1):
-        raise LayoutError("sparse_candidate_count must be a positive integer")
-    if sparse_fallback not in ("exact", "greedy_swaps", "none"):
-        raise LayoutError("sparse_fallback must be 'exact', 'greedy_swaps', or 'none'")
+            or not 1 <= sparse_candidate_count <= MAX_SPARSE_K):
+        raise LayoutError(f"sparse_candidate_count must be an integer from 1 to {MAX_SPARSE_K}")
+    if sparse_fallback not in ("greedy_swaps", "none"):
+        raise LayoutError("sparse_fallback must be 'greedy_swaps' or 'none'")
 
 
 def _actual_coarse_crop_descriptors(crop: Crop, cell: CropBounds,
@@ -922,6 +1024,48 @@ def _actual_coarse_crop_descriptors(crop: Crop, cell: CropBounds,
                               target_lab_mean)
         for parts in (1, 2)
     )
+
+
+def _sparse_source_geometry(source_shape: tuple[int, int], layout: LayoutResult,
+                            item_metadata: dict) -> tuple[tuple[int, int], tuple[Crop, ...]]:
+    height, width = source_shape
+    aspect = layout.grid.nominal_aspect
+    if layout.tile_fit_mode == "pad":
+        turns = effective_rotation_quarter_turns(width, height, aspect)
+    else:
+        rotation_mode = item_metadata.get("rotation_mode", "automatic")
+        if rotation_mode not in ("automatic", "explicit"):
+            raise LayoutError("Invalid rotation_mode metadata")
+        turns = effective_rotation_quarter_turns(
+            width, height, aspect,
+            item_metadata.get("effective_rotation_quarter_turns")
+            if rotation_mode == "explicit" else None,
+        )
+    if turns % 2:
+        width, height = height, width
+    if layout.tile_fit_mode == "pad":
+        source_aspect = width / height
+        if abs(source_aspect - aspect) > 1e-12:
+            if source_aspect > aspect:
+                height = max(height, int(round(width / aspect)))
+            else:
+                width = max(width, int(round(height * aspect)))
+        options = tuple(Crop(CropBounds(0, 0, width, height), width, height,
+                             aspect, position) for position in _CROP_TIE_ORDER)
+    elif item_metadata.get("crop_mode", "automatic") == "fixed":
+        tile_aspect = item_metadata.get("tile_aspect")
+        if not isinstance(tile_aspect, Real) or abs(float(tile_aspect) - aspect) > 1e-9:
+            raise LayoutError("Fixed crop is incompatible with the selected tile aspect")
+        fixed = fixed_crop_bounds(
+            width, height, aspect, item_metadata.get("crop_x"),
+            item_metadata.get("crop_y"), item_metadata.get("crop_width"),
+            item_metadata.get("crop_height"),
+        )
+        options = (Crop(fixed, width, height, aspect, "fixed"),)
+    else:
+        crops = {crop.position: crop for crop in all_crop_positions(width, height, aspect)}
+        options = tuple(crops[position] for position in _CROP_TIE_ORDER)
+    return (height, width), options
 
 
 def _coarse_descriptor_cost(target_descriptors: tuple[np.ndarray, np.ndarray],
@@ -978,7 +1122,7 @@ def _has_complete_sparse_matching(candidates: Sequence[Sequence[int]],
         columns = []
         for row, choices in enumerate(candidates):
             for source_index in choices:
-                start = capacity_offset(source_index, capacities)
+                start = node_offsets[source_index]
                 for node_index in range(start, start + capacities[source_index]):
                     rows.append(row)
                     columns.append(node_index)
@@ -994,18 +1138,32 @@ def capacity_offset(source_index: int, capacities: Sequence[int]) -> int:
 
 def _expanded_sparse_candidates(rankings: Sequence[Sequence[int]], source_count: int,
                                 initial_k: int,
-                                capacities: Sequence[int] | None = None
+                                capacities: Sequence[int] | None = None,
+                                max_edges: int = MAX_SPARSE_EDGE_COUNT,
+                                time_limit_seconds: float = MAX_SPARSE_SOLVER_SECONDS
                                 ) -> tuple[tuple[tuple[int, ...], ...], tuple[int, ...]]:
-    candidate_count = min(source_count, int(initial_k))
+    candidate_count = min(source_count, int(initial_k), MAX_SPARSE_K)
+    maximum_k = min(source_count, MAX_SPARSE_K)
+    deadline = time.perf_counter() + time_limit_seconds
     attempted = []
     while True:
+        if time.perf_counter() >= deadline:
+            raise LayoutError("Sparse expansion time budget exhausted before feasibility")
+        edge_count = len(rankings) * candidate_count
+        if edge_count > max_edges:
+            raise LayoutError("Sparse retained-edge budget exhausted before feasibility")
         attempted.append(candidate_count)
         candidates = tuple(tuple(row[:candidate_count]) for row in rankings)
-        if _has_complete_sparse_matching(candidates, source_count, capacities):
+        has_matching = _has_complete_sparse_matching(candidates, source_count, capacities)
+        if time.perf_counter() >= deadline:
+            raise LayoutError("Sparse expansion time budget exhausted before feasibility")
+        if has_matching:
             return candidates, tuple(attempted)
         if candidate_count == source_count:
-            return candidates, tuple(attempted)
-        candidate_count = min(source_count, max(candidate_count + 1, 2 * candidate_count))
+            raise LayoutError("Sparse candidate graph is proven infeasible after full expansion")
+        if candidate_count == maximum_k:
+            raise LayoutError("Sparse K expansion budget exhausted before feasibility")
+        candidate_count = min(maximum_k, max(candidate_count + 1, 2 * candidate_count))
 
 
 def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
@@ -1015,7 +1173,14 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
                              progress_callback: object | None = None,
                              source_release: object | None = None,
                              cost_profile: dict | None = None,
-                             source_metadata: tuple[dict, ...] = ()) -> CostCalculation:
+                             source_metadata: tuple[dict, ...] = (),
+                             source_shapes: tuple[tuple[int, int], ...] = (),
+                             source_identities: tuple[str, ...] = (),
+                             source_cache_metadata: tuple[str, ...] = (),
+                             descriptor_cache: dict | None = None,
+                             descriptor_cache_limit: int = 262144,
+                             descriptor_cache_stats: dict | None = None,
+                             persistent_descriptor_cache: object | None = None) -> CostCalculation:
     calculation_started = time.perf_counter()
     def cancelled() -> bool:
         return cancel_event is not None and bool(cancel_event.is_set())
@@ -1064,6 +1229,17 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
         for cell in bounds
     ))
     target_lab_means.setflags(write=False)
+    cache = descriptor_cache if descriptor_cache is not None else OrderedDict()
+    if not isinstance(cache, dict):
+        raise LayoutError("descriptor_cache must be a dictionary")
+    if (isinstance(descriptor_cache_limit, bool)
+            or not isinstance(descriptor_cache_limit, Integral)
+            or descriptor_cache_limit < 1):
+        raise LayoutError("descriptor_cache_limit must be an integer of at least 1")
+    _normalize_descriptor_cache(cache)
+    if descriptor_cache_stats is not None:
+        descriptor_cache_stats["bytes"] = _descriptor_cache_bytes(cache)
+        descriptor_cache_stats["entries"] = len(cache)
     crop_options = []
     ranked_rows: list[list[tuple[float, str, int]]] = [[] for _ in bounds]
     strength = float(settings.blend_strength)
@@ -1073,66 +1249,75 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
     for source_index, source_id in enumerate(source_ids):
         if cancelled():
             raise LayoutError("Cost construction cancelled")
-        source = _validate_rgb(source_loader(source_index), f"Source {source_id}")
+        item_metadata = source_metadata[source_index] if source_index < len(source_metadata) else {}
+        if source_index < len(source_shapes):
+            source_shape = source_shapes[source_index]
+        else:
+            source = _validate_rgb(source_loader(source_index), f"Source {source_id}")
+            source_shape = source.shape[:2]
+        prepared_shape, options = _sparse_source_geometry(source_shape, layout, item_metadata)
+        crop_options.append(options)
+        source_identity = (source_identities[source_index]
+                           if source_index < len(source_identities)
+                           else source_id)
+        source_key_metadata = (source_cache_metadata[source_index]
+                               if source_index < len(source_cache_metadata) else "")
+        source = None
+        prepared = None
         try:
-            item_metadata = source_metadata[source_index] if source_index < len(source_metadata) else {}
-            if layout.tile_fit_mode == "pad":
-                prepared = pad_tile_rgb(source, layout.grid.nominal_aspect)
-            else:
-                rotation_mode = item_metadata.get("rotation_mode", "automatic")
-                if rotation_mode not in ("automatic", "explicit"):
-                    raise LayoutError("Invalid rotation_mode metadata")
-                quarter_turns = effective_rotation_quarter_turns(
-                    source.shape[1], source.shape[0], layout.grid.nominal_aspect,
-                    item_metadata.get("effective_rotation_quarter_turns") if rotation_mode == "explicit" else None,
-                )
-                prepared = rotate_source_for_effective_shape(source, quarter_turns)
-            if layout.tile_fit_mode == "pad":
-                options = tuple(
-                    Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
-                         prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect, position)
-                    for position in _CROP_TIE_ORDER
-                )
-            elif item_metadata.get("crop_mode", "automatic") == "fixed":
-                tile_aspect = item_metadata.get("tile_aspect")
-                if not isinstance(tile_aspect, Real) or abs(float(tile_aspect) - layout.grid.nominal_aspect) > 1e-9:
-                    raise LayoutError("Fixed crop is incompatible with the selected tile aspect")
-                fixed = fixed_crop_bounds(prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect,
-                                          item_metadata.get("crop_x"), item_metadata.get("crop_y"),
-                                          item_metadata.get("crop_width"), item_metadata.get("crop_height"))
-                options = (Crop(fixed, prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect, "fixed"),)
-            else:
-                options = tuple(
-                (Crop(CropBounds(0, 0, prepared.shape[1], prepared.shape[0]),
-                      prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect, position)
-                 if layout.tile_fit_mode == "pad"
-                 else next(crop for crop in all_crop_positions(
-                     prepared.shape[1], prepared.shape[0], layout.grid.nominal_aspect,
-                 ) if crop.position == position))
-                for position in _CROP_TIE_ORDER
-            )
-            crop_options.append(options)
             for cell_index, cell in enumerate(bounds):
                 if cancelled():
                     raise LayoutError("Cost construction cancelled")
                 best_score = math.inf
-                for crop in options:
+                for crop_index, crop in enumerate(options):
                     if cancelled():
                         raise LayoutError("Cost construction cancelled")
-                    coarse_descriptor = _actual_coarse_crop_descriptors(
-                        crop, cell, layout.tile_fit_mode, prepared,
-                        target_means[cell_index] if matching_strength else None,
-                        matching_strength, settings.descriptor_chunk_pixels,
-                        settings.image_mode, matching_method,
+                    key = _sparse_descriptor_key(
+                        source_identity, source_key_metadata, crop, crop_index,
+                        cell, layout, settings, "coarse", matching_strength,
+                        matching_method, target_means[cell_index],
                         target_lab_means[cell_index],
                     )
+                    coarse_descriptor = _get_sparse_descriptor(
+                        key, "coarse", settings, cache, int(descriptor_cache_limit),
+                        descriptor_cache_stats, persistent_descriptor_cache,
+                    )
+                    if coarse_descriptor is None:
+                        if source is None:
+                            source = _validate_rgb(source_loader(source_index), f"Source {source_id}")
+                            if source.shape[:2] != source_shape:
+                                raise LayoutError("Source dimensions changed after descriptor-cache lookup")
+                            prepared = (pad_tile_rgb(source, layout.grid.nominal_aspect)
+                                        if layout.tile_fit_mode == "pad"
+                                        else rotate_source_for_effective_shape(
+                                            source, effective_rotation_quarter_turns(
+                                                source.shape[1], source.shape[0],
+                                                layout.grid.nominal_aspect,
+                                                item_metadata.get("effective_rotation_quarter_turns")
+                                                if item_metadata.get("rotation_mode", "automatic") == "explicit"
+                                                else None,
+                                            )))
+                            if prepared.shape[:2] != prepared_shape:
+                                raise LayoutError("Source crop geometry changed after cache lookup")
+                        coarse_descriptor = _actual_coarse_crop_descriptors(
+                            crop, cell, layout.tile_fit_mode, prepared,
+                            target_means[cell_index] if matching_strength else None,
+                            matching_strength, settings.descriptor_chunk_pixels,
+                            settings.image_mode, matching_method,
+                            target_lab_means[cell_index],
+                        )
+                        _put_sparse_descriptor(
+                            key, coarse_descriptor, source_identity, settings, cache,
+                            int(descriptor_cache_limit), descriptor_cache_stats,
+                            persistent_descriptor_cache,
+                        )
                     score = _coarse_descriptor_cost(coarse_targets[cell_index],
                                                     coarse_descriptor)
                     if score < best_score:
                         best_score = score
                 ranked_rows[cell_index].append((best_score, source_id, source_index))
         finally:
-            if callable(source_release):
+            if source is not None and callable(source_release):
                 source_release(source_index)
             if progress_callback is not None:
                 progress_callback({
@@ -1145,9 +1330,14 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
     capacities = _source_capacities(
         settings.source_reuse_limit, len(source_ids), len(bounds),
     )
-    candidates, attempted_k = _expanded_sparse_candidates(
-        rankings, len(source_ids), settings.sparse_candidate_count, capacities,
-    )
+    if settings.source_reuse_limit == "unlimited":
+        candidate_count = min(len(source_ids), settings.sparse_candidate_count)
+        candidates = tuple(tuple(row[:candidate_count]) for row in rankings)
+        attempted_k = (candidate_count,)
+    else:
+        candidates, attempted_k = _expanded_sparse_candidates(
+            rankings, len(source_ids), settings.sparse_candidate_count, capacities,
+        )
     costs = np.full((len(bounds), len(source_ids)), np.nan, dtype=np.float64)
     crop_indices = np.full((len(bounds), len(source_ids)), 255, dtype=np.uint8)
     retained_by_source = {
@@ -1159,19 +1349,17 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
             continue
         if cancelled():
             raise LayoutError("Cost construction cancelled")
-        source = _validate_rgb(source_loader(source_index),
-                               f"Source {source_ids[source_index]}")
+        item_metadata = source_metadata[source_index] if source_index < len(source_metadata) else {}
+        source_shape = (source_shapes[source_index] if source_index < len(source_shapes)
+                        else None)
+        source_identity = (source_identities[source_index]
+                           if source_index < len(source_identities)
+                           else source_ids[source_index])
+        source_key_metadata = (source_cache_metadata[source_index]
+                               if source_index < len(source_cache_metadata) else "")
+        source = None
+        prepared = None
         try:
-            item_metadata = source_metadata[source_index] if source_index < len(source_metadata) else {}
-            if layout.tile_fit_mode == "pad":
-                prepared = pad_tile_rgb(source, layout.grid.nominal_aspect)
-            else:
-                rotation_mode = item_metadata.get("rotation_mode", "automatic")
-                quarter_turns = effective_rotation_quarter_turns(
-                    source.shape[1], source.shape[0], layout.grid.nominal_aspect,
-                    item_metadata.get("effective_rotation_quarter_turns") if rotation_mode == "explicit" else None,
-                )
-                prepared = rotate_source_for_effective_shape(source, quarter_turns)
             options = crop_options[source_index]
             for cell_index in cell_indices:
                 if cancelled():
@@ -1187,17 +1375,55 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
                 for crop_index, crop in enumerate(options):
                     if cancelled():
                         raise LayoutError("Cost construction cancelled")
-                    descriptor = _actual_crop_descriptor(
-                        source, crop, cell,
-                        target_means[cell_index] if matching_strength else None,
-                        matching_strength, settings.descriptor_chunk_pixels,
-                        layout.tile_fit_mode, layout.grid.nominal_aspect,
-                        prepared_source=prepared,
-                        descriptor_mode=settings.descriptor_mode,
-                        image_mode=settings.image_mode,
-                        correction_method=matching_method,
-                        target_lab_mean=target_lab_means[cell_index],
+                    key = _sparse_descriptor_key(
+                        source_identity, source_key_metadata, crop, crop_index,
+                        cell, layout, settings, "detailed", matching_strength,
+                        matching_method, target_means[cell_index],
+                        target_lab_means[cell_index],
                     )
+                    descriptor = _get_sparse_descriptor(
+                        key, "detailed", settings, cache, int(descriptor_cache_limit),
+                        descriptor_cache_stats, persistent_descriptor_cache,
+                    )
+                    if descriptor is None:
+                        if source is None:
+                            source = _validate_rgb(source_loader(source_index),
+                                                  f"Source {source_ids[source_index]}")
+                            if source_shape is not None and source.shape[:2] != source_shape:
+                                raise LayoutError("Source dimensions changed after descriptor-cache lookup")
+                            source_shape = source.shape[:2]
+                            prepared_shape, _ = _sparse_source_geometry(
+                                source_shape, layout, item_metadata,
+                            )
+                            if layout.tile_fit_mode == "pad":
+                                prepared = pad_tile_rgb(source, layout.grid.nominal_aspect)
+                            else:
+                                prepared = rotate_source_for_effective_shape(
+                                    source, effective_rotation_quarter_turns(
+                                        source.shape[1], source.shape[0],
+                                        layout.grid.nominal_aspect,
+                                        item_metadata.get("effective_rotation_quarter_turns")
+                                        if item_metadata.get("rotation_mode", "automatic") == "explicit"
+                                        else None,
+                                    ))
+                            if prepared.shape[:2] != prepared_shape:
+                                raise LayoutError("Source crop geometry changed after cache lookup")
+                        descriptor = _actual_crop_descriptor(
+                            source, crop, cell,
+                            target_means[cell_index] if matching_strength else None,
+                            matching_strength, settings.descriptor_chunk_pixels,
+                            layout.tile_fit_mode, layout.grid.nominal_aspect,
+                            prepared_source=prepared,
+                            descriptor_mode=settings.descriptor_mode,
+                            image_mode=settings.image_mode,
+                            correction_method=matching_method,
+                            target_lab_mean=target_lab_means[cell_index],
+                        )
+                        _put_sparse_descriptor(
+                            key, descriptor, source_identity, settings, cache,
+                            int(descriptor_cache_limit), descriptor_cache_stats,
+                            persistent_descriptor_cache,
+                        )
                     candidate_cost = _descriptor_cost(
                         target_descriptor, descriptor, settings.descriptor_mode,
                     )
@@ -1206,7 +1432,7 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
                 costs[cell_index, source_index] = best_cost
                 crop_indices[cell_index, source_index] = best_crop
         finally:
-            if callable(source_release):
+            if source is not None and callable(source_release):
                 source_release(source_index)
             if progress_callback is not None:
                 progress_callback({
@@ -1254,8 +1480,10 @@ def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
 
 def _minimum_sparse_objective(rows: Sequence[int], columns: Sequence[int],
                               costs: np.ndarray, candidates: Sequence[Sequence[int]],
-                              source_ids: tuple[str, ...]
+                              source_ids: tuple[str, ...], deadline: float | None = None
                               ) -> tuple[Fraction, tuple[tuple[int, int], ...]] | None:
+    if deadline is not None and time.perf_counter() >= deadline:
+        raise LayoutError("Sparse solver time budget exhausted")
     if not rows:
         return Fraction(), ()
     column_positions = {column: index for index, column in enumerate(columns)}
@@ -1278,6 +1506,8 @@ def _minimum_sparse_objective(rows: Sequence[int], columns: Sequence[int],
         local_rows, local_columns = min_weight_full_bipartite_matching(graph)
     except ValueError:
         return None
+    if deadline is not None and time.perf_counter() >= deadline:
+        raise LayoutError("Sparse solver time budget exhausted")
     selected = tuple((rows[int(local_row)], columns[int(local_column)])
                      for local_row, local_column in zip(local_rows, local_columns))
     objective = sum((Fraction.from_float(float(costs[row, column]))
@@ -1287,14 +1517,15 @@ def _minimum_sparse_objective(rows: Sequence[int], columns: Sequence[int],
 
 def _stable_sparse_assignment(costs: np.ndarray, candidates: Sequence[Sequence[int]],
                               source_ids: tuple[str, ...],
-                              cancel_event: object | None = None
+                              cancel_event: object | None = None,
+                              deadline: float | None = None
                               ) -> tuple[int, ...] | None:
     row_count, column_count = costs.shape
     if row_count == 0 or column_count < row_count:
         return None
     available = list(range(column_count))
     optimum_result = _minimum_sparse_objective(
-        list(range(row_count)), available, costs, candidates, source_ids,
+        list(range(row_count)), available, costs, candidates, source_ids, deadline,
     )
     if optimum_result is None:
         return None
@@ -1303,6 +1534,8 @@ def _stable_sparse_assignment(costs: np.ndarray, candidates: Sequence[Sequence[i
     for row in range(row_count):
         if cancel_event is not None and bool(cancel_event.is_set()):
             raise LayoutError("Assignment solving cancelled")
+        if deadline is not None and time.perf_counter() >= deadline:
+            raise LayoutError("Sparse solver time budget exhausted")
         choice = None
         for column in sorted((candidate for candidate in candidates[row]
                               if candidate in available and np.isfinite(costs[row, candidate])),
@@ -1310,7 +1543,7 @@ def _stable_sparse_assignment(costs: np.ndarray, candidates: Sequence[Sequence[i
             remaining_columns = [item for item in available if item != column]
             remainder = _minimum_sparse_objective(
                 list(range(row + 1, row_count)), remaining_columns,
-                costs, candidates, source_ids,
+                costs, candidates, source_ids, deadline,
             )
             if remainder is None:
                 continue
@@ -1419,6 +1652,70 @@ def _greedy_swaps_assignment(costs: np.ndarray, source_ids: tuple[str, ...],
     return tuple(selected), swaps
 
 
+def _sparse_greedy_swaps_assignment(
+        costs: np.ndarray, candidates: Sequence[Sequence[int]],
+        source_ids: tuple[str, ...], swap_iteration_limit: int,
+    cancel_event: object | None = None,
+    deadline: float | None = None) -> tuple[tuple[int, ...], int] | None:
+    selected = [-1] * len(candidates)
+    owners: dict[int, int] = {}
+
+    def place(row: int, seen_columns: set[int]) -> bool:
+        if cancel_event is not None and bool(cancel_event.is_set()):
+            raise LayoutError("Assignment solving cancelled")
+        if deadline is not None and time.perf_counter() >= deadline:
+            raise LayoutError("Sparse solver time budget exhausted")
+        ordered = sorted(
+            (column for column in candidates[row] if np.isfinite(costs[row, column])),
+            key=lambda column: (float(costs[row, column]), source_ids[column], column),
+        )
+        for column in ordered:
+            if column in seen_columns:
+                continue
+            seen_columns.add(column)
+            owner = owners.get(column)
+            if owner is None or place(owner, seen_columns):
+                owners[column] = row
+                selected[row] = column
+                return True
+        return False
+
+    for row in range(len(candidates)):
+        if not place(row, set()):
+            return None
+    total = math.fsum(float(costs[row, column])
+                      for row, column in enumerate(selected))
+    swaps = 0
+    candidate_sets = tuple(set(choices) for choices in candidates)
+    while swaps < swap_iteration_limit:
+        improved = False
+        for first in range(len(selected)):
+            for second in range(first + 1, len(selected)):
+                if cancel_event is not None and bool(cancel_event.is_set()):
+                    raise LayoutError("Assignment solving cancelled")
+                if deadline is not None and time.perf_counter() >= deadline:
+                    raise LayoutError("Sparse solver time budget exhausted")
+                first_column, second_column = selected[first], selected[second]
+                if (second_column not in candidate_sets[first]
+                        or first_column not in candidate_sets[second]):
+                    continue
+                change = math.fsum((float(costs[first, second_column]),
+                                    float(costs[second, first_column]),
+                                    -float(costs[first, first_column]),
+                                    -float(costs[second, second_column])))
+                if change < -1e-12 * max(1.0, abs(total)):
+                    selected[first], selected[second] = second_column, first_column
+                    total = math.fsum((total, change))
+                    swaps += 1
+                    improved = True
+                    break
+            if improved:
+                break
+        if not improved:
+            break
+    return tuple(selected), swaps
+
+
 def _score(total_cost: float, cell_count: int) -> tuple[float, float]:
     rmse = math.sqrt(total_cost / cell_count)
     return rmse, 100.0 * max(0.0, 1.0 - rmse / 30.0)
@@ -1429,7 +1726,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
                      *, matching_algorithm: str = "exact", source_reuse_limit: str = "one",
                      swap_iteration_limit: int = 100,
                      sparse_candidate_count: int = 20,
-                     sparse_fallback: str = "exact",
+                     sparse_fallback: str = "greedy_swaps",
                      cancel_event: object | None = None) -> AssignmentResult:
     _validate_solver_settings(matching_algorithm, source_reuse_limit, swap_iteration_limit)
     _validate_sparse_settings(sparse_candidate_count, sparse_fallback)
@@ -1443,6 +1740,8 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         raise LayoutError("Assignment solving cancelled")
     if calculation.cost_version != COST_VERSION:
         raise LayoutError("Cost calculation uses an unsupported cost version")
+    if calculation.descriptor_version != DESCRIPTOR_VERSION:
+        raise LayoutError("Cost calculation uses an unsupported descriptor version")
     if calculation.descriptor_mode not in ("4x4", "multiscale"):
         raise LayoutError("Cost calculation uses an unsupported descriptor mode")
     if calculation.image_mode not in ("full_color", "grayscale"):
@@ -1486,6 +1785,8 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             for choices in sparse_candidates for column in choices)
             or any(len(set(choices)) != len(choices) for choices in sparse_candidates)):
             raise LayoutError("Sparse candidate graph contains invalid or duplicate source indices")
+        if sum(map(len, sparse_candidates)) > MAX_SPARSE_EDGE_COUNT:
+            raise LayoutError("Sparse candidate graph exceeds the retained-edge budget")
         candidate_pairs = {(row, column) for row, choices in enumerate(sparse_candidates)
                            for column in choices}
         if any(
@@ -1551,7 +1852,8 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     solver_crop_indices = calculation.crop_indices
     solver_source_ids = calculation.source_ids
     node_original_indices: tuple[int, ...] = tuple(range(len(calculation.source_ids)))
-    if source_reuse_limit != "one":
+    if (source_reuse_limit != "one"
+            and not (matching_algorithm == "sparse" and source_reuse_limit == "unlimited")):
         solver_costs, solver_crop_indices, solver_source_ids, node_original_indices = \
             _expand_capacity_nodes(costs, calculation.crop_indices,
                                    calculation.source_ids, source_reuse_limit,
@@ -1560,12 +1862,18 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     solver_sparse_candidates = sparse_candidates
     if matching_algorithm == "sparse":
         capacities = _source_capacities(source_reuse_limit, len(calculation.source_ids), costs.shape[0])
-        solver_sparse_candidates = tuple(tuple(
-            node_index
-            for source_index in choices
-            for node_index in range(capacity_offset(source_index, capacities),
-                                     capacity_offset(source_index, capacities) + capacities[source_index])
-        ) for choices in sparse_candidates)
+        if source_reuse_limit not in ("one", "unlimited"):
+            capacity_offsets = []
+            next_offset = 0
+            for capacity in capacities:
+                capacity_offsets.append(next_offset)
+                next_offset += capacity
+            solver_sparse_candidates = tuple(tuple(
+                node_index
+                for source_index in choices
+                for node_index in range(capacity_offsets[source_index],
+                                         capacity_offsets[source_index] + capacities[source_index])
+            ) for choices in sparse_candidates)
 
     if matching_algorithm == "exact":
         selected_columns = _stable_assignment(solver_costs, solver_source_ids, cancel_event)
@@ -1578,30 +1886,59 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         selected_columns = _greedy_assignment(solver_costs, solver_source_ids, cancel_event)
         swap_count = 0
     else:
-        selected_columns = _stable_sparse_assignment(
-            solver_costs, solver_sparse_candidates, solver_source_ids, cancel_event,
-        )
+        sparse_deadline = time.perf_counter() + MAX_SPARSE_SOLVER_SECONDS
+        if source_reuse_limit == "unlimited":
+            selected_columns = tuple(min(
+                choices,
+                key=lambda column: (float(solver_costs[row, column]),
+                                    solver_source_ids[column]),
+            ) for row, choices in enumerate(solver_sparse_candidates))
+        else:
+            selected_columns = _stable_sparse_assignment(
+                solver_costs, solver_sparse_candidates, solver_source_ids, cancel_event,
+                sparse_deadline,
+            )
         swap_count = 0
         if selected_columns is None:
-            if (calculation.sparse_final_k != costs.shape[1]
-                    or any(len(choices) != costs.shape[1]
-                           for choices in sparse_candidates)):
-                raise LayoutError("Sparse candidate graph must expand to all sources before fallback")
             if sparse_fallback == "none":
-                raise LayoutError("Sparse candidate graph has no complete matching")
-            if not np.isfinite(solver_costs).all():
-                raise LayoutError(
-                    "Sparse candidate graph is infeasible and fallback requires a complete detailed cost matrix"
-                )
-            if sparse_fallback == "exact":
-                selected_columns = _stable_assignment(solver_costs, solver_source_ids, cancel_event)
+                if _has_complete_sparse_matching(
+                        sparse_candidates, len(calculation.source_ids),
+                        _source_capacities(source_reuse_limit, len(calculation.source_ids), costs.shape[0])):
+                    raise LayoutError("Sparse solver failed on a feasible retained graph")
+                raise LayoutError("Sparse candidate graph is proven infeasible")
+            if source_reuse_limit == "unlimited":
+                raise LayoutError("Sparse independent selection failed on a non-empty retained graph")
             else:
-                selected_columns, swap_count = _greedy_swaps_assignment(
-                    solver_costs, solver_source_ids, swap_iteration_limit, cancel_event,
+                fallback_result = _sparse_greedy_swaps_assignment(
+                    solver_costs, solver_sparse_candidates, solver_source_ids,
+                    swap_iteration_limit, cancel_event, sparse_deadline,
                 )
+                if fallback_result is None:
+                    raise LayoutError("Sparse retained graph has no complete fallback assignment")
+                selected_columns, swap_count = fallback_result
             sparse_fallback_used = sparse_fallback
         else:
             sparse_fallback_used = None
+    if (selected_columns is None or len(selected_columns) != costs.shape[0]
+            or any(isinstance(column, bool) or not isinstance(column, Integral)
+                   or not 0 <= column < solver_costs.shape[1]
+                   for column in selected_columns)):
+        raise LayoutError("Solver did not return a complete assignment")
+    selected_counts: dict[int, int] = {}
+    for row, column in enumerate(selected_columns):
+        if not np.isfinite(solver_costs[row, column]):
+            raise LayoutError("Solver selected an edge without a finite detailed cost")
+        if matching_algorithm == "sparse" and column not in solver_sparse_candidates[row]:
+            raise LayoutError("Solver selected an edge outside the retained sparse graph")
+        source_index = node_original_indices[column]
+        selected_counts[source_index] = selected_counts.get(source_index, 0) + 1
+    if source_reuse_limit != "unlimited":
+        capacities = _source_capacities(
+            source_reuse_limit, len(calculation.source_ids), costs.shape[0],
+        )
+        if any(count > capacities[source_index]
+               for source_index, count in selected_counts.items()):
+            raise LayoutError("Solver assignment exceeds a source reuse capacity")
     cell_assignments = []
     selected_costs = []
     for cell_index, solver_source_index in enumerate(selected_columns):
@@ -1654,12 +1991,14 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     for descriptor_array in descriptor_arrays:
         cost_fingerprint.update(np.ascontiguousarray(descriptor_array).tobytes())
     cost_fingerprint.update(np.ascontiguousarray(target_means).tobytes())
+    algorithm_version = 2 if matching_algorithm == "sparse" else 1
     identity = {
         "target": target_id,
         "cost_version": COST_VERSION,
+        "descriptor_version": DESCRIPTOR_VERSION,
         "score_version": SCORE_VERSION,
         "matching_algorithm": matching_algorithm,
-        "algorithm_version": 1,
+        "algorithm_version": algorithm_version,
         "source_reuse_limit": source_reuse_limit,
         "source_ids": sorted(calculation.source_ids),
         "source_crop_metadata": sorted(calculation.source_crop_metadata,
@@ -1694,9 +2033,12 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             "sparse_candidate_count": int(sparse_candidate_count),
             "sparse_fallback": sparse_fallback,
             "sparse_fallback_used": sparse_fallback_used,
+            "sparse_max_k": MAX_SPARSE_K,
+            "sparse_edge_budget": MAX_SPARSE_EDGE_COUNT,
+            "sparse_solver_time_limit_seconds": MAX_SPARSE_SOLVER_SECONDS,
             "sparse_attempted_k": calculation.sparse_attempted_k,
             "sparse_final_k": calculation.sparse_final_k,
-            "sparse_edge_count": sum(map(len, solver_sparse_candidates)),
+            "sparse_edge_count": sum(map(len, sparse_candidates)),
         })
         if sparse_fallback_used == "greedy_swaps":
             identity["swap_iteration_limit"] = int(swap_iteration_limit)
@@ -1705,17 +2047,25 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     ).hexdigest()
     return AssignmentResult(assignment_id, target_id, tuple(cell_assignments), total_cost,
                             rmse, score, relaxed_total, relaxed_rmse, relaxed_score,
-                            SCORE_VERSION, COST_VERSION, matching_algorithm, 1,
+                            SCORE_VERSION, COST_VERSION, matching_algorithm, algorithm_version,
                             source_reuse_limit, swap_count, calculation.descriptor_mode,
                             calculation.sparse_attempted_k if matching_algorithm == "sparse" else (),
                             calculation.sparse_final_k if matching_algorithm == "sparse" else None,
-                            sum(map(len, solver_sparse_candidates)) if matching_algorithm == "sparse" else 0,
+                            sum(map(len, sparse_candidates)) if matching_algorithm == "sparse" else 0,
                             sparse_fallback_used if matching_algorithm == "sparse" else None,
                             calculation.image_mode,
                             calculation.correction_method,
                             calculation.correction_scope,
                             calculation.correction_version,
-                            repeated_source_counts)
+                            repeated_source_counts,
+                            DESCRIPTOR_VERSION,
+                            int(sparse_candidate_count) if matching_algorithm == "sparse" else None,
+                            sparse_fallback if matching_algorithm == "sparse" else None,
+                            MAX_SPARSE_SOLVER_SECONDS if matching_algorithm == "sparse" else None,
+                            MAX_SPARSE_K if matching_algorithm == "sparse" else None,
+                            MAX_SPARSE_EDGE_COUNT if matching_algorithm == "sparse" else None,
+                            MAX_SPARSE_SOLVER_SECONDS if matching_algorithm == "sparse" else None,
+                            calculation.blend_strength)
 
 
 def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
@@ -1786,6 +2136,42 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             if callable(release):
                 release()
 
+        source_shapes = []
+        source_identities = []
+        source_cache_metadata = []
+        for item in ordered:
+            record = getattr(item, "record", item)
+            shape = (record.rgb_srgb.shape[:2] if record.rgb_srgb is not None
+                     else (record.size[1], record.size[0]) if record.size else None)
+            if shape is None:
+                raise LayoutError("Source metadata needs dimensions for sparse descriptor caching")
+            source_shapes.append(tuple(int(value) for value in shape))
+            identity = getattr(item, "content_hash", None)
+            if not identity:
+                identity = hashlib.sha256(
+                    np.ascontiguousarray(record.rgb_srgb).tobytes()).hexdigest()
+            source_identities.append(str(identity))
+            metadata = getattr(record, "metadata", None)
+            normalization = getattr(item, "normalization", None)
+            policy = getattr(record, "policy", None)
+            source_cache_metadata.append(json.dumps({
+                "normalization_version": NORMALIZATION_VERSION,
+                "color_normalization_version": COLOR_NORMALIZATION_VERSION,
+                "normalization": asdict(normalization) if normalization is not None else None,
+                "exif_orientation": getattr(metadata, "exif_orientation", None),
+                "orientation_applied": bool(getattr(policy, "orientation_applied", False)),
+                "original_orientation": getattr(policy, "original_orientation", None),
+                "original_size": getattr(metadata, "original_size", None),
+                "original_mode": getattr(metadata, "original_mode", None),
+                "frame_count": getattr(metadata, "frame_count", None),
+                "selected_frame": getattr(metadata, "selected_frame", None),
+                "color_policy": getattr(policy, "color_policy", None),
+                "color_profile": getattr(policy, "color_profile", None),
+                "transparency": getattr(policy, "transparency", None),
+                "first_frame_policy": getattr(policy, "first_frame_policy", None),
+                "crop_orientation": getattr(item, "crop_orientation_metadata", lambda: {})(),
+            }, sort_keys=True, separators=(",", ":")))
+
         return _sparse_cost_calculation(
             layout, target_pixels, ids, load_sparse_source, settings,
             cancel_event=cancel_event, progress_callback=progress_callback,
@@ -1793,6 +2179,13 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             cost_profile=cost_profile,
             source_metadata=tuple(getattr(item, "crop_orientation_metadata", lambda: {})()
                                   for item in ordered),
+            source_shapes=tuple(source_shapes),
+            source_identities=tuple(source_identities),
+            source_cache_metadata=tuple(source_cache_metadata),
+            descriptor_cache=descriptor_cache,
+            descriptor_cache_limit=descriptor_cache_limit,
+            descriptor_cache_stats=descriptor_cache_stats,
+            persistent_descriptor_cache=persistent_descriptor_cache,
         )
     target_descriptor_started = time.perf_counter()
     target_cell_descriptors = tuple(
@@ -1939,6 +2332,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                             crop.bounds.x0, crop.bounds.y0, crop.bounds.x1, crop.bounds.y1,
                             int(cell.width), int(cell.height),
                             layout.tile_fit_mode,
+                            (NORMALIZATION_VERSION, COLOR_NORMALIZATION_VERSION),
                             CORRECTION_VERSION, matching_method, matching_strength.hex(),
                             int(settings.descriptor_chunk_pixels),
                             float(layout.grid.nominal_aspect).hex(), mean_key,
