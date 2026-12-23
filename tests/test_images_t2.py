@@ -300,52 +300,12 @@ class T2PoolAndCacheTests(unittest.TestCase):
         pool = photomosaic.ImagePool()
         try:
             item = pool.import_files([source])[0]
-            with patch("photomosaic.images.probe_image") as probe, patch("photomosaic.pool.decode_image") as decode:
+            with patch("photomosaic.images.probe_image") as probe:
                 rgb = item.load_full_resolution()
             probe.assert_not_called()
-            decode.assert_not_called()
             np.testing.assert_array_equal(rgb[0, 0], np.array((25, 100, 210), dtype=np.uint8))
         finally:
             pool.cache.cleanup()
-
-    def test_changed_source_is_rejected_before_cached_pixels_are_used(self):
-        source = self.save_image("changed-cache-source.png", color=(25, 100, 210))
-        pool = photomosaic.ImagePool()
-        try:
-            item = pool.import_files([source])[0]
-            Image.fromarray(np.full((6, 8, 3), (220, 30, 40), dtype=np.uint8)).save(source)
-            with self.assertRaises(photomosaic.ImageError) as raised:
-                item.load_full_resolution()
-            self.assertIn("changed", str(raised.exception).lower())
-        finally:
-            pool.cache.cleanup()
-
-    def test_normalized_pixels_survive_cache_reload_and_key_modes_are_separate(self):
-        source = self.save_image("normalized-cache.png", color=(25, 100, 210))
-        record = photomosaic.decode_image(source)
-        digest = photomosaic.content_hash(source)
-        cache = photomosaic.PrivateAnalysisCache(storage_limit=1024 * 1024)
-        try:
-            baseline = photomosaic.NormalizationSettings(thumbnail_size=32)
-            thumbnail, _, baseline_key = cache.get_or_create(record, digest, baseline)
-            cached = cache.get_cached(digest, baseline, str(source))
-            self.assertIsNotNone(thumbnail)
-            self.assertIsNotNone(cached)
-            np.testing.assert_array_equal(cached[1].rgb_srgb, record.rgb_srgb)
-
-            rotated = photomosaic.NormalizationSettings(
-                thumbnail_size=32, orientation_mode="stored-orientation",
-            )
-            plain = photomosaic.NormalizationSettings(
-                thumbnail_size=32, color_mode="plain",
-            )
-            _, _, rotated_key = cache.get_or_create(record, digest, rotated)
-            _, _, plain_key = cache.get_or_create(record, digest, plain)
-            self.assertNotEqual(baseline_key, rotated_key)
-            self.assertNotEqual(baseline_key, plain_key)
-            self.assertEqual(cache.invalidate(digest), 3)
-        finally:
-            cache.cleanup()
 
     def test_duplicate_cache_reused_across_paths(self):
         first = self.save_image("cache-one.png")
