@@ -272,10 +272,10 @@ test("reset helpers tolerate missing DOM elements", () => {
   assert.doesNotThrow(() => app.evaluate(`clearComparison()`));
 });
 
-test("crop review uses only Apply, Fix at center, and repeated 90-degree rotation", () => {
+test("crop review uses only Apply, Center, and repeated 90-degree rotation", () => {
   const html = fs.readFileSync(path.join(__dirname, "../photomosaic/static/index.html"), "utf8");
   assert.match(html, />Apply<\/button>/);
-  assert.match(html, />Fix at center<\/button>/);
+  assert.match(html, />Center<\/button>/);
   assert.match(html, />Rotate 90° clockwise<\/button>/);
   assert.doesNotMatch(html, /Rotate 180/);
   assert.doesNotMatch(html, /Reset rotation/);
