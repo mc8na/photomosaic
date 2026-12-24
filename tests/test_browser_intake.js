@@ -229,6 +229,22 @@ test("Manual 4:3 remains an override and updates crop review geometry", () => {
     { x: 0, y: 0.125, width: 1, height: 0.75 });
 });
 
+test("3:5 portrait image gets a 3:4 crop box inside the source image", () => {
+  const app = setup();
+  app.evaluate(`
+    byId("tileShape").value = "3:4";
+    state.inventory = [{ id: "portrait", success: true, included: true,
+      size: [3, 5], crop_orientation: { rotation_mode: "automatic",
+      effective_rotation_quarter_turns: 0 } }];
+  `);
+  assert.equal(app.evaluate("effectiveSourceRatio(state.inventory[0], 3 / 4)"), 3 / 5);
+  const rect = app.evaluate("centerCropRect(3 / 4, 3 / 5)");
+  assert.equal(rect.x, 0);
+  assert.equal(rect.width, 1);
+  assert.ok(Math.abs(rect.y - 0.1) < 1e-12);
+  assert.ok(Math.abs(rect.height - 0.8) < 1e-12);
+});
+
 test("source crop review loads an authenticated thumbnail blob", async () => {
   const app = setup();
   app.evaluate(`

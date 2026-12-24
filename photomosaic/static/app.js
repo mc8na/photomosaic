@@ -446,6 +446,14 @@ function sourceNeedsCropReview(item) {
   return Math.abs(sourceAspect - aspect) > 0.02;
 }
 
+function effectiveSourceRatio(item, aspect) {
+  let sourceRatio = item?.size ? item.size[0] / item.size[1] : 1;
+  const rotation = item?.crop_orientation?.rotation_mode === "explicit"
+    ? item.crop_orientation.effective_rotation_quarter_turns
+    : (((aspect < 1 && sourceRatio > 1) || (aspect > 1 && sourceRatio < 1)) ? 1 : 0);
+  return rotation === 1 || rotation === 3 ? 1 / sourceRatio : sourceRatio;
+}
+
 function centerCropRect(aspect, sourceRatio) {
   let width = 1;
   let height = 1;
@@ -485,7 +493,12 @@ async function loadCropThumbnail(item) {
     );
     if (generation !== state.generation || state.cropSource !== item) return;
     state.cropThumbnailUrl = URL.createObjectURL(blob);
-    byId("cropImage").src = state.cropThumbnailUrl;
+    const cropImage = byId("cropImage");
+    cropImage.onload = () => {
+      if (state.cropSource !== item) return;
+      byId("cropViewport").style.width = "fit-content";
+    };
+    cropImage.src = state.cropThumbnailUrl;
   } catch (error) {
     if (generation === state.generation) showNotice(`Could not load source preview: ${error.message}`, "error");
   }
@@ -502,6 +515,9 @@ function openCropSource(item) {
         width: item.crop_orientation.crop_width, height: item.crop_orientation.crop_height }
     : centerCropRect(aspect || 1, sourceRatio);
   byId("cropTitle").textContent = `Choose subject area: ${recordName(item)}`;
+  if (!fixed) {
+    state.cropRect = centerCropRect(aspect || 1, effectiveSourceRatio(item, aspect || 1));
+  }
   updateCropOverlay();
   loadCropThumbnail(item);
   updateCropStatus();
@@ -1421,10 +1437,7 @@ async function resetAutomaticCrop() {
     const result = await post("/api/source/crop", { source_id: item.id, reset: true });
     item.crop_orientation = result.crop_orientation;
     const aspect = selectedTileAspect() || 1;
-    const sourceRatio = item.size ? item.size[0] / item.size[1] : 1;
-    const effectiveRatio = ((aspect < 1 && sourceRatio > 1) || (aspect > 1 && sourceRatio < 1))
-      ? 1 / sourceRatio : sourceRatio;
-    state.cropRect = centerCropRect(aspect, effectiveRatio);
+    state.cropRect = centerCropRect(aspect, effectiveSourceRatio(item, aspect));
     updateCropOverlay();
     updateCropStatus();
     updateCropReview();
@@ -1527,10 +1540,7 @@ function bindEvents() {
     const item = state.cropSource;
     if (!item) return;
     const aspect = selectedTileAspect() || 1;
-    const sourceRatio = item.size ? item.size[0] / item.size[1] : 1;
-    const effectiveRatio = ((aspect < 1 && sourceRatio > 1) || (aspect > 1 && sourceRatio < 1))
-      ? 1 / sourceRatio : sourceRatio;
-    state.cropRect = centerCropRect(aspect, effectiveRatio);
+    state.cropRect = centerCropRect(aspect, effectiveSourceRatio(item, aspect));
     updateCropOverlay();
     applyFixedCrop();
   });
