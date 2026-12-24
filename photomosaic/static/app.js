@@ -490,16 +490,6 @@ function updateCropOverlay() {
   overlay.style.height = `${rect.height * 100}%`;
 }
 
-function updateCropStatus() {
-  const status = byId("cropStatus");
-  const item = state.cropSource;
-  const mode = item?.crop_orientation?.crop_mode || "automatic";
-  status.className = `crop-status ${mode}`;
-  status.textContent = byId("tileFitMode")?.value === "pad"
-    ? "Pad-only state: the source is preserved; fixed crop is ignored"
-    : mode === "fixed" ? "Fixed crop" : "Automatic crop";
-}
-
 async function loadCropThumbnail(item) {
   const generation = state.generation;
   try {
@@ -549,7 +539,6 @@ function openCropSource(item) {
     : `Choose subject area: ${recordName(item)}`;
   updateCropOverlay();
   loadCropThumbnail(item);
-  updateCropStatus();
   if (!byId("cropEditor").open) byId("cropEditor").showModal();
 }
 
@@ -1420,7 +1409,6 @@ async function applyFixedCrop() {
       crop_height: state.cropRect.height,
     });
     item.crop_orientation = result.crop_orientation;
-    updateCropStatus();
     invalidateLocalState("fixed crop changed");
     showNotice(`Fixed crop applied to ${recordName(item)}.`, "success");
     state.cropReview = state.cropReview.filter((reviewItem) => reviewItem.id !== item.id);
@@ -1447,7 +1435,6 @@ async function setExplicitRotation(quarterTurns) {
     const aspect = selectedTileAspect() || 1;
     state.cropRect = centerCropRect(aspect, effectiveSourceRatio(item, aspect));
     updateCropOverlay();
-    updateCropStatus();
     invalidateLocalState("source rotation changed");
     loadCropThumbnail(item);
   } catch (error) {
@@ -1464,7 +1451,6 @@ async function resetAutomaticCrop() {
     const aspect = selectedTileAspect() || 1;
     state.cropRect = centerCropRect(aspect, effectiveSourceRatio(item, aspect));
     updateCropOverlay();
-    updateCropStatus();
     updateCropReview();
     invalidateLocalState("crop reset to automatic");
   } catch (error) {
@@ -1477,7 +1463,6 @@ function moveCropBy(deltaX, deltaY) {
   rect.x = Math.min(1 - rect.width, Math.max(0, rect.x + deltaX));
   rect.y = Math.min(1 - rect.height, Math.max(0, rect.y + deltaY));
   updateCropOverlay();
-  updateCropStatus();
 }
 
 function selectUploadFiles(files) {
