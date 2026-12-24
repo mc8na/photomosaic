@@ -291,6 +291,22 @@ test("crop review uses only Apply, Fix at center, and repeated 90-degree rotatio
   assert.equal(app.evaluate("sourceNeedsCropReview(state.inventory[0])"), false);
 });
 
+test("crop review title keeps original 1-based total", () => {
+  const app = setup();
+  app.evaluate(`
+    state.cropReview = [
+      { id: "one", display_name: "First.jpg", success: true, included: true, size: [480, 640] },
+      { id: "two", display_name: "Second.jpg", success: true, included: true, size: [480, 640] },
+      { id: "three", display_name: "Third.jpg", success: true, included: true, size: [480, 640] }
+    ];
+    state.cropReviewIndex = 1;
+    state.cropReviewTotal = 3;
+  `);
+  app.evaluate("openCropSource(state.cropReview[1])");
+  assert.equal(app.element("cropTitle").textContent,
+    "Choose subject area: Second.jpg (2 of 3)");
+});
+
 test("source crop review loads an authenticated thumbnail blob", async () => {
   const app = setup();
   app.evaluate(`

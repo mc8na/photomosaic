@@ -32,6 +32,7 @@ const state = {
   noticeTimer: null,
   cropReview: [],
   cropReviewIndex: 0,
+  cropReviewTotal: 0,
   cropSource: null,
   cropRect: { x: 0, y: 0, width: 1, height: 1 },
   cropDrag: null,
@@ -532,10 +533,10 @@ function openCropSource(item) {
   } else {
     state.cropRect = centerCropRect(aspect || 1, effectiveSourceRatio(item, aspect || 1));
   }
-  const position = state.cropReview.findIndex((reviewItem) => reviewItem.id === item.id);
-  const count = state.cropReview.length;
+  const position = state.cropReviewIndex + 1;
+  const count = state.cropReviewTotal;
   byId("cropTitle").textContent = count > 0
-    ? `Choose subject area (${position + 1} of ${count}): ${recordName(item)}`
+    ? `Choose subject area: ${recordName(item)} (${position} of ${count})`
     : `Choose subject area: ${recordName(item)}`;
   updateCropOverlay();
   loadCropThumbnail(item);
@@ -548,6 +549,10 @@ function updateCropReview() {
     return;
   }
   state.cropReview = state.inventory.filter((item) => item.success && item.included && item.id && sourceNeedsCropReview(item));
+  if (!byId("cropEditor")?.open && !state.cropReviewIndex) {
+    state.cropReviewIndex = 0;
+    state.cropReviewTotal = state.cropReview.length;
+  }
   byId("openCropReview").hidden = state.cropReview.length === 0;
   byId("openCropReview").textContent = `Review ${state.cropReview.length} source crop${state.cropReview.length === 1 ? "" : "s"}`;
   replaceElementChildren("cropReviewList");
@@ -1412,6 +1417,7 @@ async function applyFixedCrop() {
     invalidateLocalState("fixed crop changed");
     showNotice(`Fixed crop applied to ${recordName(item)}.`, "success");
     state.cropReview = state.cropReview.filter((reviewItem) => reviewItem.id !== item.id);
+    state.cropReviewIndex += 1;
     if (state.cropReview.length) {
       openCropSource(state.cropReview[0]);
     } else {
@@ -1543,7 +1549,11 @@ async function buildSelectedPool() {
 function bindEvents() {
   byId("dismissNotice").addEventListener("click", dismissNotice);
   byId("openCropReview").addEventListener("click", () => {
-    if (state.cropReview.length) openCropSource(state.cropReview[0]);
+    if (state.cropReview.length) {
+      state.cropReviewIndex = 0;
+      state.cropReviewTotal = state.cropReview.length;
+      openCropSource(state.cropReview[0]);
+    }
   });
   byId("applyFixedCrop").addEventListener("click", applyFixedCrop);
   byId("fixedCenterCrop").addEventListener("click", () => {
