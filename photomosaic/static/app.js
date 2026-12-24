@@ -435,6 +435,7 @@ function selectedTileAspect() {
 }
 
 function sourceNeedsCropReview(item) {
+  if (item?.crop_orientation?.crop_mode === "fixed") return false;
   if (byId("tileFitMode")?.value === "pad") return false;
   const aspect = selectedTileAspect();
   if (!aspect || !item?.size || item.size.length !== 2) return false;
@@ -531,7 +532,11 @@ function openCropSource(item) {
   } else {
     state.cropRect = centerCropRect(aspect || 1, effectiveSourceRatio(item, aspect || 1));
   }
-  byId("cropTitle").textContent = `Choose subject area: ${recordName(item)}`;
+  const position = state.cropReview.findIndex((reviewItem) => reviewItem.id === item.id);
+  const count = state.cropReview.length;
+  byId("cropTitle").textContent = count > 0
+    ? `Choose subject area (${position + 1} of ${count}): ${recordName(item)}`
+    : `Choose subject area: ${recordName(item)}`;
   updateCropOverlay();
   loadCropThumbnail(item);
   updateCropStatus();
@@ -548,15 +553,7 @@ function updateCropReview() {
   byId("openCropReview").textContent = `Review ${state.cropReview.length} source crop${state.cropReview.length === 1 ? "" : "s"}`;
   const list = byId("cropReviewList");
   list.replaceChildren();
-  state.cropReview.forEach((item) => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "button secondary compact";
-    const fixed = item.crop_orientation?.crop_mode === "fixed";
-    button.textContent = `${fixed ? "Fixed" : "Automatic"}: ${recordName(item)}`;
-    button.addEventListener("click", () => openCropSource(item));
-    list.append(button);
-  });
+  list.hidden = true;
 }
 
 function renderInventory() {
@@ -1411,9 +1408,15 @@ async function applyFixedCrop() {
     });
     item.crop_orientation = result.crop_orientation;
     updateCropStatus();
-    updateCropReview();
     invalidateLocalState("fixed crop changed");
     showNotice(`Fixed crop applied to ${recordName(item)}.`, "success");
+    state.cropReview = state.cropReview.filter((reviewItem) => reviewItem.id !== item.id);
+    if (state.cropReview.length) {
+      openCropSource(state.cropReview[0]);
+    } else {
+      updateCropReview();
+      byId("cropEditor").close();
+    }
   } catch (error) {
     showNotice(error.message, "error");
   }
@@ -1429,12 +1432,7 @@ async function setExplicitRotation(quarterTurns) {
     });
     item.crop_orientation = result.crop_orientation;
     const aspect = selectedTileAspect() || 1;
-    const sourceRatio = item.size ? item.size[0] / item.size[1] : 1;
-    const turn = quarterTurns === null
-      ? (((aspect < 1 && sourceRatio > 1) || (aspect > 1 && sourceRatio < 1)) ? 1 : 0)
-      : quarterTurns;
-    const effectiveRatio = (turn === 1 || turn === 3) ? 1 / sourceRatio : sourceRatio;
-    state.cropRect = centerCropRect(aspect, effectiveRatio);
+    state.cropRect = centerCropRect(aspect, effectiveSourceRatio(item, aspect));
     updateCropOverlay();
     updateCropStatus();
     invalidateLocalState("source rotation changed");
@@ -1556,13 +1554,15 @@ function bindEvents() {
     const aspect = selectedTileAspect() || 1;
     state.cropRect = centerCropRect(aspect, effectiveSourceRatio(item, aspect));
     updateCropOverlay();
-    applyFixedCrop();
   });
-  byId("resetAutomaticCrop").addEventListener("click", resetAutomaticCrop);
-  byId("rotateSource90").addEventListener("click", () => setExplicitRotation(1));
-  byId("rotateSource180").addEventListener("click", () => setExplicitRotation(2));
-  byId("resetSourceRotation").addEventListener("click", () => setExplicitRotation(null));
-  byId("skipCrop").addEventListener("click", () => byId("cropEditor").close());
+  byId("rotateSource90").addEventListener("click", () => {
+    const item = state.cropSource;
+    if (!item) return;
+    const current = item.crop_orientation?.rotation_mode === "explicit"
+      ? Number(item.crop_orientation.effective_rotation_quarter_turns) || 0
+      : 0;
+    setExplicitRotation((current + 1) % 4);
+  });
   byId("cropViewport").addEventListener("keydown", (event) => {
     const step = event.shiftKey ? 0.05 : 0.01;
     const movement = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
@@ -1570,13 +1570,13 @@ function bindEvents() {
     event.preventDefault();
     moveCropBy(...movement[event.key]);
   });
-  byId("cropViewport").addEventListener("pointerdown", (event) => {
+  byId("cropOverlay").addEventListener("pointerdown", (event) => {
     if (!state.cropSource) return;
     const rect = byId("cropViewport").getBoundingRect?.() || byId("cropViewport").getBoundingClientRect();
     state.cropDrag = { x: event.clientX, y: event.clientY, rect, crop: { ...state.cropRect } };
-    byId("cropViewport").setPointerCapture(event.pointerId);
+    byId("cropOverlay").setPointerCapture(event.pointerId);
   });
-  byId("cropViewport").addEventListener("pointermove", (event) => {
+  byId("cropOverlay").addEventListener("pointermove", (event) => {
     if (!state.cropDrag) return;
     const drag = state.cropDrag;
     const rect = drag.rect;
@@ -1584,9 +1584,9 @@ function bindEvents() {
     drag.x = event.clientX;
     drag.y = event.clientY;
   });
-  byId("cropViewport").addEventListener("pointerup", (event) => {
+  byId("cropOverlay").addEventListener("pointerup", (event) => {
     state.cropDrag = null;
-    if (byId("cropViewport").hasPointerCapture(event.pointerId)) byId("cropViewport").releasePointerCapture(event.pointerId);
+    if (byId("cropOverlay").hasPointerCapture(event.pointerId)) byId("cropOverlay").releasePointerCapture(event.pointerId);
   });
   byId("candidateSearch").addEventListener("input", renderCandidatePicker);
   byId("candidateList").addEventListener("scroll", loadVisibleCandidateThumbnails, { passive: true });

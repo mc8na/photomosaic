@@ -87,8 +87,8 @@ h1 em { color: var(--coral); font-weight: 400; }
 .crop-status.automatic { color: #5d5a4f; }
 .crop-status.pad { color: #8a4d24; }
 .crop-viewport { position: relative; width: fit-content; max-width: 100%; max-height: 52vh; margin: 0 auto; overflow: hidden; background: #20211e; outline-offset: 3px; }
-.crop-viewport img { display: block; width: auto; height: auto; max-width: 100%; max-height: 52vh; }
-.crop-overlay { position: absolute; border: 2px solid #fff; box-shadow: 0 0 0 9999px rgba(0, 0, 0, .48); cursor: move; }
+.crop-viewport img { display: block; width: auto; height: auto; max-width: 100%; max-height: 52vh; user-select: none; -webkit-user-drag: none; pointer-events: none; }
+.crop-overlay { position: absolute; border: 2px solid #fff; box-shadow: 0 0 0 9999px rgba(0, 0, 0, .48); cursor: move; touch-action: none; user-select: none; }
 .crop-review-list { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
 .crop-review-list button { min-height: 34px; }
 .crop-editor-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; margin-top: 12px; }

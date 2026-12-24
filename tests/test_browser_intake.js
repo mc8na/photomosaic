@@ -266,6 +266,24 @@ test("3:5 portrait image gets a 3:4 crop box inside the source image", () => {
   assert.equal(landscape.y, 0);
 });
 
+test("crop review uses only Apply, Fix at center, and repeated 90-degree rotation", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../photomosaic/static/index.html"), "utf8");
+  assert.match(html, />Apply<\/button>/);
+  assert.match(html, />Fix at center<\/button>/);
+  assert.match(html, />Rotate 90° clockwise<\/button>/);
+  assert.doesNotMatch(html, /Rotate 180/);
+  assert.doesNotMatch(html, /Reset rotation/);
+  assert.doesNotMatch(html, /Reset to automatic/);
+  assert.doesNotMatch(html, /Skip<\/button>/);
+
+  const app = setup();
+  app.evaluate(`
+    state.inventory = [{ id: "fixed", success: true, included: true, size: [480, 640],
+      crop_orientation: { crop_mode: "fixed", effective_rotation_quarter_turns: 0 } }];
+  `);
+  assert.equal(app.evaluate("sourceNeedsCropReview(state.inventory[0])"), false);
+});
+
 test("source crop review loads an authenticated thumbnail blob", async () => {
   const app = setup();
   app.evaluate(`
