@@ -10,7 +10,9 @@ class Element {
   constructor() {
     this.handlers = {};
     this.children = [];
+    this.open = false;
     this.files = [];
+    this.style = {};
     this.value = "";
     this.textContent = "";
     this.disabled = false;
@@ -32,6 +34,8 @@ class Element {
     }
   }
   dispatchEvent(event) { for (const handler of this.handlers[event.type] || []) handler(event); }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   click() { this.clicked = true; }
 }
 
@@ -56,6 +60,7 @@ function setup() {
     Option: class { constructor(text, value) { this.textContent = text; this.value = value; } },
     Map, Set, Promise, Uint8Array, Number, String, Math, setTimeout: setTimer,
     clearTimeout: (timerId) => timers.delete(timerId),
+    URL,
     IntersectionObserver: class {
       observe() {}
       unobserve() {}
@@ -222,6 +227,23 @@ test("Manual 4:3 remains an override and updates crop review geometry", () => {
   assert.equal(app.evaluate("sourceNeedsCropReview(state.inventory[0])"), true);
   assert.deepEqual(JSON.parse(JSON.stringify(app.evaluate("centerCropRect(4 / 3, 1)"))),
     { x: 0, y: 0.125, width: 1, height: 0.75 });
+});
+
+test("source crop review loads an authenticated thumbnail blob", async () => {
+  const app = setup();
+  app.evaluate(`
+    state.inventory = [{ id: "source-1", display_name: "Photo.jpg", success: true,
+      included: true, size: [480, 640] }];
+    state.generation = 7;
+    byId("tileShape").value = "4:3";
+    byId("tileFitMode").value = "fill";
+    request = async (url) => { cropThumbnailRequestUrl = url; return new Blob(["png"]); };
+  `);
+  await app.evaluate("openCropSource(state.inventory[0])");
+  assert.equal(app.context.cropThumbnailRequestUrl,
+    "/api/thumbnail/source-1?tile_shape=4%3A3&tile_fit_mode=fill");
+  assert.equal(app.element("cropEditor").open, true);
+  assert.equal(app.element("cropImage").src.startsWith("blob:"), true);
 });
 
 test("paper warning follows candidates, paper dimensions, fit and final target", async () => {

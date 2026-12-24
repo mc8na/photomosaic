@@ -14,6 +14,7 @@ const state = {
   selectedCandidates: [],
   thumbnailUrls: new Map(),
   thumbnailRequests: new Map(),
+  cropThumbnailUrl: null,
   thumbnailObserver: null,
   thumbnailGeneration: 0,
   comparison: null,
@@ -472,6 +473,24 @@ function updateCropStatus() {
     : mode === "fixed" ? "Fixed crop: exactly one subject area will be used" : "Automatic crop: start / center / end candidates remain available";
 }
 
+async function loadCropThumbnail(item) {
+  if (state.cropThumbnailUrl) URL.revokeObjectURL(state.cropThumbnailUrl);
+  state.cropThumbnailUrl = null;
+  byId("cropImage").removeAttribute("src");
+  const generation = state.generation;
+  try {
+    const blob = await request(
+      `/api/thumbnail/${encodeURIComponent(item.id)}?tile_shape=${encodeURIComponent(effectiveTileShape())}&tile_fit_mode=${encodeURIComponent(byId("tileFitMode").value)}`,
+      { method: "GET" },
+    );
+    if (generation !== state.generation || state.cropSource !== item) return;
+    state.cropThumbnailUrl = URL.createObjectURL(blob);
+    byId("cropImage").src = state.cropThumbnailUrl;
+  } catch (error) {
+    if (generation === state.generation) showNotice(`Could not load source preview: ${error.message}`, "error");
+  }
+}
+
 function openCropSource(item) {
   if (!item || byId("tileFitMode")?.value === "pad") return;
   state.cropSource = item;
@@ -483,8 +502,8 @@ function openCropSource(item) {
         width: item.crop_orientation.crop_width, height: item.crop_orientation.crop_height }
     : centerCropRect(aspect || 1, sourceRatio);
   byId("cropTitle").textContent = `Choose subject area: ${recordName(item)}`;
-  byId("cropImage").src = `/api/thumbnail/${encodeURIComponent(item.id)}?tile_shape=${encodeURIComponent(effectiveTileShape())}&tile_fit_mode=${encodeURIComponent(byId("tileFitMode").value)}&v=${Date.now()}`;
   updateCropOverlay();
+  loadCropThumbnail(item);
   updateCropStatus();
   if (!byId("cropEditor").open) byId("cropEditor").showModal();
 }
@@ -1389,7 +1408,7 @@ async function setExplicitRotation(quarterTurns) {
     updateCropOverlay();
     updateCropStatus();
     invalidateLocalState("source rotation changed");
-    byId("cropImage").src = `/api/thumbnail/${encodeURIComponent(item.id)}?tile_shape=${encodeURIComponent(effectiveTileShape())}&tile_fit_mode=${encodeURIComponent(byId("tileFitMode").value)}&v=${Date.now()}`;
+    loadCropThumbnail(item);
   } catch (error) {
     showNotice(error.message, "error");
   }
