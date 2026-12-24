@@ -448,12 +448,14 @@ def fixed_crop_bounds(width: int, height: int, nominal_aspect: float,
     if crop_x + crop_width > 1.0000000001 or crop_y + crop_height > 1.0000000001:
         raise LayoutError("Fixed crop must remain within the source")
 
+    normalized_aspect = (crop_width / crop_height) * (width / height)
+    if abs(normalized_aspect - nominal_aspect) > 0.02:
+        raise LayoutError("Fixed crop aspect is incompatible with the effective tile aspect")
+
     x0 = min(width - 1, max(0, int(round(crop_x * width))))
     y0 = min(height - 1, max(0, int(round(crop_y * height))))
     x1 = min(width, max(x0 + 1, int(round((crop_x + crop_width) * width))))
     y1 = min(height, max(y0 + 1, int(round((crop_y + crop_height) * height))))
-    if abs((x1 - x0) / (y1 - y0) - nominal_aspect) > 0.02:
-        raise LayoutError("Fixed crop aspect is incompatible with the effective tile aspect")
     return CropBounds(x0, y0, x1, y1)
 
 

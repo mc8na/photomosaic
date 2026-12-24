@@ -309,6 +309,13 @@ class T3LayoutTests(unittest.TestCase):
         quarter = photomosaic.effective_rotation_quarter_turns(6, 4, 2 / 3)
         self.assertEqual(quarter, 1)
 
+    def test_fixed_crop_accepts_maximum_normalized_tile_after_rotation(self):
+        bounds = photomosaic.fixed_crop_bounds(
+            641, 481, 3 / 4, 0.0, 0.0, 0.5625, 1.0,
+        )
+        self.assertEqual((bounds.x0, bounds.y0, bounds.x1, bounds.y1),
+                         (0, 0, 361, 481))
+
     def test_tile_crop_and_target_geometry_contracts(self):
         tile = np.zeros((20, 40, 3), dtype=np.uint8)
         plan = photomosaic.plan_tile_crops(tile, 1.0)
