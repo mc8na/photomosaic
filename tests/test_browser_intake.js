@@ -243,6 +243,27 @@ test("3:5 portrait image gets a 3:4 crop box inside the source image", () => {
   assert.equal(rect.width, 1);
   assert.ok(Math.abs(rect.y - 0.1) < 1e-12);
   assert.ok(Math.abs(rect.height - 0.8) < 1e-12);
+
+  const fixed = app.evaluate(`tileCropRect(3 / 4, 3 / 5, 0.1, 0.9)`);
+  assert.equal(fixed.x, 0);
+  assert.ok(Math.abs(fixed.y - 0.2) < 1e-12);
+  assert.equal(fixed.width, 1);
+  assert.ok(Math.abs(fixed.height - 0.8) < 1e-12);
+
+  for (const fixture of [[4 / 3, 3 / 4], [3 / 4, 4 / 3], [16 / 9, 9 / 16], [1, 2]]) {
+    const rect = app.evaluate(`tileCropRect(${fixture[0]}, ${fixture[1]}, 0.5, 0.5)`);
+    assert.ok(Math.abs(((rect.width / rect.height) * fixture[1]) - fixture[0]) < 1e-12);
+    assert.ok(rect.x >= 0 && rect.y >= 0);
+    assert.ok(rect.x + rect.width <= 1 + 1e-12);
+    assert.ok(rect.y + rect.height <= 1 + 1e-12);
+    assert.ok(rect.width === 1 || rect.height === 1);
+  }
+
+  const landscape = app.evaluate(`tileCropRect(3 / 4, 2, 1, 0.5)`);
+  assert.ok(Math.abs(landscape.width - 3 / 8) < 1e-12);
+  assert.equal(landscape.height, 1);
+  assert.ok(Math.abs(landscape.x - 0.625) < 1e-12);
+  assert.equal(landscape.y, 0);
 });
 
 test("source crop review loads an authenticated thumbnail blob", async () => {

@@ -454,12 +454,26 @@ function effectiveSourceRatio(item, aspect) {
   return rotation === 1 || rotation === 3 ? 1 / sourceRatio : sourceRatio;
 }
 
-function centerCropRect(aspect, sourceRatio) {
+function tileCropRect(aspect, sourceRatio, x = 0.5, y = 0.5) {
+  if (!Number.isFinite(aspect) || aspect <= 0 || !Number.isFinite(sourceRatio) || sourceRatio <= 0) {
+    return { x: 0, y: 0, width: 1, height: 1 };
+  }
   let width = 1;
   let height = 1;
   if (sourceRatio > aspect) width = aspect / sourceRatio;
   else height = sourceRatio / aspect;
-  return { x: (1 - width) / 2, y: (1 - height) / 2, width, height };
+  width = Math.min(1, Math.max(0, width));
+  height = Math.min(1, Math.max(0, height));
+  return {
+    x: Math.min(1 - width, Math.max(0, x - width / 2)),
+    y: Math.min(1 - height, Math.max(0, y - height / 2)),
+    width,
+    height,
+  };
+}
+
+function centerCropRect(aspect, sourceRatio) {
+  return tileCropRect(aspect, sourceRatio, 0.5, 0.5);
 }
 
 function updateCropOverlay() {
@@ -510,14 +524,14 @@ function openCropSource(item) {
   const aspect = selectedTileAspect();
   const sourceRatio = item.size ? item.size[0] / item.size[1] : 1;
   const fixed = item.crop_orientation?.crop_mode === "fixed";
-  state.cropRect = fixed
-    ? { x: item.crop_orientation.crop_x, y: item.crop_orientation.crop_y,
-        width: item.crop_orientation.crop_width, height: item.crop_orientation.crop_height }
-    : centerCropRect(aspect || 1, sourceRatio);
-  byId("cropTitle").textContent = `Choose subject area: ${recordName(item)}`;
-  if (!fixed) {
+  if (fixed) {
+    const normalizedX = Number(item.crop_orientation.crop_x) + Number(item.crop_orientation.crop_width) / 2;
+    const normalizedY = Number(item.crop_orientation.crop_y) + Number(item.crop_orientation.crop_height) / 2;
+    state.cropRect = tileCropRect(aspect || 1, effectiveSourceRatio(item, aspect || 1), normalizedX, normalizedY);
+  } else {
     state.cropRect = centerCropRect(aspect || 1, effectiveSourceRatio(item, aspect || 1));
   }
+  byId("cropTitle").textContent = `Choose subject area: ${recordName(item)}`;
   updateCropOverlay();
   loadCropThumbnail(item);
   updateCropStatus();
