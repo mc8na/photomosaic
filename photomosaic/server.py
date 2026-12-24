@@ -1275,7 +1275,11 @@ class LocalAppBackend:
         if item.record.size:
             width, height = item.record.size
             metadata = item.crop_orientation_metadata()
-            quarter_turns = int(metadata.get("effective_rotation_quarter_turns", 0))
+            rotation_override = (int(metadata["effective_rotation_quarter_turns"])
+                                 if metadata["rotation_mode"] == "explicit" else None)
+            quarter_turns = effective_rotation_quarter_turns(
+                width, height, tile_aspect, rotation_override,
+            )
             if quarter_turns in (1, 3):
                 width, height = height, width
             fixed_crop_bounds(width, height, tile_aspect, *normalized)

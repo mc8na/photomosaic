@@ -727,6 +727,38 @@ class T8HTTPTests(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertIn("unavailable", missing["error"])
 
+    def test_initial_fixed_crop_uses_preview_rotation_for_selected_tile_aspect(self):
+        session = self.create_session()
+        token = session["token"]
+        with tempfile.TemporaryDirectory() as directory:
+            photo = Path(directory) / "photo.png"
+            Image.new("RGB", (600, 300), (40, 60, 80)).save(photo)
+            status, _ = self.request("POST", "/api/authorize-folder",
+                                     {"folder": directory}, token)
+            self.assertEqual(status, 200)
+            status, imported = self.import_pool(token, {"paths": [str(photo)]})
+            self.assertEqual(status, 200)
+            source_id = imported["result"]["inventory"][0]["id"]
+            crop = {"source_id": source_id, "tile_aspect": 3 / 4,
+                    "tile_fit_mode": "fill", "crop_x": 0, "crop_y": 1 / 6,
+                    "crop_width": 1, "crop_height": 2 / 3}
+            status, applied = self.request("POST", "/api/source/crop", crop, token)
+            self.assertEqual(status, 200, applied)
+            self.assertEqual(applied["crop_orientation"]["crop_mode"], "fixed")
+
+            status, rotated = self.request("POST", "/api/source/rotation",
+                                           {"source_id": source_id, "quarter_turns": 0}, token)
+            self.assertEqual(status, 200, rotated)
+            status, rejected = self.request("POST", "/api/source/crop", crop, token)
+            self.assertEqual(status, 400, rejected)
+            self.assertIn("aspect", rejected["error"])
+
+            crop.update(crop_x=5 / 16, crop_y=0, crop_width=3 / 8, crop_height=1)
+            status, applied = self.request("POST", "/api/source/crop", crop, token)
+            self.assertEqual(status, 200, applied)
+            self.assertEqual(applied["crop_orientation"]["rotation_mode"], "explicit")
+            self.assertEqual(applied["crop_orientation"]["effective_rotation_quarter_turns"], 0)
+
     def test_import_status_preserves_individual_file_errors(self):
         session = self.create_session()
         token = session["token"]

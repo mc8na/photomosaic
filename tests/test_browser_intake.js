@@ -266,6 +266,38 @@ test("3:5 portrait image gets a 3:4 crop box inside the source image", () => {
   assert.equal(landscape.y, 0);
 });
 
+test("crop rotation advances from the displayed automatic orientation and recenters", async () => {
+  const app = setup();
+  const rotations = [];
+  app.evaluate(`
+    byId("tileShape").value = "3:4";
+    byId("tileFitMode").value = "fill";
+    state.cropSource = { id: "landscape", size: [600, 300],
+      crop_orientation: { rotation_mode: "automatic", effective_rotation_quarter_turns: 0 } };
+    state.cropRect = tileCropRect(3 / 4, 1 / 2, 0.5, 0.9);
+    invalidateLocalState = () => {};
+    loadCropThumbnail = async () => {};
+  `);
+  app.context.globalPost = async (endpoint, payload) => {
+    assert.equal(endpoint, "/api/source/rotation");
+    rotations.push(payload.quarter_turns);
+    return { crop_orientation: { rotation_mode: "explicit",
+      effective_rotation_quarter_turns: payload.quarter_turns } };
+  };
+  await app.element("fixedCenterCrop").emit("click");
+  assert.ok(Math.abs(app.evaluate("state.cropRect.y") - 1 / 6) < 1e-12);
+  assert.equal(rotations.length, 0);
+  app.evaluate("moveCropBy(0, 0.1)");
+  for (const rotation of [2, 3, 0, 1]) {
+    await app.element("rotateSource90").emit("click");
+    assert.equal(rotations.at(-1), rotation);
+    assert.equal(app.evaluate("state.cropSource.crop_orientation.effective_rotation_quarter_turns"), rotation);
+    const expected = app.evaluate("centerCropRect(3 / 4, effectiveSourceRatio(state.cropSource, 3 / 4))");
+    assert.deepEqual(JSON.parse(JSON.stringify(app.evaluate("state.cropRect"))),
+      JSON.parse(JSON.stringify(expected)));
+  }
+});
+
 test("reset helpers tolerate missing DOM elements", () => {
   const app = setup();
   assert.doesNotThrow(() => app.evaluate(`replaceElementChildren("missingResetElement", new Option("test", ""))`));

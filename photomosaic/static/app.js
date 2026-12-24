@@ -452,11 +452,16 @@ function sourceNeedsCropReview(item) {
   return Math.abs(sourceAspect - aspect) > 0.02;
 }
 
-function effectiveSourceRatio(item, aspect) {
-  let sourceRatio = item?.size ? item.size[0] / item.size[1] : 1;
-  const rotation = item?.crop_orientation?.rotation_mode === "explicit"
+function effectiveSourceRotation(item, aspect) {
+  const sourceRatio = item?.size ? item.size[0] / item.size[1] : 1;
+  return item?.crop_orientation?.rotation_mode === "explicit"
     ? item.crop_orientation.effective_rotation_quarter_turns
     : (((aspect < 1 && sourceRatio > 1) || (aspect > 1 && sourceRatio < 1)) ? 1 : 0);
+}
+
+function effectiveSourceRatio(item, aspect) {
+  const sourceRatio = item?.size ? item.size[0] / item.size[1] : 1;
+  const rotation = effectiveSourceRotation(item, aspect);
   return rotation === 1 || rotation === 3 ? 1 / sourceRatio : sourceRatio;
 }
 
@@ -1566,10 +1571,8 @@ function bindEvents() {
   byId("rotateSource90").addEventListener("click", () => {
     const item = state.cropSource;
     if (!item) return;
-    const current = item.crop_orientation?.rotation_mode === "explicit"
-      ? Number(item.crop_orientation.effective_rotation_quarter_turns) || 0
-      : 0;
-    setExplicitRotation((current + 1) % 4);
+    const current = effectiveSourceRotation(item, selectedTileAspect() || 1);
+    return setExplicitRotation((current + 1) % 4);
   });
   byId("cropViewport").addEventListener("keydown", (event) => {
     const step = event.shiftKey ? 0.05 : 0.01;
