@@ -266,6 +266,12 @@ test("3:5 portrait image gets a 3:4 crop box inside the source image", () => {
   assert.equal(landscape.y, 0);
 });
 
+test("reset helpers tolerate missing DOM elements", () => {
+  const app = setup();
+  assert.doesNotThrow(() => app.evaluate(`replaceElementChildren("missingResetElement", new Option("test", ""))`));
+  assert.doesNotThrow(() => app.evaluate(`clearComparison()`));
+});
+
 test("crop review uses only Apply, Fix at center, and repeated 90-degree rotation", () => {
   const html = fs.readFileSync(path.join(__dirname, "../photomosaic/static/index.html"), "utf8");
   assert.match(html, />Apply<\/button>/);

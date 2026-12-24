@@ -40,6 +40,10 @@ const state = {
 };
 
 const byId = (id) => document.getElementById(id);
+function replaceElementChildren(id, ...children) {
+  const element = byId(id);
+  if (element) element.replaceChildren(...children);
+}
 const statusTerminal = new Set(["complete", "failed", "cancelled"]);
 const outputLimits = { side: 40000, pixels: 400000000, warnPixels: 200000000 };
 
@@ -305,9 +309,9 @@ function clearComparison() {
   state.comparisonJobId = null;
   state.finalTargetId = "";
   byId("comparisonResults").hidden = true;
-  byId("comparisonResults").replaceChildren();
+  replaceElementChildren("comparisonResults");
   byId("rmseNotice").hidden = true;
-  byId("finalTarget").replaceChildren(new Option("Choose after comparison", ""));
+  replaceElementChildren("finalTarget", new Option("Choose after comparison", ""));
   setDisabled("finalTarget", true, "Compare targets before choosing a final target.");
   setDisabled("makePreview", true, "Choose a final target after comparison.");
   byId("proofHint").textContent = "Compare targets to choose a final target and build a preview.";
@@ -557,21 +561,21 @@ function updateCropReview() {
   state.cropReview = state.inventory.filter((item) => item.success && item.included && item.id && sourceNeedsCropReview(item));
   byId("openCropReview").hidden = state.cropReview.length === 0;
   byId("openCropReview").textContent = `Review ${state.cropReview.length} source crop${state.cropReview.length === 1 ? "" : "s"}`;
+  replaceElementChildren("cropReviewList");
   const list = byId("cropReviewList");
-  list.replaceChildren();
-  list.hidden = true;
+  if (list) list.hidden = true;
 }
 
 function renderInventory() {
   clearCandidateThumbnails();
   const inventory = byId("inventory");
-  inventory.replaceChildren();
+  replaceElementChildren("inventory");
   const summary = byId("poolSummary");
   const successful = state.inventory.filter((item) => item.success).length;
   const included = state.inventory.filter((item) => item.success && item.included).length;
   const failures = state.inventory.length - successful;
   const duplicates = state.inventory.filter((item) => item.success && item.duplicate).length;
-  summary.replaceChildren();
+  replaceElementChildren("poolSummary");
   [
     [included, "eligible tiles"],
     [state.inventory.length, "files reviewed"],
@@ -618,15 +622,15 @@ function renderInventory() {
 
 function renderCandidatePicker() {
   updateDimensionReadout();
+  replaceElementChildren("candidateList");
   const list = byId("candidateList");
-  list.replaceChildren();
   state.thumbnailObserver?.disconnect();
   state.thumbnailObserver = null;
   const eligible = state.inventory.filter((item) => item.success && item.included && item.id);
   const filtered = filterCandidates(eligible, byId("candidateSearch").value);
   byId("candidateCount").textContent = `${state.selectedCandidates.length} / 3 selected`;
+  replaceElementChildren("selectedCandidateTray");
   const tray = byId("selectedCandidateTray");
-  tray.replaceChildren();
   state.selectedCandidates.forEach((id) => {
     const item = recordById(id);
     if (!item) return;
@@ -649,6 +653,7 @@ function renderCandidatePicker() {
     selected.append(name, remove);
     tray.append(selected);
   });
+  if (!list || !tray) return;
   tray.hidden = state.selectedCandidates.length === 0;
   if (!eligible.length) {
     list.innerHTML = '<p class="empty-state">Build a tile pool to choose target candidates.</p>';
@@ -863,8 +868,9 @@ function updatePaperFitWarning(paper) {
 }
 
 function renderComparison(result) {
+  replaceElementChildren("comparisonResults");
   const container = byId("comparisonResults");
-  container.replaceChildren();
+  if (!container) return;
   const heading = document.createElement("h3");
   heading.textContent = "Comparison results";
   const grid = document.createElement("div");
@@ -902,7 +908,7 @@ function renderComparison(result) {
   container.hidden = false;
 
   const finalTarget = byId("finalTarget");
-  finalTarget.replaceChildren(new Option("Choose the final target", ""));
+  replaceElementChildren("finalTarget", new Option("Choose the final target", ""));
   result.results.forEach((candidate) => {
     const item = recordById(candidate.target_id);
     finalTarget.add(new Option(recordName(item || candidate.target_id), candidate.target_id));
@@ -1236,8 +1242,9 @@ function renderPreviewDetails(preview) {
   const solver = preview.solver_metadata;
   const solverText = solver ? ` Matching ${matchingDescription(solver)}; ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}; ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}; ${solver.correction_method}; ${solver.correction_scope}; reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `; ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : ""}; ${optimalityDescription(solver)}.` : "";
   details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${(dims.physical_height_inches).toFixed(2)} in after rounding. Selected grid ${layout.columns} x ${layout.rows}; ${assignmentUsageText(preview)}. ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation); tile fit ${layout.tile_fit_mode === "pad" ? "rotate and pad" : "rotate and crop"}. Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Preview correction: ${preview.render_correction.correction_method}, ${(preview.blend_strength * 100).toFixed(0)}%. Original match correction: ${preview.settings.correction_method}, ${(preview.settings.correction_strength * 100).toFixed(0)}%, ${preview.settings.correction_scope}.${solverText}`;
+  replaceElementChildren("previewWarnings");
   const warnings = byId("previewWarnings");
-  warnings.replaceChildren();
+  if (!warnings) return;
   if (preview.warnings.length) {
     preview.warnings.forEach((code) => {
       const item = document.createElement("div");
