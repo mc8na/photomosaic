@@ -273,6 +273,7 @@ test("crop review uses only Apply, Fix at center, and repeated 90-degree rotatio
   assert.match(html, />Rotate 90° clockwise<\/button>/);
   assert.doesNotMatch(html, /Rotate 180/);
   assert.doesNotMatch(html, /Reset rotation/);
+  assert.doesNotMatch(html, /start \/ center \/ end/);
   assert.doesNotMatch(html, /Reset to automatic/);
   assert.doesNotMatch(html, /Skip<\/button>/);
 

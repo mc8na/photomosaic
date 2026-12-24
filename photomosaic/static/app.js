@@ -493,7 +493,7 @@ function updateCropStatus() {
   status.className = `crop-status ${mode}`;
   status.textContent = byId("tileFitMode")?.value === "pad"
     ? "Pad-only state: the source is preserved; fixed crop is ignored"
-    : mode === "fixed" ? "Fixed crop: exactly one subject area will be used" : "Automatic crop: start / center / end candidates remain available";
+    : mode === "fixed" ? "Fixed crop" : "Automatic crop";
 }
 
 async function loadCropThumbnail(item) {
