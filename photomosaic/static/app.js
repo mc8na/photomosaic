@@ -497,9 +497,6 @@ function updateCropStatus() {
 }
 
 async function loadCropThumbnail(item) {
-  if (state.cropThumbnailUrl) URL.revokeObjectURL(state.cropThumbnailUrl);
-  state.cropThumbnailUrl = null;
-  byId("cropImage").removeAttribute("src");
   const generation = state.generation;
   try {
     const blob = await request(
@@ -507,13 +504,22 @@ async function loadCropThumbnail(item) {
       { method: "GET" },
     );
     if (generation !== state.generation || state.cropSource !== item) return;
-    state.cropThumbnailUrl = URL.createObjectURL(blob);
+
+    const nextUrl = URL.createObjectURL(blob);
     const cropImage = byId("cropImage");
+    const previousUrl = state.cropThumbnailUrl;
+
     cropImage.onload = () => {
       if (state.cropSource !== item) return;
       byId("cropViewport").style.width = "fit-content";
+      if (previousUrl) URL.revokeObjectURL(previousUrl);
+      state.cropThumbnailUrl = nextUrl;
     };
-    cropImage.src = state.cropThumbnailUrl;
+    cropImage.onerror = () => {
+      URL.revokeObjectURL(nextUrl);
+      if (generation === state.generation) showNotice(`Could not display source preview: ${recordName(item)}`, "error");
+    };
+    cropImage.src = nextUrl;
   } catch (error) {
     if (generation === state.generation) showNotice(`Could not load source preview: ${error.message}`, "error");
   }

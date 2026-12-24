@@ -302,6 +302,23 @@ test("source crop review loads an authenticated thumbnail blob", async () => {
   assert.equal(app.element("cropImage").src.startsWith("blob:"), true);
 });
 
+test("crop thumbnail swap keeps the existing image until the replacement loads", () => {
+  const app = setup();
+  app.evaluate(`
+    state.inventory = [{ id: "source-1", display_name: "Photo.jpg", success: true,
+      included: true, size: [480, 640] }];
+    state.generation = 7;
+    state.cropThumbnailUrl = "blob:previous";
+    state.cropSource = state.inventory[0];
+    byId("tileShape").value = "3:4";
+    byId("tileFitMode").value = "fill";
+  `);
+  const appSource = fs.readFileSync(path.join(__dirname, "../photomosaic/static/app.js"), "utf8");
+  const loader = appSource.slice(appSource.indexOf("async function loadCropThumbnail"), appSource.indexOf("function openCropSource"));
+  assert.doesNotMatch(loader, /removeAttribute\("src"\)/);
+  assert.doesNotMatch(loader, /revokeObjectURL\(state\.cropThumbnailUrl\)/);
+});
+
 test("paper warning follows candidates, paper dimensions, fit and final target", async () => {
   const app = setup();
   app.evaluate(`
