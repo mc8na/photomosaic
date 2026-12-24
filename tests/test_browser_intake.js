@@ -93,6 +93,100 @@ test("Fast preview is the browser default and supported shapes are explicit", ()
   assert.match(html, /value="4:3">4:3 landscape/);
 });
 
+test("retouch changes reset approvals and block rendering until the preview is updated", async () => {
+  const app = setup();
+  const calls = [];
+  let finish;
+  app.context.URL = { createObjectURL: () => "blob:new", revokeObjectURL() {} };
+  app.context.globalPost = (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    return new Promise((resolve) => { finish = resolve; });
+  };
+  app.evaluate(`
+    state.comparisonJobId = "compare"; state.finalTargetId = "target";
+    state.preview = { preview_id: "old", warnings: ["tile_upscaling"],
+      layout: { mismatch_requires_approval: true }, dimensions: { dpi: 300 } };
+    state.previewUrl = "blob:old";
+    request = async () => new Blob();
+    renderPreviewDetails = () => {};
+  `);
+  app.element("destinationPath").value = "/tmp/out.png";
+  app.element("retouchMethod").value = "lab_mean_shift";
+  app.element("retouchStrength").value = "60";
+  app.element("approveWarnings").checked = true;
+  app.element("approveGrid").checked = true;
+  await app.element("retouchStrength").emit("input");
+  assert.equal(app.element("approveWarnings").checked, false);
+  assert.equal(app.element("approveGrid").checked, false);
+  assert.equal(app.element("renderButton").disabled, true);
+  await app.evaluate("renderPrint()");
+  assert.equal(calls.length, 0);
+  const updating = app.evaluate("applyRetouch()");
+  assert.equal(app.element("retouchMethod").disabled, true);
+  assert.equal(calls[0].payload.previous_preview_id, "old");
+  assert.equal(calls[0].payload.retouch.correction_method, "lab_mean_shift");
+  assert.equal(calls[0].payload.retouch.correction_strength, 0.6);
+  await app.evaluate("renderPrint()");
+  assert.equal(calls.length, 1);
+  finish({ preview_id: "new", download_url: "/new", warnings: ["tile_upscaling"],
+    layout: { mismatch_requires_approval: true }, dimensions: { dpi: 300 } });
+  await updating;
+  assert.equal(app.evaluate("state.preview.preview_id"), "new");
+  assert.equal(app.evaluate("state.retouchDirty"), false);
+  assert.equal(app.element("renderButton").disabled, true);
+  app.element("approveWarnings").checked = true;
+  app.element("approveGrid").checked = true;
+  await app.element("approveGrid").emit("change");
+  assert.equal(app.element("renderButton").disabled, false);
+  assert.equal(app.evaluate("state.comparisonJobId"), "compare");
+});
+
+test("initial preview initializes retouch controls from effective render correction", async () => {
+  const app = setup();
+  app.context.URL = { createObjectURL: () => "blob:preview", revokeObjectURL() {} };
+  app.element("retouchMethod").options = [{ disabled: false }, { disabled: false }];
+  app.evaluate(`
+    state.comparisonJobId = "compare"; state.finalTargetId = "target";
+    paperSettings = () => ({});
+    effectiveComparisonSettings = () => ({});
+    request = async () => new Blob();
+    renderPreviewDetails = () => {};
+  `);
+  app.context.globalPost = async () => ({ preview_id: "initial", download_url: "/initial",
+    render_correction: { correction_method: "linear_blend", correction_strength: 0.35 },
+    settings: { image_mode: "grayscale" }, warnings: [], layout: { mismatch_requires_approval: false } });
+  await app.evaluate("buildPreview()");
+  assert.equal(app.element("retouchMethod").value, "linear_blend");
+  assert.equal(app.element("retouchMethod").options[1].disabled, true);
+  assert.equal(app.element("retouchStrength").value, "35");
+  assert.equal(app.element("retouchStrengthValue").textContent, "35%");
+  assert.equal(app.evaluate("state.retouchDirty"), false);
+});
+
+test("failed and stale retouch responses cannot enable rendering", async () => {
+  const app = setup();
+  let finish;
+  app.evaluate(`
+    state.comparisonJobId = "compare"; state.finalTargetId = "target";
+    state.preview = { preview_id: "old", warnings: [], layout: { mismatch_requires_approval: false } };
+  `);
+  app.element("retouchMethod").value = "linear_blend";
+  app.element("retouchStrength").value = "50";
+  app.element("destinationPath").value = "/tmp/out.png";
+  app.context.globalPost = async () => { throw new Error("offline"); };
+  await app.evaluate("applyRetouch()");
+  assert.match(app.element("retouchStatus").textContent, /failed.*Retry/);
+  assert.equal(app.element("renderButton").disabled, true);
+  assert.equal(app.evaluate("state.preview.preview_id"), "old");
+  app.context.globalPost = () => new Promise((resolve) => { finish = resolve; });
+  const updating = app.evaluate("applyRetouch()");
+  app.evaluate("state.generation += 1; state.preview = null");
+  finish({ preview_id: "stale" });
+  await updating;
+  assert.equal(app.evaluate("state.preview"), null);
+  assert.equal(app.element("renderButton").disabled, true);
+});
+
 test("Automatic tile shape follows paper output for Fill and target aspect for Keep", () => {
   const app = setup();
   app.evaluate(`

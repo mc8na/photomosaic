@@ -1,4 +1,5 @@
 import json
+import io
 import tempfile
 import threading
 import time
@@ -130,6 +131,164 @@ class T9WorkflowTests(unittest.TestCase):
         return self.request("POST", "/api/preview", {
             "comparison_job_id": job_id, "target_id": target_id, "dpi": dpi,
         })
+
+    def retouch(self, job_id, target_id, previous_id, method="linear_blend", strength=1.0):
+        return self.request("POST", "/api/preview", {
+            "comparison_job_id": job_id, "target_id": target_id,
+            "previous_preview_id": previous_id,
+            "retouch": {"correction_method": method, "correction_strength": strength},
+        })
+
+    def preview_pixels(self, preview):
+        status, data = self.request("GET", preview["download_url"])
+        self.assertEqual(status, 200)
+        with Image.open(io.BytesIO(data)) as image:
+            return image.convert("RGB").tobytes()
+
+    def test_retouch_fast_preset_is_nondestructive_and_final_render_matches(self):
+        target = self.candidate_ids[0]
+        job_id, comparison = self.compare([target], cell_limit=4, matching_preset="fast_sparse")
+        status, initial = self.create_preview(job_id, target)
+        self.assertEqual(status, 200, initial)
+        original_pixels = self.preview_pixels(initial)
+        with patch.object(server_module, "build_preview_data_from_items", side_effect=AssertionError("matching reran")):
+            status, corrected = self.retouch(job_id, target, initial["preview_id"])
+            self.assertEqual(status, 200, corrected)
+            corrected_pixels = self.preview_pixels(corrected)
+            self.assertNotEqual(original_pixels, corrected_pixels)
+            status, zero = self.retouch(job_id, target, corrected["preview_id"], strength=0.0)
+            self.assertEqual(status, 200, zero)
+            self.assertEqual(original_pixels, self.preview_pixels(zero))
+            status, lab = self.retouch(job_id, target, zero["preview_id"], method="lab_mean_shift", strength=0.7)
+            self.assertEqual(status, 200, lab)
+            self.assertNotEqual(original_pixels, self.preview_pixels(lab))
+
+        for preview in (corrected, zero, lab):
+            self.assertEqual(preview["assignment_id"], initial["assignment_id"])
+            self.assertEqual(preview["cells"], initial["cells"])
+            self.assertEqual(preview["layout"], initial["layout"])
+            self.assertEqual(preview["dimensions"], initial["dimensions"])
+            self.assertEqual(preview["solver_metadata"], initial["solver_metadata"])
+            self.assertEqual(preview["frozen_handoff"]["cells"], initial["frozen_handoff"]["cells"])
+            self.assertEqual(preview["frozen_handoff"]["source_crop_metadata"], initial["frozen_handoff"]["source_crop_metadata"])
+            self.assertEqual(preview["settings"], comparison["effective_settings"])
+        self.assertEqual(lab["settings"]["correction_strength"], 0)
+        self.assertEqual(lab["render_correction"], {"correction_method": "lab_mean_shift", "correction_strength": 0.7})
+        destination = str(Path(self.storage.name) / "retouched.png")
+        render_payload = {"destination": destination, "dpi": 300, "approve_warnings": True,
+                          "approve_grid_mismatch": True, "approved_preview_id": lab["preview_id"]}
+        status, _ = self.request("POST", "/api/render", {**render_payload, "preview_id": initial["preview_id"]})
+        self.assertEqual(status, 400)
+        status, _ = self.request("POST", "/api/render", {**render_payload, "preview_id": lab["preview_id"], "approved_preview_id": initial["preview_id"]})
+        self.assertEqual(status, 400)
+        status, render = self.request("POST", "/api/render", {**render_payload, "preview_id": lab["preview_id"]})
+        self.assertEqual(status, 202, render)
+        result = self.wait_status(render["job_id"])
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(result["result"]["frozen_handoff"]["render_correction"], lab["render_correction"])
+        with Image.open(destination) as image:
+            self.assertEqual(image.convert("RGB").tobytes(), self.preview_pixels(lab))
+        status, _ = self.request("POST", "/api/render", {**render_payload, "preview_id": lab["preview_id"]})
+        self.assertEqual(status, 400)
+
+    def test_retouch_preserves_matching_correction_and_validates_inputs(self):
+        target = self.candidate_ids[0]
+        job_id, comparison = self.compare([target], cell_limit=4, blend=0.6,
+                                          correction_method="linear_blend", correction_scope="matching")
+        status, initial = self.create_preview(job_id, target)
+        self.assertEqual(status, 200, initial)
+        base = {"comparison_job_id": job_id, "target_id": target,
+                "previous_preview_id": initial["preview_id"]}
+        for invalid in (None, {}, {"correction_method": "other", "correction_strength": 0.5},
+                        {"correction_method": "linear_blend", "correction_strength": True},
+                        {"correction_method": "linear_blend", "correction_strength": 1.1}):
+            status, _ = self.request("POST", "/api/preview", {**base, "retouch": invalid})
+            self.assertEqual(status, 400, invalid)
+        status, retouched = self.retouch(job_id, target, initial["preview_id"], "lab_mean_shift", 0.3)
+        self.assertEqual(status, 200, retouched)
+        self.assertEqual(retouched["settings"], comparison["effective_settings"])
+        self.assertEqual(retouched["settings"]["correction_strength"], 0.6)
+        self.assertEqual(retouched["solver_metadata"], initial["solver_metadata"])
+        self.assertEqual(retouched["rmse"], initial["rmse"])
+        self.assertEqual(retouched["render_correction"]["correction_strength"], 0.3)
+        status, _ = self.retouch(job_id, target, initial["preview_id"])
+        self.assertEqual(status, 400)
+
+    def test_retouch_preserves_render_only_matching_settings(self):
+        target = self.candidate_ids[0]
+        job_id, comparison = self.compare([target], cell_limit=4, blend=0.6,
+                                          correction_method="lab_mean_shift", correction_scope="render_only")
+        status, initial = self.create_preview(job_id, target)
+        self.assertEqual(status, 200, initial)
+        self.assertEqual(initial["render_correction"], {"correction_method": "lab_mean_shift", "correction_strength": 0.6})
+        status, retouched = self.retouch(job_id, target, initial["preview_id"], "linear_blend", 0.2)
+        self.assertEqual(status, 200, retouched)
+        self.assertEqual(retouched["settings"], comparison["effective_settings"])
+        self.assertEqual(retouched["settings"]["correction_scope"], "render_only")
+        self.assertEqual(retouched["solver_metadata"], initial["solver_metadata"])
+        self.assertEqual(retouched["assignment_id"], initial["assignment_id"])
+
+    def test_retouch_grayscale_source_verification_and_failed_retry(self):
+        target = self.candidate_ids[0]
+        job_id, _ = self.compare([target], cell_limit=4, image_mode="grayscale")
+        status, initial = self.create_preview(job_id, target)
+        self.assertEqual(status, 200, initial)
+        status, rejected = self.retouch(job_id, target, initial["preview_id"], "lab_mean_shift")
+        self.assertEqual(status, 400)
+        self.assertIn("grayscale", rejected["error"])
+        with patch.object(server_module, "render_print", side_effect=RuntimeError("preview failure")):
+            status, _ = self.retouch(job_id, target, initial["preview_id"])
+            self.assertNotEqual(status, 200)
+        status, _ = self.request("POST", "/api/render", {
+            "preview_id": initial["preview_id"], "destination": str(Path(self.storage.name) / "old.png"),
+            "approved_preview_id": initial["preview_id"], "approve_warnings": True, "approve_grid_mismatch": True,
+        })
+        self.assertEqual(status, 400)
+        status, retry = self.retouch(job_id, target, initial["preview_id"], strength=0.5)
+        self.assertEqual(status, 200, retry)
+        pixels = self.preview_pixels(retry)
+        self.assertTrue(all(pixels[index] == pixels[index + 1] == pixels[index + 2]
+                            for index in range(0, len(pixels), 3)))
+        self.paths[0].write_bytes(b"changed")
+        status, failure = self.retouch(job_id, target, retry["preview_id"])
+        self.assertEqual(status, 400)
+        self.assertIn("verification", failure["error"])
+        status, _ = self.request("POST", "/api/render", {
+            "preview_id": retry["preview_id"], "destination": str(Path(self.storage.name) / "changed.png"),
+            "approved_preview_id": retry["preview_id"], "approve_warnings": True, "approve_grid_mismatch": True,
+        })
+        self.assertEqual(status, 400)
+
+    def test_retouch_blocks_overlapping_render_and_stale_completion(self):
+        target = self.candidate_ids[0]
+        job_id, _ = self.compare([target], cell_limit=4)
+        status, initial = self.create_preview(job_id, target)
+        self.assertEqual(status, 200, initial)
+        entered, release = threading.Event(), threading.Event()
+        original = server_module.render_print
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return original(*args, **kwargs)
+
+        responses = []
+        with patch.object(server_module, "render_print", side_effect=delayed):
+            thread = threading.Thread(target=lambda: responses.append(self.retouch(job_id, target, initial["preview_id"])))
+            thread.start()
+            self.assertTrue(entered.wait(5))
+            status, _ = self.retouch(job_id, target, initial["preview_id"], strength=0.2)
+            self.assertEqual(status, 400)
+            status, _ = self.request("POST", "/api/render", {
+                "preview_id": initial["preview_id"], "destination": str(Path(self.storage.name) / "overlap.png"),
+                "approved_preview_id": initial["preview_id"], "approve_warnings": True, "approve_grid_mismatch": True,
+            })
+            self.assertEqual(status, 400)
+            self.request("POST", "/api/invalidate", {})
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertNotEqual(responses[0][0], 200)
 
     def test_one_two_three_candidates_share_all_tiles_and_provisional_rmse(self):
         self.assertEqual(len(self.pool_ids), 5)

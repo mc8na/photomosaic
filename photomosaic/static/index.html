@@ -234,6 +234,16 @@
       <div id="previewResult" class="preview-result" hidden>
         <div class="preview-image-wrap"><img id="previewImage" alt="Photomosaic preview of the selected target"></div>
         <div class="preview-details">
+          <div class="retouch-controls">
+            <h3>Retouch preview</h3>
+            <p class="field-note">Render correction only. Matching settings and the assigned tiles remain unchanged.</p>
+            <label for="retouchMethod">Retouch method</label>
+            <select id="retouchMethod"><option value="linear_blend">Linear blend</option><option value="lab_mean_shift">Lab mean shift</option></select>
+            <label for="retouchStrength">Retouch strength <span id="retouchStrengthValue">Off</span></label>
+            <input id="retouchStrength" type="range" min="0" max="100" step="1" value="0">
+            <button id="applyRetouch" class="button secondary" type="button">Update preview</button>
+            <p id="retouchStatus" class="field-note" role="status" aria-live="polite"></p>
+          </div>
           <div id="previewDimensions" class="dimension-readout"></div>
           <div id="previewWarnings" class="warning-list"></div>
           <div id="resourceSummary" class="resource-summary"></div>

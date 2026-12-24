@@ -221,6 +221,11 @@ input[type="range"] { width: 100%; margin: 9px 0 0; }
 .preview-image-wrap { min-height: 160px; display: grid; place-items: center; overflow: hidden; background: #dce5df; border: 1px solid var(--line); }
 .preview-image-wrap img { display: block; max-width: 100%; max-height: 640px; object-fit: contain; }
 .preview-details { display: grid; gap: 12px; }
+.retouch-controls { display: grid; gap: 8px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.retouch-controls h3 { margin: 0; font-size: 16px; }
+.retouch-controls label, .retouch-controls .field-note { margin: 0; }
+.retouch-controls input[type="range"] { margin: 0; }
+.retouch-controls .button { justify-self: start; }
 .warning-list { display: grid; gap: 7px; }
 .warning-item { padding: 9px 11px; border-left: 3px solid var(--coral); background: var(--soft-red); font-size: 11px; line-height: 1.45; }
 .warning-item.ok { border-color: var(--green); background: var(--soft-green); }

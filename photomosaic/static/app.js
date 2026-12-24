@@ -22,7 +22,9 @@ const state = {
   finalTargetId: "",
   preview: null,
   previewUrl: null,
+  retouchDirty: false,
   renderJobId: null,
+  renderStarting: false,
   generation: 0,
   invalidateTimer: null,
   invalidatePromise: Promise.resolve(),
@@ -249,6 +251,7 @@ function clearPreview() {
   if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
   state.previewUrl = null;
   state.preview = null;
+  state.retouchDirty = false;
   byId("previewResult").hidden = true;
   byId("previewProgress").hidden = true;
   byId("previewImage").removeAttribute("src");
@@ -283,10 +286,14 @@ function updateRenderButton() {
   }
   const needsWarningApproval = state.preview.warnings.length > 0;
   const needsGridApproval = state.preview.layout.mismatch_requires_approval;
-  const disabled = !byId("destinationPath").value.trim()
+  const disabled = state.previewBuilding || state.retouchDirty || state.renderStarting || Boolean(state.renderJobId)
+    || !byId("destinationPath").value.trim()
     || (needsWarningApproval && !byId("approveWarnings").checked)
     || (needsGridApproval && !byId("approveGrid").checked);
-  const reason = !byId("destinationPath").value.trim() ? "Enter a new output PNG path."
+  const reason = state.previewBuilding ? "Wait for the preview to finish."
+    : state.retouchDirty ? "Update and review the retouch preview first."
+      : state.renderStarting || state.renderJobId ? "Rendering the approved preview."
+        : !byId("destinationPath").value.trim() ? "Enter a new output PNG path."
     : needsWarningApproval && !byId("approveWarnings").checked ? "Approve the preview warnings first."
       : needsGridApproval && !byId("approveGrid").checked ? "Approve the grid mismatch first." : "";
   setDisabled("renderButton", disabled, reason);
@@ -1054,6 +1061,7 @@ async function buildPreview() {
   updatePoolControls();
   clearNotice();
   await discardPreview();
+  state.retouchDirty = true;
   const generation = state.generation;
   byId("previewProgress").hidden = false;
   setDisabled("makePreview", true, "Choose a final target after comparison.");
@@ -1076,11 +1084,17 @@ async function buildPreview() {
     }
     state.previewUrl = URL.createObjectURL(imageResponse);
     byId("previewImage").src = state.previewUrl;
+    byId("retouchMethod").value = preview.render_correction.correction_method;
+    byId("retouchMethod").options[1].disabled = preview.settings.image_mode === "grayscale";
+    byId("retouchStrength").value = String(Math.round(preview.render_correction.correction_strength * 100));
+    byId("retouchStrengthValue").textContent = Number(byId("retouchStrength").value) ? `${byId("retouchStrength").value}%` : "Off";
+    byId("retouchStatus").textContent = "Current preview correction";
     renderPreviewDetails(preview);
     byId("previewProgress").hidden = true;
     byId("previewResult").hidden = false;
     byId("warningApprovalRow").hidden = preview.warnings.length === 0;
     byId("gridApprovalRow").hidden = !preview.layout.mismatch_requires_approval;
+    state.retouchDirty = false;
     updateRenderButton();
   } catch (error) {
     byId("previewProgress").hidden = true;
@@ -1088,8 +1102,69 @@ async function buildPreview() {
   } finally {
     state.previewBuilding = false;
     updatePoolControls();
+    updateRenderButton();
     setDisabled("makePreview", !state.comparisonJobId || !state.finalTargetId,
       "Choose a final target after comparison.");
+  }
+}
+
+function retouchChanged() {
+  if (!state.preview) return;
+  state.retouchDirty = true;
+  byId("approveWarnings").checked = false;
+  byId("approveGrid").checked = false;
+  byId("retouchStrengthValue").textContent = Number(byId("retouchStrength").value) ? `${byId("retouchStrength").value}%` : "Off";
+  byId("retouchStatus").textContent = "Changes not yet applied";
+  updateRenderButton();
+}
+
+async function applyRetouch() {
+  if (!state.preview || state.previewBuilding || state.renderStarting || state.renderJobId) return;
+  const generation = state.generation;
+  state.previewBuilding = true;
+  retouchChanged();
+  byId("retouchMethod").disabled = true;
+  byId("retouchStrength").disabled = true;
+  setDisabled("applyRetouch", true, "Updating the preview.");
+  setDisabled("makePreview", true, "Updating the preview.");
+  byId("previewProgress").hidden = false;
+  byId("retouchStatus").textContent = "Updating preview...";
+  updatePoolControls();
+  try {
+    const preview = await post("/api/preview", {
+      comparison_job_id: state.comparisonJobId,
+      target_id: state.finalTargetId,
+      previous_preview_id: state.preview.preview_id,
+      retouch: { correction_method: byId("retouchMethod").value,
+        correction_strength: Number(byId("retouchStrength").value) / 100 },
+    });
+    if (generation !== state.generation) return;
+    state.preview = preview;
+    const image = await request(preview.download_url, { method: "GET" });
+    if (generation !== state.generation) return;
+    if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
+    state.previewUrl = URL.createObjectURL(image);
+    byId("previewImage").src = state.previewUrl;
+    renderPreviewDetails(preview);
+    byId("warningApprovalRow").hidden = preview.warnings.length === 0;
+    byId("gridApprovalRow").hidden = !preview.layout.mismatch_requires_approval;
+    state.retouchDirty = false;
+    byId("retouchStatus").textContent = "Preview updated. Review before rendering.";
+  } catch (error) {
+    if (generation === state.generation) {
+      byId("retouchStatus").textContent = `Preview update failed: ${error.message}. Retry the update.`;
+      showNotice(error.message, "error");
+    }
+  } finally {
+    state.previewBuilding = false;
+    byId("previewProgress").hidden = true;
+    byId("retouchMethod").disabled = false;
+    byId("retouchStrength").disabled = false;
+    setDisabled("applyRetouch", false);
+    setDisabled("makePreview", !state.comparisonJobId || !state.finalTargetId,
+      "Choose a final target after comparison.");
+    updatePoolControls();
+    updateRenderButton();
   }
 }
 
@@ -1108,7 +1183,7 @@ function renderPreviewDetails(preview) {
   const targetCrop = layout.target_crop;
   const solver = preview.solver_metadata;
   const solverText = solver ? ` Matching ${matchingDescription(solver)}; ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}; ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}; ${solver.correction_method}; ${solver.correction_scope}; reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `; ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : ""}; ${optimalityDescription(solver)}.` : "";
-  details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${(dims.physical_height_inches).toFixed(2)} in after rounding. Selected grid ${layout.columns} x ${layout.rows}; ${assignmentUsageText(preview)}. ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation); tile fit ${layout.tile_fit_mode === "pad" ? "rotate and pad" : "rotate and crop"}. Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Correction strength ${(preview.blend_strength * 100).toFixed(0)}%.${solverText}`;
+  details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${(dims.physical_height_inches).toFixed(2)} in after rounding. Selected grid ${layout.columns} x ${layout.rows}; ${assignmentUsageText(preview)}. ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation); tile fit ${layout.tile_fit_mode === "pad" ? "rotate and pad" : "rotate and crop"}. Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Preview correction: ${preview.render_correction.correction_method}, ${(preview.blend_strength * 100).toFixed(0)}%. Original match correction: ${preview.settings.correction_method}, ${(preview.settings.correction_strength * 100).toFixed(0)}%, ${preview.settings.correction_scope}.${solverText}`;
   const warnings = byId("previewWarnings");
   warnings.replaceChildren();
   if (preview.warnings.length) {
@@ -1225,8 +1300,12 @@ async function startComparison() {
 }
 
 async function renderPrint() {
-  if (!state.preview || !byId("destinationPath").value.trim()) return;
+  if (!state.preview || state.previewBuilding || state.retouchDirty || state.renderStarting || state.renderJobId || !byId("destinationPath").value.trim()) return;
   clearNotice();
+  state.renderStarting = true;
+  byId("retouchMethod").disabled = true;
+  byId("retouchStrength").disabled = true;
+  setDisabled("applyRetouch", true, "Rendering the approved preview.");
   setDisabled("renderButton", true, "Rendering the approved preview.");
   byId("renderResult").textContent = "";
   try {
@@ -1257,6 +1336,10 @@ async function renderPrint() {
     byId("renderResult").className = "render-result error";
     byId("renderResult").textContent = error.message;
   } finally {
+    state.renderStarting = false;
+    byId("retouchMethod").disabled = false;
+    byId("retouchStrength").disabled = false;
+    setDisabled("applyRetouch", false);
     updatePoolControls();
     updateRenderButton();
   }
@@ -1550,6 +1633,9 @@ function bindEvents() {
       : "Choose a final target to enable the private preview.";
   });
   byId("makePreview").addEventListener("click", buildPreview);
+  byId("retouchMethod").addEventListener("change", retouchChanged);
+  byId("retouchStrength").addEventListener("input", retouchChanged);
+  byId("applyRetouch").addEventListener("click", applyRetouch);
   byId("downloadPreview").addEventListener("click", () => {
     if (!state.previewUrl) return;
     const anchor = document.createElement("a");

@@ -360,7 +360,13 @@ the target; Keep target shape preserves its ratio and may leave the sheet unfill
 Automatic tile shape follows the paper aspect for Fill and each target aspect
 for Keep; manual shapes remain available. Review the
 private preview and crop, upscaling, grid, output, memory, and disk warnings
-before approval. Enter a new absolute destination path to render; the browser
+before approval. In the preview, retouch can change the correction method and
+strength without rematching or changing tile choices, crops, rotations, or
+positions. Update and review the preview again before rendering. Retouch starts
+from the original assigned tiles and is available after Fast preview (Sparse),
+whose matching correction remains zero. Comparison scores and matching settings
+still describe the original match. Lab mean shift is unavailable in grayscale.
+Enter a new absolute destination path to render; the browser
 can also download the private preview PNG.
 
 Imports, comparisons, previews, and renders expose status and cancellation.

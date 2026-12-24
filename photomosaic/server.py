@@ -222,6 +222,7 @@ class Session:
         self.import_cancellation = threading.Event()
         self.import_job: dict | None = None
         self.preview_building = False
+        self.retouch_heads: dict[str, str] = {}
         self.lock = threading.RLock()
         self.closed = False
         self.closed_event = threading.Event()
@@ -309,6 +310,7 @@ class LocalAppBackend:
 
     def invalidate_comparisons(self, session: Session) -> dict:
         session.comparison_generation += 1
+        session.retouch_heads.clear()
         running = [job for job in session.jobs.values() if job.get("status") == "running"]
         for job in running:
             job["cancellation"].set()
@@ -1470,15 +1472,40 @@ class LocalAppBackend:
         dpi = payload.get("dpi", frozen.get("dpi", 300))
         if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi != frozen.get("dpi", 300):
             raise BackendError("Preview DPI differs from the comparison job")
+        preview = job["previews"].get(target_id)
+        if preview is None:
+            raise BackendError("Comparison preview data is unavailable; rerun comparison")
+        retouch = payload.get("retouch")
+        if "retouch" in payload:
+            if not isinstance(retouch, dict) or set(retouch) != {"correction_method", "correction_strength"}:
+                raise BackendError("Retouch requires correction_method and correction_strength")
+            method = _require_choice(retouch, "correction_method", ("linear_blend", "lab_mean_shift"), "linear_blend")
+            strength = _require_strength(retouch)
+            if preview.image_mode == "grayscale" and method == "lab_mean_shift":
+                raise BackendError("lab_mean_shift correction is unsupported with grayscale image_mode")
+            preview = replace(preview, correction_method=method, blend_strength=strength)
+            previous_id = payload.get("previous_preview_id")
+            with session.lock:
+                previous = session.results.get(previous_id) if isinstance(previous_id, str) else None
+                if (previous is None or previous.get("kind") != "preview"
+                        or previous.get("comparison_job_id") != job_id
+                        or previous["preview"].target_id != target_id
+                        or previous.get("pool_generation") != session.pool_generation
+                        or previous.get("comparison_generation") != session.comparison_generation
+                        or session.retouch_heads.get(job_id, previous_id) != previous_id):
+                    raise BackendError("Retouch preview is unknown or stale")
+                if any(item.get("status") == "running" for item in session.jobs.values()):
+                    raise BackendError("Wait for the current render operation to finish")
+                session.retouch_heads[job_id] = previous_id
+                for record in session.results.values():
+                    if record.get("kind") == "preview" and record.get("comparison_job_id") == job_id:
+                        record["superseded"] = True
         try:
             for item in job["pool_inventory"]:
                 if item.record.success:
                     item.verify()
         except Exception as exc:
             raise BackendError(f"Preview source verification failed: {exc}")
-        preview = job["previews"].get(target_id)
-        if preview is None:
-            raise BackendError("Comparison preview data is unavailable; rerun comparison")
         layout = preview.layout
         if preview.assignment.assignment_id != target_result["assignment_id"]:
             raise BackendError("Preview identity changed; rerun the comparison")
@@ -1486,22 +1513,43 @@ class LocalAppBackend:
         preview_dir.mkdir(mode=0o700, exist_ok=True)
         os.chmod(preview_dir, 0o700)
         preview_path = preview_dir / f"{secrets.token_hex(12)}.png"
-        rendered = render_print(_small_preview(preview), job["pool_inventory"], preview_path,
-                                dpi=dpi, replace=False)
+        try:
+            render_print(_small_preview(preview), job["pool_inventory"], preview_path,
+                         dpi=dpi, replace=False)
+        except Exception as exc:
+            preview_path.unlink(missing_ok=True)
+            raise BackendError(f"Preview rendering failed: {exc}") from exc
         preview_id = "preview-" + secrets.token_hex(12)
         solver_metadata = _solver_metadata(
             preview.assignment, frozen["swap_iteration_limit"],
             frozen.get("matching_preset"),
         )
         frozen_handoff = self._frozen_handoff(preview, frozen, solver_metadata)
-        session.results[preview_id] = {"kind": "preview", "path": preview_path,
-                                       "preview": preview, "assignment_id": preview.assignment.assignment_id,
-                                       "frozen_handoff": frozen_handoff,
-                                       "comparison_job_id": job_id,
-                                       "pool_generation": job["pool_generation"],
-                                       "comparison_generation": job["comparison_generation"],
-                                       "inventory": job["pool_inventory"], "dpi": dpi,
-                                       "settings": frozen}
+        if retouch is not None:
+            frozen_handoff["render_correction"] = {"correction_method": preview.correction_method,
+                                                   "correction_strength": preview.blend_strength}
+        with session.lock:
+            if (session.closed or job.get("pool_generation") != session.pool_generation
+                    or job.get("comparison_generation") != session.comparison_generation
+                    or (retouch is not None and (previous_id not in session.results
+                        or session.retouch_heads.get(job_id) != previous_id))):
+                preview_path.unlink(missing_ok=True)
+                raise BackendError("Preview became stale while rendering")
+            session.results[preview_id] = {"kind": "preview", "path": preview_path,
+                                           "preview": preview, "assignment_id": preview.assignment.assignment_id,
+                                           "frozen_handoff": frozen_handoff,
+                                           "comparison_job_id": job_id,
+                                           "pool_generation": job["pool_generation"],
+                                           "comparison_generation": job["comparison_generation"],
+                                           "inventory": job["pool_inventory"], "dpi": dpi,
+                                           "settings": frozen}
+            if retouch is not None:
+                session.retouch_heads[job_id] = preview_id
+            elif job_id in session.retouch_heads:
+                for old_id, record in session.results.items():
+                    if old_id != preview_id and record.get("comparison_job_id") == job_id:
+                        record["superseded"] = True
+                session.retouch_heads[job_id] = preview_id
         retained = [cell.crop.retained_fraction for cell in preview.cell_assignments]
         return {
             "preview_id": preview_id,
@@ -1525,6 +1573,8 @@ class LocalAppBackend:
             "relative_match_score": preview.assignment.relative_match_score,
             "blend_strength": preview.blend_strength,
             "correction_strength": preview.blend_strength,
+            "render_correction": {"correction_method": preview.correction_method,
+                                  "correction_strength": preview.blend_strength},
             "settings": dict(frozen),
             "frozen_handoff": frozen_handoff,
             "source_crop_metadata": list(preview.source_crop_metadata),
@@ -1541,6 +1591,8 @@ class LocalAppBackend:
         if preview_id not in session.results:
             raise BackendError("Preview is unknown or stale")
         preview_record = session.results[preview_id]
+        if session.preview_building or preview_record.get("superseded"):
+            raise BackendError("Preview is being updated or has been superseded")
         if preview_record["pool_generation"] != session.pool_generation:
             raise BackendError("Preview is stale because the pool changed")
         if preview_record["comparison_generation"] != session.comparison_generation:
@@ -1889,13 +1941,17 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                                                               bool(payload.get("recursive", True))))
             elif path == "/api/invalidate":
                 self._read_json()
-                self._json(200, self.backend.invalidate_comparisons(session))
+                with session.lock:
+                    result = self.backend.invalidate_comparisons(session)
+                self._json(200, result)
             elif path == "/api/invalidate-preview":
                 payload = self._read_json()
                 preview_id = payload.get("preview_id")
                 if not isinstance(preview_id, str) or not preview_id:
                     raise BackendError("preview_id is required")
-                self._json(200, self.backend.invalidate_preview(session, preview_id))
+                with session.lock:
+                    result = self.backend.invalidate_preview(session, preview_id)
+                self._json(200, result)
             elif path == "/api/upload":
                 payload = self._read_json()
                 self._json(200, {"uploaded": self.backend.upload(session, payload.get("files", []))})
@@ -1913,14 +1969,22 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 self._json(202, self.backend.create_comparison_job(session, payload))
             elif path == "/api/preview":
                 payload = self._read_json()
-                session.preview_building = True
+                with session.lock:
+                    if session.preview_building:
+                        raise BackendError("A preview is being built")
+                    if any(job.get("status") == "running" for job in session.jobs.values()):
+                        raise BackendError("Wait for the current comparison or render operation to finish")
+                    session.preview_building = True
                 try:
                     self._json(200, self.backend.create_preview(session, payload))
                 finally:
-                    session.preview_building = False
+                    with session.lock:
+                        session.preview_building = False
             elif path == "/api/render":
                 payload = self._read_json()
-                self._json(202, self.backend.create_render_job(session, payload))
+                with session.lock:
+                    result = self.backend.create_render_job(session, payload)
+                self._json(202, result)
             elif path.startswith("/api/cancel/"):
                 job_id = path.rsplit("/", 1)[1]
                 self._json(200, self.backend.cancel(session, job_id))
