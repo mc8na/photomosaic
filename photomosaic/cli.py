@@ -52,6 +52,20 @@ def _parser() -> argparse.ArgumentParser:
                                  help="fill tiles by rotating/cropping, or pad by rotating/padding")
             command.add_argument("--cell-limit", type=int)
             command.add_argument("--blend", type=float, default=0.0, help="linear-light blend strength from 0 to 0.5")
+            command.add_argument("--matching-algorithm", choices=("exact", "greedy", "greedy_swaps", "sparse"),
+                                 default="exact", help="matching solver (default: exact)")
+            command.add_argument("--source-reuse-limit", choices=("one", "two", "three", "unlimited"),
+                                 default="one", help="maximum reuse of a source image")
+            command.add_argument("--swap-iteration-limit", type=int, default=100,
+                                 help="maximum greedy-swap iterations")
+            command.add_argument("--sparse-candidate-count", type=int, default=20,
+                                 help="coarse candidates retained per cell in sparse mode")
+            command.add_argument("--sparse-fallback", choices=("none", "greedy_swaps"),
+                                 default="greedy_swaps", help="sparse retained-edge fallback policy")
+            command.add_argument("--descriptor-mode", choices=("4x4", "multiscale"),
+                                 default="4x4", help="source and target descriptor mode")
+            command.add_argument("--image-mode", choices=("full_color", "grayscale"),
+                                 default="full_color", help="matching image color mode")
             if name == "score":
                 command.add_argument("--exclude-target", action="store_true")
         if name == "score":
@@ -366,7 +380,16 @@ def _run(args):
             return result
         layout_settings = LayoutSettings(tile_shape=args.tile_shape, cell_limit=args.cell_limit,
                                          tile_fit_mode=args.tile_fit)
-        assignment_settings = AssignmentSettings(blend_strength=args.blend)
+        assignment_settings = AssignmentSettings(
+            blend_strength=args.blend,
+            matching_algorithm=args.matching_algorithm,
+            source_reuse_limit=args.source_reuse_limit,
+            swap_iteration_limit=args.swap_iteration_limit,
+            sparse_candidate_count=args.sparse_candidate_count,
+            sparse_fallback=args.sparse_fallback,
+            descriptor_mode=args.descriptor_mode,
+            image_mode=args.image_mode,
+        )
         if args.command == "compare":
             return _compare(args, pool, imported, inventory, layout_settings, assignment_settings)
         target_path = Path(args.target).expanduser().resolve()

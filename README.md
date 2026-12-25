@@ -175,6 +175,8 @@ EXIF orientation is applied before that step and original files are unchanged.
 See `python -m photomosaic compare --help` and `score --help` for tile shape,
 cell limit, blending and single-target scoring.
 
+CLI score and compare commands expose `--matching-algorithm exact|greedy|greedy_swaps|sparse` (Exact is the default). They also accept `--source-reuse-limit one|two|three|unlimited`, `--swap-iteration-limit`, `--sparse-candidate-count`, `--sparse-fallback none|greedy_swaps`, `--descriptor-mode 4x4|multiscale`, and `--image-mode full_color|grayscale`. Existing `--blend`, tile shape, and tile-fit options remain unchanged. For explicit Fast Approximate parity use sparse, reuse one, K 30, fallback none, 4x4 descriptors, full color, and blend 0.
+
 Matching modes expose Exact as the quality reference and Fast Approximate,
 Greedy Approximate, or Sparse Approximate for larger pools. Sparse mode uses
 bounded coarse-to-fine candidate search, versioned persistent descriptors, and

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -268,10 +269,12 @@ def main() -> int:
     parser.add_argument("--candidate-count", type=int, choices=(1, 3), default=3)
     parser.add_argument("--width", type=int, default=1024)
     parser.add_argument("--height", type=int, default=768)
-    parser.add_argument("--timeout", type=float, default=3500)
+    parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--final", action="store_true")
     parser.add_argument("--import-only", action="store_true")
     parser.add_argument("--source-dir", type=Path)
+    parser.add_argument("--target", type=Path,
+                        help="target image; for real folders it is the sole candidate and is included in every subset")
     parser.add_argument("--trial-type", choices=("cold", "warm"), default="cold")
     parser.add_argument("--matching-algorithm",
                         choices=("exact", "greedy", "greedy_swaps", "sparse"),
@@ -307,7 +310,24 @@ def main() -> int:
     with Timer("dataset_generation", stages):
         if args.source_dir:
             source_root = args.source_dir.resolve()
-            paths = [p.resolve() for p in sorted(source_root.iterdir()) if p.is_file()][:args.count]
+            available = [p.resolve() for p in sorted(source_root.iterdir())
+                         if p.is_file() and not p.name.startswith(".")]
+            target = args.target.resolve() if args.target else None
+            if target is not None:
+                if target not in available:
+                    raise RuntimeError("target must be an existing file in the source directory")
+                others = [p for p in available if p != target]
+                effective_count = min(args.count, len(available))
+                if args.count > len(available):
+                    effective_count = len(available)
+                selected = others[:max(0, effective_count - 1)]
+                paths = [target] + selected
+            else:
+                effective_count = min(args.count, len(available))
+                paths = available[:effective_count]
+            fingerprint = hashlib.sha256()
+            for p in paths:
+                fingerprint.update(p.read_bytes())
         else:
             paths = generate_dataset(dataset, args.count, args.width, args.height)
 
@@ -327,6 +347,12 @@ def main() -> int:
         "python": sys.version,
         "numpy": np.__version__,
         "count_requested": args.count,
+        "count_available": len(available) if args.source_dir else args.count,
+        "count_used": len(paths),
+        "dataset_fingerprint_sha256": hashlib.sha256(b"".join(
+            p.read_bytes() for p in sorted(paths)
+        )).hexdigest() if args.source_dir else None,
+        "target_included": bool(args.source_dir and args.target and target in paths),
         "candidate_count_requested": args.candidate_count,
         "effective_settings_requested": {
             "matching_algorithm": args.matching_algorithm,
@@ -439,7 +465,8 @@ def main() -> int:
             "min_height": min(heights), "max_height": max(heights),
         }
 
-    candidates = [pool_item for pool_item in usable[:args.candidate_count]]
+    candidates = [pool_item for pool_item in usable
+                  if args.target and Path(pool_item.path).expanduser().resolve() == args.target.resolve()] if args.target else [pool_item for pool_item in usable[:args.candidate_count]]
     candidate_ids = [__import__("photomosaic.assignment", fromlist=["source_item_id"]).source_item_id(item)
                      for item in candidates]
 

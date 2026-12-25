@@ -47,6 +47,71 @@ class T7CliTests(unittest.TestCase):
         arguments.extend(map(str, sources))
         return cli._parser().parse_args(arguments)
 
+    def test_matching_algorithm_defaults_and_sparse_parsing(self):
+        score = cli._parser().parse_args([
+            "score", "--target", "source.png", "--width", "8", "--height", "8", "source.png",
+        ])
+        self.assertEqual(score.matching_algorithm, "exact")
+        self.assertEqual(score.source_reuse_limit, "one")
+        self.assertEqual(score.sparse_candidate_count, 20)
+        self.assertEqual(score.sparse_fallback, "greedy_swaps")
+        self.assertEqual(score.descriptor_mode, "4x4")
+        self.assertEqual(score.image_mode, "full_color")
+
+        sparse = cli._parser().parse_args([
+            "compare", "--candidate", "target.png", "--width", "8", "--height", "8",
+            "--matching-algorithm", "sparse", "--source-reuse-limit", "one",
+            "--swap-iteration-limit", "25", "--sparse-candidate-count", "30",
+            "--sparse-fallback", "none", "--descriptor-mode", "4x4",
+            "--image-mode", "full_color", "--blend", "0", "target.png", "source.png",
+        ])
+        self.assertEqual(sparse.matching_algorithm, "sparse")
+        self.assertEqual(sparse.source_reuse_limit, "one")
+        self.assertEqual(sparse.swap_iteration_limit, 25)
+        self.assertEqual(sparse.sparse_candidate_count, 30)
+        self.assertEqual(sparse.sparse_fallback, "none")
+        self.assertEqual(sparse.descriptor_mode, "4x4")
+        self.assertEqual(sparse.image_mode, "full_color")
+
+    def test_sparse_settings_propagate_to_assignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sources = self.make_sources(root)
+            original = cli.build_preview_data
+            captured = {}
+
+            def capture(layout, target_id, target, eligible, settings, **kwargs):
+                captured.update(
+                    matching_algorithm=settings.matching_algorithm,
+                    source_reuse_limit=settings.source_reuse_limit,
+                    swap_iteration_limit=settings.swap_iteration_limit,
+                    sparse_candidate_count=settings.sparse_candidate_count,
+                    sparse_fallback=settings.sparse_fallback,
+                    descriptor_mode=settings.descriptor_mode,
+                    image_mode=settings.image_mode,
+                    blend_strength=settings.blend_strength,
+                )
+                return original(layout, target_id, target, eligible, settings, **kwargs)
+
+            arguments = ["score", "--target", str(sources[0]), "--width", "8", "--height", "8",
+                         "--matching-algorithm", "sparse", "--source-reuse-limit", "one",
+                         "--swap-iteration-limit", "25", "--sparse-candidate-count", "30",
+                         "--sparse-fallback", "none", "--descriptor-mode", "4x4",
+                         "--image-mode", "grayscale", "--blend", "0", *map(str, sources)]
+            with patch.object(cli, "build_preview_data", side_effect=capture):
+                cli._run(cli._parser().parse_args(arguments))
+
+            self.assertEqual(captured, {
+                "matching_algorithm": "sparse",
+                "source_reuse_limit": "one",
+                "swap_iteration_limit": 25,
+                "sparse_candidate_count": 30,
+                "sparse_fallback": "none",
+                "descriptor_mode": "4x4",
+                "image_mode": "grayscale",
+                "blend_strength": 0.0,
+            })
+
     def test_synthetic_workflow_preserves_sources(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
