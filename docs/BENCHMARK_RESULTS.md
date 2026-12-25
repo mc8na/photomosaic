@@ -64,7 +64,9 @@ No stage benchmark rows have been recorded yet. Stage 0 must append the exact 10
 | greedy_swaps | 50 | 22.45 s / 22.45 s | 9.65 s / 9.65 s | 7x7 / 49 | not recorded in this aggregate row | 79.98 MiB cold; 79.38 MiB warm | complete |
 | sparse Fast Approximate | 50 | 62.72 s / 62.72 s | 5.73 s / 5.73 s | 7x7 / 49 | not recorded in this aggregate row | 82.34 MiB cold; 79.35 MiB warm | complete |
 | exact | 100 | 74.69 s / 74.69 s | 33.89 s / 33.89 s | 10x10 / 100 | not recorded in this aggregate row | 108.84 MiB cold; 116.45 MiB warm | complete |
-| greedy, greedy_swaps, sparse | 100 | interrupted while sweep was being stopped | interrupted while sweep was being stopped | not recorded | not recorded | not recorded | not completed; no 100-source timeout evidence |
+| greedy | 100 | 90.63 s / 90.63 s | 171.50 s / 171.50 s | 10x10 / 100 | not recorded in this aggregate row | 112.61 MiB cold; 117.46 MiB warm | complete |
+| greedy_swaps | 100 | 73.92 s / 73.92 s | 42.43 s / 42.43 s | 10x10 / 100 | not recorded in this aggregate row | 111.75 MiB cold; 100.91 MiB warm | complete |
+| sparse Fast Approximate | 100 | 292.13 s / 292.13 s | interrupted after exceeding six minutes without a completed report | 10x10 / 100 | not recorded in this aggregate row | 116.38 MiB cold; pending | cold complete; warm interrupted, no timeout evidence |
 
 ### 10-source stage timings
 
@@ -81,4 +83,4 @@ No stage benchmark rows have been recorded yet. Stage 0 must append the exact 10
 - Import cache misses: 10; persistent cache remains private outside the repository
 - 10-source grid: 3 columns x 3 rows, 9 slots
 - Validation: 263 Python tests and 34 browser intake tests passed
-- Caveats: The 10-source exact values are initial real-photo measurements, not 100/1,500-source evidence. Approximate modes are tradeoffs against exact on the same objective settings. No PNG or raw JSON has been committed; private raw reports remain in temporary storage outside the repository.
+- Caveats: The 10-source exact values are initial real-photo measurements, not 100/1,500-source evidence. Approximate modes are tradeoffs against exact on the same objective settings. The 100-source sparse warm trial was interrupted after more than six minutes and has no timeout or complete status. No PNG or raw JSON has been committed; private raw reports remain in temporary storage outside the repository.
