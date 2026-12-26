@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, replace
 import hashlib
-import inspect
 import json
 import math
 from pathlib import Path
@@ -13,7 +12,12 @@ import signal
 import sys
 import threading
 
-from .assignment import AssignmentSettings, build_preview_data, source_from_pool_item, source_item_id
+from .assignment import (
+    AssignmentSettings,
+    build_preview_data_from_items,
+    source_from_pool_item,
+    source_item_id,
+)
 from .images import ImageError
 from .layout import LayoutSettings, PixelCell, build_layout, partition_axis
 from .pool import (
@@ -76,6 +80,8 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--compression-level", type=int, choices=(1, 2, 3), default=1)
             command.add_argument("--approve-grid-mismatch", action="store_true")
             command.add_argument("--expected-job-id", help="job ID approved after reviewing the preview")
+            command.add_argument("--export-without-review", action="store_true",
+                                 help="export without reviewing a prior preview (requires --output)")
         if name == "compare":
             command.add_argument("--candidate", action="append", required=True,
                                  help="explicit target candidate path; repeat once or twice")
@@ -86,6 +92,8 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--compression-level", type=int, choices=(1, 2, 3), default=1)
             command.add_argument("--approve-grid-mismatch", action="store_true")
             command.add_argument("--expected-job-id", help="job ID approved after reviewing the preview")
+            command.add_argument("--export-without-review", action="store_true",
+                                 help="export without reviewing a prior preview (requires --output)")
         command.add_argument("files", nargs="+", help="source image paths")
     return parser
 
@@ -195,6 +203,18 @@ def _small_preview(preview):
                    pixel_edges_y=edges_y, cells=cells))
 
 
+def _build_cli_preview_data(layout, target_id, target, items, settings, *,
+                            descriptor_cache, persistent_descriptor_cache,
+                            cancel_event=None):
+    return build_preview_data_from_items(
+        layout, target_id, target, items, settings,
+        cancel_event=cancel_event,
+        descriptor_cache=descriptor_cache,
+        persistent_descriptor_cache=persistent_descriptor_cache,
+        legacy_pad_identity=True,
+    )
+
+
 def _compare(args, pool, imported, inventory, layout_settings, assignment_settings):
     if not 1 <= len(args.candidate) <= 3:
         raise ValueError("Select between one and three target candidates")
@@ -211,9 +231,8 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
 
     candidate_items = [items_by_path[path] for path in candidate_paths]
     candidate_ids = {source_item_id(item) for item in candidate_items}
-    sources = tuple(sorted((source_from_pool_item(item) for item in pool.usable),
-                           key=lambda source: source.source_id))
-    source_ids = tuple(source.source_id for source in sources)
+    source_items = tuple(sorted(pool.usable, key=source_item_id))
+    source_ids = tuple(source_item_id(item) for item in source_items)
     chosen_item = None
     chosen_id = None
     if args.target:
@@ -229,6 +248,7 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
     previous_handler = signal.signal(signal.SIGINT, lambda signum, frame: cancelled.set())
     candidate_results = []
     chosen_preview = None
+    descriptor_cache = {}
     try:
         for item in sorted(candidate_items, key=source_item_id):
             if cancelled.is_set():
@@ -236,20 +256,16 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
             target = source_from_pool_item(item)
             layout = build_layout(
                 target.rgb,
-                [(source.rgb.shape[1], source.rgb.shape[0]) for source in sources],
+                [(source.record.size[0], source.record.size[1]) for source in source_items],
                 args.width,
                 args.height,
                 settings=layout_settings,
             )
-            preview_kwargs = {}
-            try:
-                if "cancel_event" in inspect.signature(build_preview_data).parameters:
-                    preview_kwargs["cancel_event"] = cancelled
-            except (TypeError, ValueError):
-                pass
-            preview = build_preview_data(
-                layout, target.source_id, target.rgb, sources, assignment_settings,
-                **preview_kwargs,
+            preview = _build_cli_preview_data(
+                layout, target.source_id, target.rgb, source_items, assignment_settings,
+                descriptor_cache=descriptor_cache,
+                persistent_descriptor_cache=pool.cache,
+                cancel_event=cancelled,
             )
             assignment = preview.assignment
             candidate_results.append({
@@ -282,8 +298,6 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
             target = None
     finally:
         signal.signal(signal.SIGINT, previous_handler)
-    sources = ()
-
     candidate_results.sort(key=lambda result: (
         result["mean_assignment_error"], result["target_id"],
     ))
@@ -326,7 +340,7 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
                                         "height": layout.output_height / args.dpi},
                   warnings=_preview_warnings(layout, chosen_preview),
                   resources=asdict(estimate_render_resources(chosen_preview, render_settings, imported)))
-    if args.output and args.expected_job_id != job_id:
+    if args.output and not args.export_without_review and args.expected_job_id != job_id:
         raise ValueError("Print requires --expected-job-id matching the reviewed comparison and preview")
     if args.output and layout.mismatch_requires_approval and not args.approve_grid_mismatch:
         raise ValueError("Grid aspect deviation exceeds 2%; review the comparison and preview, then pass --approve-grid-mismatch")
@@ -355,6 +369,11 @@ def _expand_local_paths(files):
 
 
 def _run(args):
+    if getattr(args, "export_without_review", False):
+        if not args.output:
+            raise ValueError("--export-without-review requires --output")
+        if args.expected_job_id is not None:
+            raise ValueError("--export-without-review cannot be combined with --expected-job-id")
     if args.command == "compare" and not 1 <= len(args.candidate) <= 3:
         raise ValueError("Select between one and three target candidates")
     resolved = [Path(path).expanduser().resolve() for path in _expand_local_paths(args.files)]
@@ -372,7 +391,7 @@ def _run(args):
     ) as cache:
         pool = ImagePool(cache=cache, include_duplicates=args.include_duplicates,
                          settings=NormalizationSettings(approved_color_fallback=args.approve_color_fallback))
-        imported = pool.import_files(_expand_local_paths(args.files))
+        imported = pool.import_files(_expand_local_paths(args.files), metadata_only=True)
         pool.verify_sources()
         inventory = _inventory(imported)
         result = {"inventory": inventory, "usable_count": len(pool.usable)}
@@ -396,15 +415,19 @@ def _run(args):
         matches = [item for item in pool.usable if Path(item.path).expanduser().resolve() == target_path]
         if not matches:
             raise ValueError("Target must be a successfully imported, included source")
-        target = source_from_pool_item(matches[0])
+        target_item = matches[0]
+        target = source_from_pool_item(target_item)
         target_id = target.source_id
-        eligible = [source_from_pool_item(item) for item in pool.usable
+        eligible = [item for item in pool.usable
                     if not args.exclude_target or source_item_id(item) != target.source_id]
-        eligible_source_ids = tuple(source.source_id for source in eligible)
-        layout = build_layout(target.rgb, [(source.rgb.shape[1], source.rgb.shape[0]) for source in eligible],
+        eligible_source_ids = tuple(source_item_id(item) for item in eligible)
+        layout = build_layout(target.rgb, [(item.record.size[0], item.record.size[1]) for item in eligible],
                               args.width, args.height, settings=layout_settings)
-        preview = build_preview_data(layout, target_id, target.rgb, eligible,
-                                     assignment_settings)
+        preview = _build_cli_preview_data(
+            layout, target_id, target.rgb, eligible, assignment_settings,
+            descriptor_cache={},
+            persistent_descriptor_cache=pool.cache,
+        )
         pool.release_full_resolution()
         del eligible, target
         render_settings = RenderSettings(dpi=args.dpi,
@@ -430,7 +453,7 @@ def _run(args):
         result["crop_summary"] = {"mean_retained_fraction": sum(retained) / len(retained),
                                   "worst_retained_fraction": min(retained)}
         result["warnings"] = _preview_warnings(layout, preview)
-        if args.output and args.expected_job_id != result["job_id"]:
+        if args.output and not args.export_without_review and args.expected_job_id != result["job_id"]:
             raise ValueError("Print requires --expected-job-id matching the reviewed score and preview")
         if args.output and layout.mismatch_requires_approval and not args.approve_grid_mismatch:
             raise ValueError("Grid aspect deviation exceeds 2%; review the score and preview, then pass --approve-grid-mismatch")

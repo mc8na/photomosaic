@@ -16,7 +16,7 @@ Python/allocator overhead, and unbounded third-party native allocations.
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 import hashlib
 import json
@@ -687,6 +687,23 @@ def _decode_sparse_descriptor(payload: bytes, kind: str,
         arrays.append(values[offset:offset + count].reshape(shape))
         offset += count
     return tuple(arrays) if len(arrays) > 1 else arrays[0]
+
+
+def _decode_dense_descriptor(payload: bytes, settings: AssignmentSettings):
+    channels = 1 if settings.image_mode == "grayscale" else 3
+    expected_values = ((1 + 4 + 16) if settings.descriptor_mode == "multiscale" else 16) * channels
+    if not isinstance(payload, bytes) or len(payload) != expected_values * 8:
+        raise LayoutError("Descriptor cache contains a descriptor with the wrong size")
+    values = np.frombuffer(payload, dtype=np.float64)
+    if not np.isfinite(values).all():
+        raise LayoutError("Descriptor cache contains an invalid descriptor")
+    if settings.descriptor_mode == "multiscale":
+        return (
+            values[:channels].reshape(1, 1, channels),
+            values[channels:5 * channels].reshape(2, 2, channels),
+            values[5 * channels:].reshape(4, 4, channels),
+        )
+    return values.reshape(4, 4, channels)
 
 
 def _sparse_descriptor_key(source_identity: str, source_metadata: str,
@@ -2241,7 +2258,7 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             record = getattr(item, "record", item)
             metadata = getattr(record, "metadata", None)
             normalization = getattr(item, "normalization", None)
-            normalization_key = tuple(sorted(vars(normalization).items())) if normalization is not None else None
+            normalization_key = asdict(normalization) if normalization is not None else None
             rgb = source_from_pool_item(item).rgb
             source_content_hash = getattr(item, "content_hash", None)
             if not source_content_hash:
@@ -2258,6 +2275,21 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                     f"limit of {settings.max_cost_matrix_bytes:,} bytes"
                 )
             item_metadata = getattr(item, "crop_orientation_metadata", lambda: {})()
+            policy = getattr(record, "policy", None)
+            source_metadata_identity = json.dumps({
+                "normalization": normalization_key,
+                "policy": asdict(policy) if policy is not None else None,
+                "format": getattr(record, "format", None),
+                "original_size": getattr(metadata, "original_size", None),
+                "original_mode": getattr(metadata, "original_mode", None),
+                "frame_count": getattr(metadata, "frame_count", None),
+                "selected_frame": getattr(metadata, "selected_frame", None),
+                "exif_orientation": getattr(metadata, "exif_orientation", None),
+                "icc_profile_present": getattr(metadata, "icc_profile_present", None),
+                "nclx_profile_present": getattr(metadata, "nclx_profile_present", None),
+                "nclx_profile": getattr(metadata, "nclx_profile", None),
+                "crop_orientation": item_metadata,
+            }, sort_keys=True, separators=(",", ":"))
             if layout.tile_fit_mode == "pad":
                 prepared = pad_tile_rgb(rgb, layout.grid.nominal_aspect)
                 metadata_for_identity = {"crop_mode": "pad", "rotation_mode": "ignored", "effective_rotation_quarter_turns": 0}
@@ -2322,11 +2354,11 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                         descriptor_key = (
                             DESCRIPTOR_CACHE_VERSION, COST_VERSION,
                             settings.descriptor_mode, settings.image_mode,
+                            DESCRIPTOR_VERSION,
                             DESCRIPTOR_SCALE_WEIGHTS,
                             source_content_hash,
-                            normalization_key,
-                            getattr(metadata, "exif_orientation", None),
-                            getattr(metadata, "original_size", None), tuple(int(value) for value in rgb.shape),
+                            source_metadata_identity,
+                            tuple(int(value) for value in rgb.shape),
                             json.dumps(metadata_for_identity, sort_keys=True, separators=(",", ":")),
                             crop_index, crop.position,
                             crop.bounds.x0, crop.bounds.y0, crop.bounds.x1, crop.bounds.y1,
@@ -2338,25 +2370,19 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                             float(layout.grid.nominal_aspect).hex(), mean_key,
                         )
                         payload = descriptor_cache.get(descriptor_key)
-                        persistent_hit = False
                         if payload is None and persistent_descriptor_cache is not None:
                             getter = getattr(persistent_descriptor_cache, "get_descriptor", None)
                             if callable(getter):
                                 payload = getter(descriptor_key)
-                                persistent_hit = payload is not None
                         if payload is None:
                             descriptor = None
-                        elif settings.descriptor_mode == "multiscale":
-                            values = np.frombuffer(payload, dtype=np.float64)
-                            channels = 1 if settings.image_mode == "grayscale" else 3
-                            descriptor = (
-                                values[:channels].reshape(1, 1, channels),
-                                values[channels:5 * channels].reshape(2, 2, channels),
-                                values[5 * channels:].reshape(4, 4, channels),
-                            )
                         else:
-                            channels = 1 if settings.image_mode == "grayscale" else 3
-                            descriptor = np.frombuffer(payload, dtype=np.float64).reshape(4, 4, channels)
+                            descriptor = _decode_dense_descriptor(payload, settings)
+                            if descriptor_key not in descriptor_cache:
+                                _insert_descriptor_cache(
+                                    descriptor_cache, descriptor_key, descriptor,
+                                    int(descriptor_cache_limit), descriptor_cache_stats,
+                                )
                         if descriptor_cache_stats is not None:
                             descriptor_cache_stats["hits"] = descriptor_cache_stats.get("hits", 0) + (descriptor is not None)
                             descriptor_cache_stats["misses"] = descriptor_cache_stats.get("misses", 0) + (descriptor is None)
@@ -2463,7 +2489,8 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                   descriptor_cache_limit: int = 262144,
                                   descriptor_cache_stats: dict | None = None,
                                   cost_profile: dict | None = None,
-                                  persistent_descriptor_cache: object | None = None) -> PreviewData:
+                                  persistent_descriptor_cache: object | None = None,
+                                  legacy_pad_identity: bool = False) -> PreviewData:
     calculation = calculate_costs_from_items(layout, target, items, settings,
                                              cancel_event=cancel_event,
                                              progress_callback=progress_callback,
@@ -2472,6 +2499,9 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
                                              descriptor_cache_stats=descriptor_cache_stats,
                                              cost_profile=cost_profile,
                                              persistent_descriptor_cache=persistent_descriptor_cache)
+    # CLI's previous array-based builder recorded no crop metadata for padding.
+    if legacy_pad_identity and layout.tile_fit_mode == "pad":
+        calculation = replace(calculation, source_crop_metadata=())
     assignment_started = time.perf_counter()
     effective_settings = settings if settings is not None else AssignmentSettings()
     assignment = solve_assignment(layout, target_id, calculation,

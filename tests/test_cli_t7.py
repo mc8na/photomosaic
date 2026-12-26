@@ -13,6 +13,7 @@ from PIL import Image
 import numpy as np
 import photomosaic
 from photomosaic import cli
+from photomosaic import assignment
 
 
 class T7CliTests(unittest.TestCase):
@@ -77,7 +78,7 @@ class T7CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sources = self.make_sources(root)
-            original = cli.build_preview_data
+            original = cli.build_preview_data_from_items
             captured = {}
 
             def capture(layout, target_id, target, eligible, settings, **kwargs):
@@ -98,7 +99,7 @@ class T7CliTests(unittest.TestCase):
                          "--swap-iteration-limit", "25", "--sparse-candidate-count", "30",
                          "--sparse-fallback", "none", "--descriptor-mode", "4x4",
                          "--image-mode", "grayscale", "--blend", "0", *map(str, sources)]
-            with patch.object(cli, "build_preview_data", side_effect=capture):
+            with patch.object(cli, "build_preview_data_from_items", side_effect=capture):
                 cli._run(cli._parser().parse_args(arguments))
 
             self.assertEqual(captured, {
@@ -186,14 +187,14 @@ class T7CliTests(unittest.TestCase):
             for candidate_count in (1, 2, 3):
                 candidates = sources[:candidate_count]
                 calls = []
-                original_fit = cli.build_preview_data
+                original_fit = cli.build_preview_data_from_items
 
-                def record_fit(layout, target_id, target, eligible, settings=None):
-                    calls.append((target_id, tuple(source.source_id for source in eligible)))
-                    return original_fit(layout, target_id, target, eligible, settings)
+                def record_fit(layout, target_id, target, items, settings=None, **kwargs):
+                    calls.append((target_id, tuple(cli.source_item_id(item) for item in items)))
+                    return original_fit(layout, target_id, target, items, settings, **kwargs)
 
                 with self.subTest(candidate_count=candidate_count), patch.object(
-                        cli, "build_preview_data", side_effect=record_fit):
+                        cli, "build_preview_data_from_items", side_effect=record_fit):
                     result = cli._run(self.compare_arguments(sources, candidates))
 
                 pool_ids = set(result["pool_source_ids"])
@@ -261,7 +262,7 @@ class T7CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sources = self.make_sources(root, ((20, 40, 60), (140, 80, 30)))
-            original_fit = cli.build_preview_data
+            original_fit = cli.build_preview_data_from_items
 
             def cancel_after_first(*arguments, **options):
                 import signal
@@ -269,7 +270,7 @@ class T7CliTests(unittest.TestCase):
                 signal.raise_signal(signal.SIGINT)
                 return result
 
-            with patch.object(cli, "build_preview_data", side_effect=cancel_after_first):
+            with patch.object(cli, "build_preview_data_from_items", side_effect=cancel_after_first):
                 result = cli._run(self.compare_arguments(sources, sources))
             self.assertEqual(result["status"], "partial")
             self.assertEqual(result["completed_candidates"], 1)
@@ -309,6 +310,75 @@ class T7CliTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "input file"):
                 cli._run(args)
             self.assertEqual(source.read_bytes(), original)
+
+    def test_export_without_review_matches_reviewed_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sources = self.make_sources(root)
+            for command in ("score", "compare"):
+                with self.subTest(command=command):
+                    base = [command, "--width", "8", "--height", "8", "--cell-limit", "1"]
+                    if command == "score":
+                        base += ["--target", str(sources[0])]
+                    else:
+                        base += ["--candidate", str(sources[0]), "--candidate", str(sources[1]),
+                                 "--target", str(sources[0])]
+                    files = list(map(str, sources))
+                    reviewed = cli._run(cli._parser().parse_args(base + files))
+                    reviewed_output = root / f"{command}-reviewed.png"
+                    one_pass_output = root / f"{command}-one-pass.png"
+                    one_pass_preview = root / f"{command}-preview.png"
+                    normal = cli._run(cli._parser().parse_args(
+                        base + ["--output", str(reviewed_output),
+                                "--expected-job-id", reviewed["job_id"]] + files))
+                    with patch.object(assignment, "solve_assignment",
+                                      wraps=assignment.solve_assignment) as solve:
+                        one_pass = cli._run(cli._parser().parse_args(
+                            base + ["--output", str(one_pass_output), "--preview", str(one_pass_preview),
+                                    "--export-without-review"] + files))
+                    self.assertEqual(solve.call_count, 1 if command == "score" else 2)
+                    self.assertEqual(normal["job_id"], one_pass["job_id"])
+                    self.assertEqual(normal["assignment_id"], one_pass["assignment_id"])
+                    self.assertEqual(one_pass["render"]["assignment_id"], one_pass["assignment_id"])
+                    self.assertEqual(one_pass["preview"]["assignment_id"], one_pass["assignment_id"])
+                    with Image.open(reviewed_output) as expected, Image.open(one_pass_output) as actual:
+                        np.testing.assert_array_equal(np.asarray(expected), np.asarray(actual))
+
+    def test_export_without_review_validation_and_safeguards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sources = self.make_sources(root)
+            files = list(map(str, sources))
+            for command in ("score", "compare"):
+                with self.subTest(command=command):
+                    base = [command, "--width", "24", "--height", "8", "--cell-limit", "1"]
+                    if command == "score":
+                        base += ["--target", str(sources[0])]
+                    else:
+                        base += ["--candidate", str(sources[0]), "--target", str(sources[0])]
+                    output = root / f"{command}.png"
+                    def run(*options):
+                        return cli._run(cli._parser().parse_args(base + list(options) + files))
+                    with self.assertRaisesRegex(ValueError, "requires --output"):
+                        run("--export-without-review")
+                    with self.assertRaisesRegex(ValueError, "cannot be combined"):
+                        run("--output", str(output), "--export-without-review", "--expected-job-id", "id")
+                    with self.assertRaisesRegex(ValueError, "expected-job-id"):
+                        run("--output", str(output))
+                    with self.assertRaisesRegex(ValueError, "expected-job-id"):
+                        run("--output", str(output), "--expected-job-id", "wrong")
+                    with self.assertRaisesRegex(ValueError, "deviation"):
+                        run("--output", str(output), "--export-without-review")
+                    with self.assertRaisesRegex(ValueError, "input file"):
+                        run("--output", str(sources[0]), "--export-without-review")
+                    output.write_bytes(b"existing")
+                    with self.assertRaisesRegex(ValueError, "already exists"):
+                        run("--output", str(output), "--export-without-review", "--approve-grid-mismatch")
+                    self.assertEqual(output.read_bytes(), b"existing")
+            args = self.compare_arguments(sources, sources[:1], "--output", root / "no-target.png",
+                                          "--export-without-review")
+            with self.assertRaisesRegex(ValueError, "Select a compared candidate"):
+                cli._run(args)
 
     def test_compare_protects_sources_and_existing_destinations(self):
         with tempfile.TemporaryDirectory() as directory:

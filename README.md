@@ -127,8 +127,8 @@ does not require personal photographs or external fixtures.
 Run the commands from the activated environment. Select one to three targets
 with repeated `--candidate` options. All listed source paths form the frozen
 eligible tile pool for every fit, including every selected candidate. To replace
-a candidate, run `compare` again with the replacement selection. The pool and
-cache are private to each command and are not persisted.
+a candidate, run `compare` again with the replacement selection. Each command
+builds its own pool; the private analysis cache persists across commands.
 
 Final and preview PNG encoding accepts `--compression-level 1`, `2`, or `3`
 (default `1`). PNG output remains lossless; level 1 favors encoding speed and
@@ -140,17 +140,31 @@ python -m photomosaic import photos/*
 python -m photomosaic compare --candidate photos/target-a.jpg --candidate photos/target-b.jpg --width 2400 --height 3600 photos/*
 python -m photomosaic compare --candidate photos/target-a.jpg --candidate photos/target-b.jpg --target photos/target-a.jpg --width 2400 --height 3600 --dpi 200 --preview preview.png photos/*
 python -m photomosaic compare --candidate photos/target-a.jpg --candidate photos/target-b.jpg --target photos/target-a.jpg --width 2400 --height 3600 --dpi 200 --output print.png --expected-job-id "$JOB_ID" photos/*
+python -m photomosaic score --target photos/target-a.jpg --width 2400 --height 3600 --preview preview.png photos/*
+python -m photomosaic score --target photos/target-a.jpg --width 2400 --height 3600 --output print.png --expected-job-id "$JOB_ID" photos/*
 ```
 
-Set `JOB_ID` to the `job_id` in the reviewed comparison/preview JSON. The CLI
-recalculates the selected candidates and refuses print publication if the ID
-does not match. The ID binds the chosen assignment, comparison candidates,
-layout, shared pool, blend, DPI, and PNG compression level; it is not a
+Set `JOB_ID` to the `job_id` in the reviewed score or comparison JSON for the
+corresponding command. The CLI recalculates the assignment and refuses
+publication if the ID does not match. The ID binds the chosen assignment,
+layout, pool, blend, DPI, and PNG compression level; the comparison ID also
+binds its candidates. It is not a
 persistent saved job. A grid aspect mismatch above 2% also requires
 `--approve-grid-mismatch` for printing.
 Preview and print paths must be new; replacement is not offered. Original
 input paths are protected, including excluded duplicates and files that failed
 to import.
+
+For a one-pass export without reviewing a prior preview, explicitly opt in:
+
+```sh
+python -m photomosaic score --target photos/target-a.jpg --width 2400 --height 3600 --output print.png --export-without-review photos/*
+python -m photomosaic compare --candidate photos/target-a.jpg --candidate photos/target-b.jpg --target photos/target-a.jpg --width 2400 --height 3600 --output print.png --export-without-review photos/*
+```
+
+The opt-in requires `--output` and cannot be combined with `--expected-job-id`.
+It does not approve grid mismatches or bypass source and output safety checks.
+Use `--preview` as well if a preview is wanted in the same invocation.
 
 Output is JSON on stdout; candidate progress and errors are JSON on stderr.
 Ctrl-C during comparison requests cancellation between candidates and returns
@@ -188,12 +202,15 @@ seconds each for graph-feasibility expansion and assignment solving. A result
 optimizes only the retained graph; it is not claimed to be the global Exact
 optimum. Exhausted budgets and proven graph infeasibility fail explicitly.
 
-The app keeps normalized thumbnails and compact immutable descriptors in a
-private, versioned persistent cache. On macOS its default location is
-`~/Library/Caches/Photomosaic/v2`; set `PHOTOMOSAIC_CACHE_DIR` to use another
-private directory. The cache is bounded to 8 GiB by default with least-recently
-used entry eviction. `python -m photomosaic clear-cache` explicitly clears the
-current version. Session cleanup removes uploads and temporary files but keeps
+The app keeps import metadata, browser thumbnails and compact immutable
+descriptors in a private, versioned persistent cache. On macOS its default location is
+`~/Library/Caches/Photomosaic/v2`; elsewhere it is
+`${XDG_CACHE_HOME:-~/.cache}/photomosaic/v2`. Set `PHOTOMOSAIC_CACHE_DIR` to
+choose a different base directory (the version directory is added beneath it).
+CLI imports reuse metadata without creating or reading thumbnails; browser
+imports create thumbnails when needed. The cache is bounded to 8 GiB by default
+with least-recently used entry eviction. `python -m photomosaic clear-cache`
+explicitly clears the current version. Session cleanup removes uploads and temporary files but keeps
 cache artifacts. Originals and full-resolution RGB pixels are never persisted.
 
 Every import hashes the source bytes before looking up cached artifacts. The
@@ -227,8 +244,8 @@ cost matrix by cost, cell index, and source ID, subject to the selected reuse
 limit; its result need not be optimal. The API also supports greedy swaps and
 sparse matching, and finite or unlimited reuse. Assignment results include the
 algorithm and its version; assignment IDs use `assignment-v2` and differ from
-Stage 1 IDs, including for exact results. The CLI is exact-only; the browser
-exposes exact and approximate matching presets.
+Stage 1 IDs, including for exact results. The CLI exposes the same matching
+algorithms through `--matching-algorithm`; the browser offers matching presets.
 
 Width and height are explicit output pixels; DPI determines physical size.
 The app selects the best-fitting regular grid using at least 90% of the feasible
