@@ -512,6 +512,91 @@ class PrivateAnalysisCache:
         with self._locked():
             return self._get_cached(content_hash, settings, path)
 
+    def get_cached_metadata(
+        self,
+        content_hash: str,
+        settings: NormalizationSettings,
+        path: str,
+    ) -> tuple[ImageRecord, str] | None:
+        """Restore cache metadata without reading or creating pixel artifacts."""
+        with self._locked():
+            key = self.cache_key(content_hash, settings)
+            entry = self.entries_dir / key
+            metadata_path = entry / "metadata.json"
+            if not metadata_path.is_file():
+                return None
+            try:
+                payload = json.loads(metadata_path.read_text("utf-8"))
+                record_data = payload.get("record")
+                if (payload.get("cache_key") != key
+                        or payload.get("cache_version") != T2_CACHE_VERSION
+                        or not isinstance(record_data, dict)
+                        or record_data.get("content_hash") != content_hash
+                        or record_data.get("success") is not True):
+                    return None
+                record = _restore_cached_record(record_data, path)
+                try:
+                    os.utime(entry, None)
+                except OSError:
+                    pass
+                return record, key
+            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+                return None
+
+    def put_cached_metadata(
+        self,
+        record: ImageRecord,
+        content_hash: str,
+        settings: NormalizationSettings,
+    ) -> tuple[str | None, str | None]:
+        """Persist metadata for a cold metadata-only import without thumbnail pixels."""
+        with self._locked():
+            if not record.success:
+                return None, None
+            key = self.cache_key(content_hash, settings)
+            entry = self.entries_dir / key
+            if entry.exists() or entry.is_symlink():
+                metadata_path = entry / "metadata.json"
+                try:
+                    existing = json.loads(metadata_path.read_text("utf-8")) if metadata_path.is_file() else None
+                    existing_record = existing.get("record") if isinstance(existing, dict) else None
+                    if (isinstance(existing, dict)
+                            and existing.get("cache_key") == key
+                            and existing.get("cache_version") == T2_CACHE_VERSION
+                            and isinstance(existing_record, dict)
+                            and existing_record.get("content_hash") == content_hash
+                            and existing_record.get("success") is True):
+                        try:
+                            _restore_cached_record(existing_record, "")
+                            return key, None
+                        except (TypeError, ValueError, KeyError):
+                            pass
+                except (OSError, json.JSONDecodeError, TypeError):
+                    pass
+                self._remove_entry(entry)
+            metadata_bytes = json.dumps(
+                {
+                    "cache_key": key,
+                    "cache_version": T2_CACHE_VERSION,
+                    "kind": "metadata_only",
+                    "record": _serializable_record(record, content_hash),
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+            if not self._make_room(len(metadata_bytes), exclude=entry):
+                return None, "session_storage_limit"
+            try:
+                entry.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.chmod(entry, 0o700)
+                self._atomic_write(entry / "metadata.json", metadata_bytes)
+                self._cache_bytes += len(metadata_bytes)
+                if not self._persistent:
+                    self._session_bytes += len(metadata_bytes)
+                return key, None
+            except (OSError, ValueError, MemoryError):
+                self._remove_entry(entry)
+                return None, "cache_error"
+
     def _get_cached(
         self,
         content_hash: str,
@@ -533,7 +618,7 @@ class PrivateAnalysisCache:
                     or record_data.get("content_hash") != content_hash
                     or record_data.get("success") is not True):
                 raise ValueError("cached metadata is stale")
-            record = _restore_record(record_data, path)
+            record = _restore_cached_record(record_data, path)
             with Image.open(thumbnail_path) as image:
                 thumbnail = np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
             if thumbnail.shape != _thumbnail_shape(record.size, settings.thumbnail_size):
@@ -598,8 +683,12 @@ class PrivateAnalysisCache:
         try:
             metadata = json.loads(metadata_path.read_text("utf-8"))
             payload = payload_path.read_bytes()
+            payload_sha256 = metadata.get("payload_sha256")
             if (metadata.get("cache_key") != key
                     or metadata.get("cache_version") != T2_CACHE_VERSION
+                    or not isinstance(payload_sha256, str)
+                    or len(payload_sha256) != 64
+                    or hashlib.sha256(payload).hexdigest() != payload_sha256
                     or not isinstance(payload, bytes)
                     or len(payload) not in (
                         8, 32, 128, 24, 96, 384,
@@ -634,9 +723,13 @@ class PrivateAnalysisCache:
         key = self._descriptor_key(descriptor_key)
         entry = self.entries_dir / f"descriptor-{key}"
         metadata_bytes = json.dumps(
-            {"cache_key": key, "cache_version": T2_CACHE_VERSION,
-             "kind": "compact_descriptor",
-             "content_hash": content_hash},
+            {
+                "cache_key": key,
+                "cache_version": T2_CACHE_VERSION,
+                "kind": "compact_descriptor",
+                "content_hash": content_hash,
+                "payload_sha256": hashlib.sha256(payload).hexdigest(),
+            },
             sort_keys=True,
         ).encode("utf-8")
         added = len(payload) + len(metadata_bytes)
@@ -751,6 +844,86 @@ def _thumbnail_shape(size: tuple[int, int] | None, bound: int) -> tuple[int, int
     return thumb_height, thumb_width, 3
 
 
+def _restore_cached_record(data: dict, path: str) -> ImageRecord:
+    if not isinstance(data, dict):
+        raise ValueError("cached record is not an object")
+    if data.get("success") is not True:
+        raise ValueError("cached record is not successful")
+
+    def valid_size(value):
+        return (isinstance(value, list)
+                and len(value) == 2
+                and all(isinstance(part, int) and not isinstance(part, bool) and part > 0
+                        for part in value))
+
+    size = data.get("size")
+    if size is None or not valid_size(size):
+        raise ValueError("cached record has invalid dimensions")
+
+    metadata_data = data.get("metadata")
+    if not isinstance(metadata_data, dict):
+        raise ValueError("cached record has invalid metadata")
+    original_size = metadata_data.get("original_size")
+    if original_size is not None and not valid_size(original_size):
+        raise ValueError("cached metadata has invalid original dimensions")
+    for name in ("format", "mime_type", "original_mode"):
+        value = metadata_data.get(name)
+        if value is not None and not isinstance(value, str):
+            raise ValueError("cached metadata has invalid text fields")
+    frame_count = metadata_data.get("frame_count")
+    selected_frame = metadata_data.get("selected_frame")
+    if (not isinstance(frame_count, int) or isinstance(frame_count, bool)
+            or frame_count < 1):
+        raise ValueError("cached metadata has invalid frame count")
+    if (not isinstance(selected_frame, int) or isinstance(selected_frame, bool)
+            or not 0 <= selected_frame < frame_count):
+        raise ValueError("cached metadata has invalid selected frame")
+    exif_orientation = metadata_data.get("exif_orientation")
+    if exif_orientation is not None and (
+            not isinstance(exif_orientation, int) or isinstance(exif_orientation, bool)):
+        raise ValueError("cached metadata has invalid EXIF orientation")
+    for name in ("icc_profile_present", "nclx_profile_present"):
+        value = metadata_data.get(name)
+        if not isinstance(value, bool):
+            raise ValueError("cached metadata has invalid profile fields")
+    nclx_profile = metadata_data.get("nclx_profile")
+    if nclx_profile is not None and not isinstance(nclx_profile, dict):
+        raise ValueError("cached metadata has invalid NCLX profile")
+
+    if data.get("error") is not None:
+        raise ValueError("cached record contains an error")
+
+    policy_data = data.get("policy")
+    if not isinstance(policy_data, dict):
+        raise ValueError("cached record has invalid normalization policy")
+    if policy_data is not None:
+        required_policy = {
+            "orientation": str,
+            "orientation_applied": bool,
+            "original_orientation": (int, type(None)),
+            "color_policy": str,
+            "untagged_assumption": (str, type(None)),
+            "color_profile": str,
+            "color_fallback_approved": bool,
+            "transparency": str,
+            "first_frame_policy": str,
+        }
+        for name, expected in required_policy.items():
+            value = policy_data.get(name)
+            if expected is bool:
+                if not isinstance(value, bool):
+                    raise ValueError("cached normalization policy is invalid")
+            elif isinstance(expected, tuple):
+                if not isinstance(value, expected) or (
+                        name == "original_orientation"
+                        and isinstance(value, bool)):
+                    raise ValueError("cached normalization policy is invalid")
+            elif not isinstance(value, expected) or isinstance(value, bool):
+                raise ValueError("cached normalization policy is invalid")
+
+    return _restore_record(data, path)
+
+
 def _restore_record(data: dict, path: str) -> ImageRecord:
     metadata_data = dict(data["metadata"])
     original_size = metadata_data.get("original_size")
@@ -862,6 +1035,58 @@ class ImagePool:
     def records(self) -> list[ImageRecord]:
         return [item.record for item in self.usable]
 
+    def _probe_and_decode_record(
+        self,
+        copy_path: str,
+        source_path: str,
+        cancelled,
+    ) -> ImageRecord:
+        probe_started = time.perf_counter()
+        record = probe_image(copy_path, decoded_pixel_limit=self.settings.decoded_pixel_limit)
+        self.import_profile["probe_seconds"] += time.perf_counter() - probe_started
+        if record.success:
+            analysis_pixels = record.size[0] * record.size[1] if record.size else 0
+            if (analysis_pixels > self.limits.analysis_resource_pixels
+                    or self._analysis_resource_pixels_used + analysis_pixels > self.limits.analysis_resource_pixels):
+                record.success = False
+                record.error = ImageError(
+                    "analysis_resource_limit",
+                    f"Analysis-resource limit of {self.limits.analysis_resource_pixels} pixels reached",
+                )
+            else:
+                reservation = analysis_pixels * DECODE_WORKING_BYTES_PER_PIXEL
+                if reservation > self.limits.decode_working_set_bytes:
+                    record.success = False
+                    record.error = ImageError(
+                        "decode_working_set_limit",
+                        f"Estimated decode working set of {reservation:,} bytes exceeds the configured limit of "
+                        f"{self.limits.decode_working_set_bytes:,} bytes",
+                    )
+                else:
+                    if cancelled():
+                        raise _ImportCancelled()
+                    self.import_profile["peak_decode_reservation_bytes"] = max(
+                        self.import_profile["peak_decode_reservation_bytes"],
+                        reservation,
+                    )
+                    decode_started = time.perf_counter()
+                    record = decode_image(
+                        copy_path,
+                        decoded_pixel_limit=self.settings.decoded_pixel_limit,
+                        approved_color_fallback=self.settings.approved_color_fallback,
+                        probe_record=record,
+                    )
+                    self.import_profile["decode_seconds"] += time.perf_counter() - decode_started
+                    if cancelled():
+                        raise _ImportCancelled()
+        record.path = source_path
+        if record.error:
+            record.error = ImageError(
+                record.error.code,
+                record.error.message.replace(copy_path, source_path),
+            )
+        return record
+
     def import_files(
         self,
         paths: Iterable[str | Path],
@@ -869,7 +1094,10 @@ class ImagePool:
         *,
         cancel_event: object | None = None,
         progress_callback: object | None = None,
+        metadata_only: bool = False,
     ) -> list[PoolItem]:
+        if not isinstance(metadata_only, bool):
+            raise ValueError("metadata_only must be a boolean")
         if include_duplicates is not None:
             self.include_duplicates = include_duplicates
         if cancel_event is not None and not callable(getattr(cancel_event, "is_set", None)):
@@ -917,6 +1145,7 @@ class ImagePool:
 
             cached_thumbnail = None
             cache_reused = False
+            metadata_cache_reused = False
             bytes_hashed = 0
             bytes_recorded = False
             try:
@@ -965,26 +1194,32 @@ class ImagePool:
                                 digest = None
                             else:
                                 digest = digest_engine.hexdigest()
-                                cache_started = time.perf_counter()
-                                cached = self.cache.get_cached(digest, self.settings, str(source))
-                                self.import_profile["thumbnail_seconds"] += time.perf_counter() - cache_started
-                                if cached is not None:
-                                    self.import_profile["cache_hits"] += 1
-                                    cached_thumbnail, record, _ = cached
-                                    cache_reused = True
-                                else:
-                                    self.import_profile["cache_misses"] += 1
-                                    if cancelled():
-                                        raise _ImportCancelled()
-                                    probe_started = time.perf_counter()
-                                    record = probe_image(copy.name, decoded_pixel_limit=self.settings.decoded_pixel_limit)
-                                    self.import_profile["probe_seconds"] += time.perf_counter() - probe_started
+                                if metadata_only:
+                                    cache_started = time.perf_counter()
+                                    cached_metadata = self.cache.get_cached_metadata(
+                                        digest, self.settings, str(source),
+                                    )
+                                    self.import_profile["probe_seconds"] += time.perf_counter() - cache_started
+                                    if cached_metadata is not None:
+                                        self.import_profile["cache_hits"] += 1
+                                        record, _ = cached_metadata
+                                        metadata_cache_reused = True
+                                    else:
+                                        self.import_profile["cache_misses"] += 1
+                                        if cancelled():
+                                            raise _ImportCancelled()
+                                        record = self._probe_and_decode_record(
+                                            copy.name, str(source), cancelled,
+                                        )
                                     if record.success:
                                         analysis_pixels = record.size[0] * record.size[1] if record.size else 0
                                         if (analysis_pixels > self.limits.analysis_resource_pixels
                                                 or self._analysis_resource_pixels_used + analysis_pixels > self.limits.analysis_resource_pixels):
                                             record.success = False
-                                            record.error = ImageError("analysis_resource_limit", f"Analysis-resource limit of {self.limits.analysis_resource_pixels} pixels reached")
+                                            record.error = ImageError(
+                                                "analysis_resource_limit",
+                                                f"Analysis-resource limit of {self.limits.analysis_resource_pixels} pixels reached",
+                                            )
                                         else:
                                             reservation = analysis_pixels * DECODE_WORKING_BYTES_PER_PIXEL
                                             if reservation > self.limits.decode_working_set_bytes:
@@ -993,25 +1228,20 @@ class ImagePool:
                                                     "decode_working_set_limit",
                                                     f"Estimated decode working set of {reservation:,} bytes exceeds the configured limit of {self.limits.decode_working_set_bytes:,} bytes",
                                                 )
-                                            else:
-                                                if cancelled():
-                                                    raise _ImportCancelled()
-                                                self.import_profile["peak_decode_reservation_bytes"] = max(
-                                                    self.import_profile["peak_decode_reservation_bytes"],
-                                                    reservation,
-                                                )
-                                                decode_started = time.perf_counter()
-                                                record = decode_image(copy.name, decoded_pixel_limit=self.settings.decoded_pixel_limit,
-                                                                      approved_color_fallback=self.settings.approved_color_fallback,
-                                                                      probe_record=record)
-                                                self.import_profile["decode_seconds"] += time.perf_counter() - decode_started
-                                                if cancelled():
-                                                    raise _ImportCancelled()
-                                    record.path = str(source)
-                                    if record.error:
-                                        record.error = ImageError(
-                                            record.error.code,
-                                            record.error.message.replace(copy.name, str(source)),
+                                else:
+                                    cache_started = time.perf_counter()
+                                    cached = self.cache.get_cached(digest, self.settings, str(source))
+                                    self.import_profile["thumbnail_seconds"] += time.perf_counter() - cache_started
+                                    if cached is not None:
+                                        self.import_profile["cache_hits"] += 1
+                                        cached_thumbnail, record, _ = cached
+                                        cache_reused = True
+                                    else:
+                                        self.import_profile["cache_misses"] += 1
+                                        if cancelled():
+                                            raise _ImportCancelled()
+                                        record = self._probe_and_decode_record(
+                                            copy.name, str(source), cancelled,
                                         )
                                 if record.success:
                                     final_state = source.stat()
@@ -1075,22 +1305,44 @@ class ImagePool:
 
             if record.success and digest:
                 analysis_pixels = record.size[0] * record.size[1] if record.size else 0
-                if cache_reused:
-                    thumbnail, cache_error = cached_thumbnail, None
+                if metadata_only:
+                    item.thumbnail = None
+                    if not metadata_cache_reused:
+                        _, cache_error = self.cache.put_cached_metadata(
+                            record, digest, self.settings,
+                        )
+                        if cache_error == "session_storage_limit":
+                            record.success = False
+                            record.error = ImageError(
+                                "session_storage_limit",
+                                f"Session storage limit of {self.cache.storage_limit} bytes reached",
+                            )
+                        elif cache_error == "cache_error":
+                            record.success = False
+                            record.error = ImageError(
+                                "cache_error",
+                                "Private analysis cache could not store the metadata",
+                            )
+                    if record.success:
+                        self._analysis_resource_pixels_used += analysis_pixels
+                        item.release_full_resolution()
                 else:
-                    thumbnail_started = time.perf_counter()
-                    thumbnail, _, cache_error = self.cache.get_or_create(record, digest, self.settings)
-                    self.import_profile["thumbnail_seconds"] += time.perf_counter() - thumbnail_started
-                if cache_error == "session_storage_limit":
-                    record.success = False
-                    record.error = ImageError("session_storage_limit", f"Session storage limit of {self.cache.storage_limit} bytes reached")
-                elif cache_error == "cache_error":
-                    record.success = False
-                    record.error = ImageError("cache_error", "Private analysis cache could not store the thumbnail")
-                else:
-                    self._analysis_resource_pixels_used += analysis_pixels
-                    item.thumbnail = thumbnail
-                    item.release_full_resolution()
+                    if cache_reused:
+                        thumbnail, cache_error = cached_thumbnail, None
+                    else:
+                        thumbnail_started = time.perf_counter()
+                        thumbnail, _, cache_error = self.cache.get_or_create(record, digest, self.settings)
+                        self.import_profile["thumbnail_seconds"] += time.perf_counter() - thumbnail_started
+                    if cache_error == "session_storage_limit":
+                        record.success = False
+                        record.error = ImageError("session_storage_limit", f"Session storage limit of {self.cache.storage_limit} bytes reached")
+                    elif cache_error == "cache_error":
+                        record.success = False
+                        record.error = ImageError("cache_error", "Private analysis cache could not store the thumbnail")
+                    else:
+                        self._analysis_resource_pixels_used += analysis_pixels
+                        item.thumbnail = thumbnail
+                        item.release_full_resolution()
             if digest:
                 group = self.duplicate_groups.get(digest)
                 if group:
