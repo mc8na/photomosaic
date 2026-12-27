@@ -144,6 +144,17 @@ python -m photomosaic score --target photos/target-a.jpg --width 2400 --height 3
 python -m photomosaic score --target photos/target-a.jpg --width 2400 --height 3600 --output print.png --expected-job-id "$JOB_ID" photos/*
 ```
 
+For fast grayscale structure matching:
+
+```sh
+python -m photomosaic compare \
+  --image-mode grayscale \
+  --matching-algorithm ranked_grayscale \
+  --ranked-candidate-window 32 \
+  --candidate photos/target.jpg \
+  --width 2400 --height 3600 photos/*
+```
+
 Set `JOB_ID` to the `job_id` in the reviewed score or comparison JSON for the
 corresponding command. The CLI recalculates the assignment and refuses
 publication if the ID does not match. The ID binds the chosen assignment,
@@ -189,7 +200,17 @@ EXIF orientation is applied before that step and original files are unchanged.
 See `python -m photomosaic compare --help` and `score --help` for tile shape,
 cell limit, blending and single-target scoring.
 
-CLI score and compare commands expose `--matching-algorithm exact|greedy|greedy_swaps|sparse` (Exact is the default). They also accept `--source-reuse-limit one|two|three|unlimited`, `--swap-iteration-limit`, `--sparse-candidate-count`, `--sparse-fallback none|greedy_swaps`, `--descriptor-mode 4x4|multiscale`, and `--image-mode full_color|grayscale`. Existing `--blend`, tile shape, and tile-fit options remain unchanged. For explicit Fast Approximate parity use sparse, reuse one, K 30, fallback none, 4x4 descriptors, full color, and blend 0.
+CLI score and compare commands expose `--matching-algorithm exact|greedy|greedy_swaps|sparse|ranked_grayscale` (Exact is the default). They also accept `--source-reuse-limit one|two|three|unlimited`, `--swap-iteration-limit`, `--sparse-candidate-count`, `--sparse-fallback none|greedy_swaps`, `--descriptor-mode 4x4|multiscale`, and `--image-mode full_color|grayscale`. Existing `--blend`, tile shape, and tile-fit options remain unchanged. For explicit Fast Approximate parity use sparse, reuse one, K 30, fallback none, 4x4 descriptors, full color, and blend 0.
+
+Ranked Structure is a grayscale-only heuristic, requires `--blend 0` and
+`--descriptor-mode 4x4`, and uses CIELAB lightness descriptors. Its `--ranked-candidate-window`
+defaults to 32 and is limited to 1–256. Source reuse limits still apply;
+infeasible capacity or an incomplete candidate graph fails explicitly.
+Score and comparison JSON identify the algorithm, window, version, heuristic
+optimality scope, and source reuse counts; the result is not globally optimal.
+For M sources, N cells and a fixed window K, descriptor and PCA setup is
+O(M+N), sorting is O(M log M + N log N), and the retained candidate graph
+requires O(NK) time and space instead of an M-by-N cost matrix.
 
 Matching modes expose Exact as the quality reference and Fast Approximate,
 Greedy Approximate, or Sparse Approximate for larger pools. Sparse mode uses

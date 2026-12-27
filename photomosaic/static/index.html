@@ -159,8 +159,14 @@
             </div>
             <div class="setting">
               <label for="matchingAlgorithm">Matching</label>
-              <select id="matchingAlgorithm" aria-describedby="matchingHelp"><option value="exact">Exact</option><option value="fast_sparse" selected>Fast preview (Sparse)</option><option value="greedy_swaps">Fast Approximate</option><option value="greedy">Greedy Approximate</option><option value="sparse">Sparse Approximate (configurable)</option></select>
+              <select id="matchingAlgorithm" aria-describedby="matchingHelp"><option value="exact">Exact</option><option value="fast_sparse" selected>Fast preview (Sparse)</option><option value="greedy_swaps">Fast Approximate</option><option value="greedy">Greedy Approximate</option><option value="sparse">Sparse Approximate (configurable)</option><option id="rankedGrayscaleOption" value="ranked_grayscale" disabled>Ranked Structure (Grayscale)</option></select>
               <p id="matchingHelp" class="field-note matching-help" aria-live="polite">Fast approximate matching for iteration; settings are fixed to prioritize speed.</p>
+              <p id="rankedAvailabilityHelp" class="field-note matching-help">Select Black and White to enable Ranked Structure</p>
+            </div>
+            <div class="setting">
+              <label for="rankedCandidateWindow">Ranked candidate window</label>
+              <input id="rankedCandidateWindow" type="number" min="1" max="256" value="32" inputmode="numeric" aria-describedby="rankedWindowHelp">
+              <p id="rankedWindowHelp" class="field-note">Ranked grayscale candidates per cell (default 32, maximum 256); used only by Ranked Structure.</p>
             </div>
             <div class="setting">
               <label for="sparseCandidateCount">Sparse candidates</label>

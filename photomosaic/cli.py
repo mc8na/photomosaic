@@ -14,12 +14,13 @@ import threading
 
 from .assignment import (
     AssignmentSettings,
+    MAX_RANKED_CANDIDATE_WINDOW,
     build_preview_data_from_items,
     source_from_pool_item,
     source_item_id,
 )
 from .images import ImageError
-from .layout import LayoutSettings, PixelCell, build_layout, partition_axis
+from .layout import LayoutSettings, PixelCell, build_layout, partition_axis, source_reuse_capacity
 from .pool import (
     DEFAULT_PERSISTENT_CACHE_LIMIT,
     ImagePool,
@@ -56,8 +57,8 @@ def _parser() -> argparse.ArgumentParser:
                                  help="fill tiles by rotating/cropping, or pad by rotating/padding")
             command.add_argument("--cell-limit", type=int)
             command.add_argument("--blend", type=float, default=0.0, help="linear-light blend strength from 0 to 0.5")
-            command.add_argument("--matching-algorithm", choices=("exact", "greedy", "greedy_swaps", "sparse"),
-                                 default="exact", help="matching solver (default: exact)")
+            command.add_argument("--matching-algorithm", choices=("exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale"),
+                                 default="exact", help="matching solver; ranked_grayscale is a grayscale heuristic (default: exact)")
             command.add_argument("--source-reuse-limit", choices=("one", "two", "three", "unlimited"),
                                  default="one", help="maximum reuse of a source image")
             command.add_argument("--swap-iteration-limit", type=int, default=100,
@@ -66,6 +67,8 @@ def _parser() -> argparse.ArgumentParser:
                                  help="coarse candidates retained per cell in sparse mode")
             command.add_argument("--sparse-fallback", choices=("none", "greedy_swaps"),
                                  default="greedy_swaps", help="sparse retained-edge fallback policy")
+            command.add_argument("--ranked-candidate-window", type=int, default=32,
+                                 help="ranked grayscale candidates per cell (default: 32, maximum: 256)")
             command.add_argument("--descriptor-mode", choices=("4x4", "multiscale"),
                                  default="4x4", help="source and target descriptor mode")
             command.add_argument("--image-mode", choices=("full_color", "grayscale"),
@@ -151,6 +154,9 @@ def _assignment_summary(assignment):
         "descriptor_version": assignment.descriptor_version,
         "matching_algorithm": assignment.matching_algorithm,
         "algorithm_version": assignment.algorithm_version,
+        "ranked_candidate_window": assignment.ranked_candidate_window,
+        "optimality_scope": assignment.optimality_scope,
+        "distinct_sources_used": len({cell.source_id for cell in assignment.cell_assignments}),
         "source_reuse_limit": assignment.source_reuse_limit,
         "repeated_source_counts": list(assignment.repeated_source_counts),
         "sparse_candidate_count": assignment.sparse_candidate_count,
@@ -260,6 +266,8 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
                 args.width,
                 args.height,
                 settings=layout_settings,
+                source_capacity=(source_reuse_capacity(len(source_items), assignment_settings.source_reuse_limit)
+                                 if assignment_settings.matching_algorithm == "ranked_grayscale" else None),
             )
             preview = _build_cli_preview_data(
                 layout, target.source_id, target.rgb, source_items, assignment_settings,
@@ -278,6 +286,12 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
                 "relative_match_score": assignment.relative_match_score,
                 "relaxed_rmse_diagnostic": assignment.relaxed_rmse,
                 "score_version": assignment.score_version,
+                "matching_algorithm": assignment.matching_algorithm,
+                "algorithm_version": assignment.algorithm_version,
+                "ranked_candidate_window": assignment.ranked_candidate_window,
+                "optimality_scope": assignment.optimality_scope,
+                "distinct_sources_used": len({cell.source_id for cell in assignment.cell_assignments}),
+                "repeated_source_counts": list(assignment.repeated_source_counts),
                 "layout": _layout_summary(layout),
                 "eligible_source_ids": list(source_ids),
                 "cells": [{
@@ -310,6 +324,9 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
         "completed_candidates": len(candidate_results),
         "pool_source_ids": list(source_ids),
         "results": candidate_results,
+        "matching_algorithm": assignment_settings.matching_algorithm,
+        "ranked_candidate_window": (assignment_settings.ranked_candidate_window
+                                     if assignment_settings.matching_algorithm == "ranked_grayscale" else None),
         "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
         "rmse_warning_state": "provisional",
     }
@@ -369,6 +386,17 @@ def _expand_local_paths(files):
 
 
 def _run(args):
+    if getattr(args, "matching_algorithm", None) == "ranked_grayscale":
+        if args.image_mode != "grayscale":
+            raise ValueError("Ranked grayscale matching requires --image-mode grayscale")
+        if args.blend != 0:
+            raise ValueError("Ranked grayscale matching requires --blend 0")
+        if args.descriptor_mode != "4x4":
+            raise ValueError("Ranked grayscale matching requires --descriptor-mode 4x4")
+        if not 1 <= args.ranked_candidate_window <= MAX_RANKED_CANDIDATE_WINDOW:
+            raise ValueError(
+                f"--ranked-candidate-window must be between 1 and {MAX_RANKED_CANDIDATE_WINDOW}"
+            )
     if getattr(args, "export_without_review", False):
         if not args.output:
             raise ValueError("--export-without-review requires --output")
@@ -406,6 +434,7 @@ def _run(args):
             swap_iteration_limit=args.swap_iteration_limit,
             sparse_candidate_count=args.sparse_candidate_count,
             sparse_fallback=args.sparse_fallback,
+            ranked_candidate_window=args.ranked_candidate_window,
             descriptor_mode=args.descriptor_mode,
             image_mode=args.image_mode,
         )
@@ -422,7 +451,9 @@ def _run(args):
                     if not args.exclude_target or source_item_id(item) != target.source_id]
         eligible_source_ids = tuple(source_item_id(item) for item in eligible)
         layout = build_layout(target.rgb, [(item.record.size[0], item.record.size[1]) for item in eligible],
-                              args.width, args.height, settings=layout_settings)
+                              args.width, args.height, settings=layout_settings,
+                              source_capacity=(source_reuse_capacity(len(eligible), assignment_settings.source_reuse_limit)
+                                               if assignment_settings.matching_algorithm == "ranked_grayscale" else None))
         preview = _build_cli_preview_data(
             layout, target_id, target.rgb, eligible, assignment_settings,
             descriptor_cache={},

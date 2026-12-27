@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, urlsplit
 from PIL import Image
 
 from .assignment import (AssignmentSettings, build_preview_data_from_items,
+                         MAX_RANKED_CANDIDATE_WINDOW,
                          source_from_pool_item,
                          source_item_id)
 from .cli import (PROVISIONAL_RMSE_WARNING_THRESHOLD, _preview_warnings,
@@ -90,6 +91,11 @@ def _require_strength(payload: dict) -> float:
 
 def _solver_metadata(assignment, swap_limit: int | None = None,
                      matching_preset: str | None = None) -> dict:
+    fallback_scope = (
+        "retained_sparse_graph" if assignment.matching_algorithm == "sparse"
+        else "global_exact_assignment" if assignment.matching_algorithm == "exact"
+        else "heuristic_assignment"
+    )
     return {
         "algorithm": assignment.matching_algorithm,
         "algorithm_identity": (
@@ -99,10 +105,13 @@ def _solver_metadata(assignment, swap_limit: int | None = None,
         "algorithm_version": assignment.algorithm_version,
         "status": "complete",
         "optimality_scope": (
-            "retained_sparse_graph" if assignment.matching_algorithm == "sparse"
-            else "global_exact_assignment" if assignment.matching_algorithm == "exact"
-            else "heuristic_assignment"
+            assignment.optimality_scope
+            if assignment.matching_algorithm == "ranked_grayscale" else fallback_scope
         ),
+        **({
+            "ranked_candidate_window": assignment.ranked_candidate_window,
+            "ranked_candidate_count": assignment.ranked_candidate_count,
+        } if assignment.matching_algorithm == "ranked_grayscale" else {}),
         "matching_preset": matching_preset,
         "cost_version": assignment.cost_version,
         "descriptor_version": assignment.descriptor_version,
@@ -142,6 +151,33 @@ def _solver_metadata(assignment, swap_limit: int | None = None,
         "sparse_budget_enforcement": "checked deadlines; blocking SciPy calls are not preempted",
         "sparse_budget_excludes": ["coarse descriptor ranking", "detailed retained-edge costs"],
     }
+
+
+def _validate_ranked_comparison(matching_algorithm: str, image_mode: str,
+                                descriptor_mode: str, correction_strength: float,
+                                source_reuse_limit: str, ranked_candidate_window: int,
+                                source_count: int | None = None,
+                                cell_count: int | None = None) -> None:
+    if matching_algorithm != "ranked_grayscale":
+        return
+    if image_mode != "grayscale":
+        raise BackendError("ranked_grayscale requires image_mode='grayscale'")
+    if descriptor_mode != "4x4":
+        raise BackendError("ranked_grayscale requires descriptor_mode='4x4'")
+    if correction_strength != 0.0:
+        raise BackendError("ranked_grayscale does not support nonzero correction_strength")
+    if (isinstance(ranked_candidate_window, bool)
+            or not isinstance(ranked_candidate_window, int)
+            or not 1 <= ranked_candidate_window <= MAX_RANKED_CANDIDATE_WINDOW):
+        raise BackendError(
+            f"ranked_candidate_window must be an integer from 1 to {MAX_RANKED_CANDIDATE_WINDOW}"
+        )
+    if source_count is not None and cell_count is not None:
+        capacity = source_reuse_capacity(source_count, source_reuse_limit)
+        if capacity < cell_count:
+            raise BackendError(
+                "ranked_grayscale source reuse capacity is infeasible for the mosaic cell count"
+            )
 IDLE_CHECK_INTERVAL_SECONDS = 15
 STATIC_FILES = {"/": "index.html", "/app.css": "app.css", "/app.js": "app.js"}
 PHOTOS_ALBUM_CHOOSER = '''
@@ -943,10 +979,17 @@ class LocalAppBackend:
             matching_preset = payload.get("matching_preset")
             if matching_preset not in (None, "fast_sparse"):
                 raise BackendError("matching_preset must be 'fast_sparse' or null")
-            matching_algorithm = _require_choice(payload, "matching_algorithm", ("exact", "greedy", "greedy_swaps", "sparse"), "exact")
+            matching_algorithm = _require_choice(
+                payload, "matching_algorithm",
+                ("exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale"), "exact",
+            )
             source_reuse_limit = _require_choice(payload, "source_reuse_limit", ("one", "two", "three", "unlimited"), "one")
             swap_iteration_limit = _require_integer(payload, "swap_iteration_limit", 100, 0)
             sparse_candidate_count = _require_integer(payload, "sparse_candidate_count", 20, 1)
+            ranked_candidate_window = _require_integer(
+                payload, "ranked_candidate_window", 32, 1,
+                MAX_RANKED_CANDIDATE_WINDOW,
+            )
             sparse_fallback = _require_choice(payload, "sparse_fallback", ("greedy_swaps", "none"), "greedy_swaps")
             descriptor_mode = _require_choice(payload, "descriptor_mode", ("4x4", "multiscale"), "4x4")
             image_mode = _require_choice(payload, "image_mode", ("full_color", "grayscale"), "full_color")
@@ -980,12 +1023,16 @@ class LocalAppBackend:
                 sparse_fallback = preset_values["sparse_fallback"]
                 descriptor_mode = preset_values["descriptor_mode"]
                 blend = preset_values["correction_strength"]
+            _validate_ranked_comparison(
+                matching_algorithm, image_mode, descriptor_mode, blend,
+                source_reuse_limit, ranked_candidate_window,
+            )
             if image_mode == "grayscale" and correction_method == "lab_mean_shift":
                 raise BackendError("lab_mean_shift correction is unsupported with grayscale image_mode")
             layout_settings = LayoutSettings(fit_mode=fit_mode, tile_shape=tile_shape,
                                              cell_limit=cell_limit,
                                              tile_fit_mode=tile_fit_mode)
-            assignment_settings = AssignmentSettings(
+            assignment_kwargs = dict(
                 blend_strength=blend,
                 matching_algorithm=matching_algorithm,
                 source_reuse_limit=source_reuse_limit,
@@ -997,6 +1044,8 @@ class LocalAppBackend:
                 correction_method=correction_method,
                 correction_scope=correction_scope,
             )
+            assignment_kwargs["ranked_candidate_window"] = ranked_candidate_window
+            assignment_settings = AssignmentSettings(**assignment_kwargs)
         except (TypeError, ValueError) as exc:
             raise BackendError(str(exc))
         items_by_id = {source_item_id(item): item for item in session.pool.usable}
@@ -1055,6 +1104,7 @@ class LocalAppBackend:
                             "source_reuse_limit": source_reuse_limit,
                             "swap_iteration_limit": swap_iteration_limit,
                             "sparse_candidate_count": sparse_candidate_count,
+                            "ranked_candidate_window": ranked_candidate_window,
                             "sparse_fallback": sparse_fallback,
                             "descriptor_mode": descriptor_mode,
                             "image_mode": image_mode,
@@ -1111,6 +1161,16 @@ class LocalAppBackend:
                                       [(item.record.size[0], item.record.size[1]) for item in sources],
                                       candidate_width, candidate_height, settings=layout_settings,
                                       source_capacity=source_capacity)
+                _validate_ranked_comparison(
+                    assignment_settings.matching_algorithm,
+                    assignment_settings.image_mode,
+                    assignment_settings.descriptor_mode,
+                    assignment_settings.blend_strength,
+                    assignment_settings.source_reuse_limit,
+                    assignment_settings.ranked_candidate_window,
+                    source_count=len(sources),
+                    cell_count=len(layout.cells),
+                )
                 def target_progress(update):
                     job["target_completed"] = update.get("completed", 0)
                     job["target_total"] = update.get("total", 0)
@@ -1458,7 +1518,7 @@ class LocalAppBackend:
                      "blend", "correction_strength", "cell_limit", "matching_algorithm",
                      "matching_preset",
                      "source_reuse_limit", "swap_iteration_limit", "sparse_candidate_count",
-                     "sparse_fallback", "descriptor_mode", "image_mode",
+                     "ranked_candidate_window", "sparse_fallback", "descriptor_mode", "image_mode",
                      "correction_method", "correction_scope")
         for key in flat_keys:
             if key not in payload:
@@ -1469,6 +1529,14 @@ class LocalAppBackend:
                 except BackendError:
                     raise
                 if supplied != float(frozen["correction_strength"]):
+                    raise BackendError("Preview settings differ from the comparison job")
+                continue
+            if key == "ranked_candidate_window":
+                supplied = _require_integer(
+                    payload, key, frozen.get(key, 32), 1,
+                    MAX_RANKED_CANDIDATE_WINDOW,
+                )
+                if supplied != frozen.get(key, 32):
                     raise BackendError("Preview settings differ from the comparison job")
                 continue
             if payload[key] != frozen[key]:

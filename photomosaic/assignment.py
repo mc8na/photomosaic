@@ -60,6 +60,7 @@ COLOR_NORMALIZATION_VERSION = 1
 CORRECTION_VERSION = 1
 DESCRIPTOR_SCALE_WEIGHTS = (0.50, 0.30, 0.20)
 MAX_SPARSE_K = 256
+MAX_RANKED_CANDIDATE_WINDOW = 256
 MAX_SPARSE_EDGE_COUNT = 100_000
 MAX_SPARSE_SOLVER_SECONDS = 30.0
 DEFAULT_COST_MATRIX_LIMIT_BYTES = 512 * 1024 * 1024
@@ -91,11 +92,13 @@ class AssignmentSettings:
     image_mode: Literal["full_color", "grayscale"] = "full_color"
     correction_method: Literal["linear_blend", "lab_mean_shift"] = "linear_blend"
     correction_scope: Literal["matching", "render_only"] = "matching"
+    ranked_candidate_window: int = 32
 
     def __post_init__(self) -> None:
         _validate_solver_settings(self.matching_algorithm, self.source_reuse_limit,
                                   self.swap_iteration_limit)
         _validate_sparse_settings(self.sparse_candidate_count, self.sparse_fallback)
+        _validate_ranked_settings(self.ranked_candidate_window)
         if self.descriptor_mode not in ("4x4", "multiscale"):
             raise LayoutError("descriptor_mode must be '4x4' or 'multiscale'")
         if self.image_mode not in ("full_color", "grayscale"):
@@ -104,6 +107,15 @@ class AssignmentSettings:
             raise LayoutError("correction_method must be 'linear_blend' or 'lab_mean_shift'")
         if self.correction_scope not in ("matching", "render_only"):
             raise LayoutError("correction_scope must be 'matching' or 'render_only'")
+        if self.matching_algorithm == "ranked_grayscale":
+            if self.image_mode != "grayscale":
+                raise LayoutError("ranked_grayscale requires image_mode='grayscale'")
+            if self.descriptor_mode != "4x4":
+                raise LayoutError("ranked_grayscale requires descriptor_mode='4x4'")
+            if self.blend_strength != 0.0:
+                raise LayoutError("ranked_grayscale does not support nonzero blend_strength")
+            if self.correction_method != "linear_blend":
+                raise LayoutError("ranked_grayscale does not support correction_method='lab_mean_shift'")
         value = self.blend_strength
         if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
             raise LayoutError("Blend strength must be a finite number from 0 to 1")
@@ -123,8 +135,8 @@ class CostCalculation:
     target_descriptors: np.ndarray | tuple[np.ndarray, ...]
     target_cell_mean_linear: np.ndarray
     target_cell_mean_lab: np.ndarray
-    costs: np.ndarray
-    crop_indices: np.ndarray
+    costs: np.ndarray | tuple[np.ndarray, ...]
+    crop_indices: np.ndarray | tuple[np.ndarray, ...]
     crop_options: tuple[tuple[Crop, Crop, Crop], ...]
     blend_strength: float
     cost_version: int = COST_VERSION
@@ -138,6 +150,23 @@ class CostCalculation:
     correction_version: int = CORRECTION_VERSION
     source_crop_metadata: tuple[dict, ...] = ()
     descriptor_version: int = DESCRIPTOR_VERSION
+    ranked_candidates: tuple[tuple[int, ...], ...] | None = None
+    ranked_candidate_window: int | None = None
+    ranked_target_order: tuple[int, ...] = ()
+    ranked_preselection: tuple[int, ...] = ()
+    ranked_source_reuse_limit: str | None = None
+
+
+class _RankedRowsView:
+    """Scalar-indexable rows without materializing a dense rectangular matrix."""
+
+    def __init__(self, rows: tuple[np.ndarray, ...]):
+        self.rows = rows
+        self.shape = (len(rows), len(rows[0]) if rows else 0)
+
+    def __getitem__(self, key):
+        row, column = key
+        return self.rows[row][column]
 
 
 @dataclass(frozen=True)
@@ -151,6 +180,7 @@ class CellAssignment:
     target_cell_mean_linear: tuple[float, float, float]
     target_cell_mean_lab: tuple[float, float, float]
     cost: float
+    ranked_candidate_rank: int | None = None
 
 
 @dataclass(frozen=True)
@@ -188,6 +218,10 @@ class AssignmentResult:
     sparse_edge_budget: int | None = None
     sparse_expansion_time_limit_seconds: float | None = None
     blend_strength: float = 0.0
+    ranked_candidate_window: int | None = None
+    optimality_scope: str = "global_exact_assignment"
+    ranked_candidate_count: int = 0
+    distinct_source_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -290,7 +324,12 @@ def _base_cost_working_bytes(cell_count: int, source_count: int,
     descriptor_bins = 21 if settings.descriptor_mode == "multiscale" else 16
     descriptor_transients = int(settings.descriptor_chunk_pixels) * 3 * 8 * descriptor_bins
     target_arrays = cell_count * (descriptor_bins * 3 * 8 + 3 * 8) * 2
-    cost_assignment = cell_count * source_count * (8 + 1 + 8 + 8)
+    if settings.matching_algorithm == "ranked_grayscale":
+        retained = min(source_count, settings.ranked_candidate_window,
+                       MAX_RANKED_CANDIDATE_WINDOW)
+        cost_assignment = cell_count * retained * (8 + 1 + 8 + 8 + 32)
+    else:
+        cost_assignment = cell_count * source_count * (8 + 1 + 8 + 8)
     if settings.matching_algorithm in ("greedy", "greedy_swaps"):
         cost_assignment += cell_count * source_count * 160
     metadata_allowance = cell_count * 256 + source_count * 2048
@@ -305,6 +344,12 @@ def _validate_inputs(layout: LayoutResult, target: np.ndarray,
     if not layout.cells:
         raise LayoutError("Cannot assign a layout with zero cells")
     if source_reuse_is_infeasible(len(sources), len(layout.cells), settings.source_reuse_limit):
+        if settings.matching_algorithm == "ranked_grayscale":
+            raise LayoutError(
+                "ranked_grayscale capacity infeasible: "
+                f"N={len(sources)} sources, M={len(layout.cells)} cells, "
+                f"source_reuse_limit='{settings.source_reuse_limit}'"
+            )
         raise LayoutError("Source reuse capacity is infeasible: total capacity is less than the cell count")
     if any(not isinstance(source, SourceImage) for source in sources):
         raise LayoutError("Sources must contain only SourceImage items")
@@ -808,6 +853,20 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
     bounds = target_cell_bounds(layout, target_pixels)
     if any(cell.width < 1 or cell.height < 1 for cell in bounds):
         raise LayoutError("Target crop is too small for the layout: a target cell has zero pixels")
+    if settings.matching_algorithm == "ranked_grayscale":
+        if settings.image_mode != "grayscale":
+            raise LayoutError("ranked matching requires image_mode='grayscale'")
+        if settings.descriptor_mode != "4x4":
+            raise LayoutError("ranked matching requires descriptor_mode='4x4'")
+        if settings.blend_strength != 0.0:
+            raise LayoutError("ranked matching does not support nonzero blend_strength")
+        return _ranked_cost_calculation(
+            layout, target_pixels, ids,
+            lambda source_index: sorted_sources[source_index].rgb,
+            settings,
+            source_shapes=tuple(source.rgb.shape[:2] for source in sorted_sources),
+            cancel_event=cancel_event, progress_callback=progress_callback,
+        )
     if settings.matching_algorithm == "sparse":
         return _sparse_cost_calculation(
             layout, target_pixels, ids,
@@ -1004,8 +1063,8 @@ def _stable_assignment(costs: np.ndarray, source_ids: tuple[str, ...],
 
 def _validate_solver_settings(matching_algorithm: str, source_reuse_limit: str,
                               swap_iteration_limit: int = 100) -> None:
-    if matching_algorithm not in ("exact", "greedy", "greedy_swaps", "sparse"):
-        raise LayoutError("matching_algorithm must be 'exact', 'greedy', 'greedy_swaps', or 'sparse'")
+    if matching_algorithm not in ("exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale"):
+        raise LayoutError("matching_algorithm must be 'exact', 'greedy', 'greedy_swaps', 'sparse', or 'ranked_grayscale'")
     if source_reuse_limit not in ("one", "two", "three", "unlimited"):
         raise LayoutError("source_reuse_limit must be 'one', 'two', 'three', or 'unlimited'")
     if (isinstance(swap_iteration_limit, bool)
@@ -1021,6 +1080,15 @@ def _validate_sparse_settings(sparse_candidate_count: int, sparse_fallback: str)
         raise LayoutError(f"sparse_candidate_count must be an integer from 1 to {MAX_SPARSE_K}")
     if sparse_fallback not in ("greedy_swaps", "none"):
         raise LayoutError("sparse_fallback must be 'greedy_swaps' or 'none'")
+
+
+def _validate_ranked_settings(ranked_candidate_window: int) -> None:
+    if (isinstance(ranked_candidate_window, bool)
+            or not isinstance(ranked_candidate_window, Integral)
+            or not 1 <= ranked_candidate_window <= MAX_RANKED_CANDIDATE_WINDOW):
+        raise LayoutError(
+            f"ranked_candidate_window must be an integer from 1 to {MAX_RANKED_CANDIDATE_WINDOW}"
+        )
 
 
 def _actual_coarse_crop_descriptors(crop: Crop, cell: CropBounds,
@@ -1181,6 +1249,169 @@ def _expanded_sparse_candidates(rankings: Sequence[Sequence[int]], source_count:
         if candidate_count == maximum_k:
             raise LayoutError("Sparse K expansion budget exhausted before feasibility")
         candidate_count = min(maximum_k, max(candidate_count + 1, 2 * candidate_count))
+
+
+def _ranked_lstar_bins(pixels: np.ndarray, bounds: CropBounds,
+                       chunk_pixels: int) -> np.ndarray:
+    """Average linear RGB within each bin before converting that mean to Lab L*."""
+    descriptor = np.empty((4, 4), dtype=np.float64)
+    for row, (y0, y1) in enumerate(_bin_edges(bounds.height)):
+        for column, (x0, x1) in enumerate(_bin_edges(bounds.width)):
+            total_linear = np.zeros(3, dtype=np.float64)
+            pixel_count = (y1 - y0) * (x1 - x0)
+            for image_row in range(bounds.y0 + y0, bounds.y0 + y1):
+                start = bounds.x0 + x0
+                end = bounds.x0 + x1
+                for offset in range(start, end, chunk_pixels):
+                    sample = pixels[image_row, offset:min(offset + chunk_pixels, end)]
+                    total_linear += srgb_to_linear(sample.astype(np.float64) / 255.0).sum(axis=0)
+            mean_linear = total_linear / pixel_count
+            descriptor[row, column] = linear_srgb_to_lab(mean_linear)[0]
+    return descriptor.reshape(-1)
+
+
+def _ranked_pca(vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    mean = vectors.mean(axis=0, dtype=np.float64)
+    centered = vectors - mean
+    covariance = centered.T @ centered / max(1, len(vectors))
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    order = np.argsort(-eigenvalues, kind="stable")
+    components = eigenvectors[:, order].T.copy()
+    for component in components:
+        pivot = int(np.argmax(np.abs(component)))
+        if component[pivot] < 0.0:
+            component *= -1.0
+    return centered @ components.T, components
+
+
+def _ranked_cost_calculation(
+        layout: LayoutResult, target_pixels: np.ndarray, source_ids: tuple[str, ...],
+        source_loader: object, settings: AssignmentSettings, *,
+        source_shapes: tuple[tuple[int, int], ...],
+        source_metadata: tuple[dict, ...] = (),
+        source_release: object | None = None,
+        cancel_event: object | None = None,
+        progress_callback: object | None = None) -> CostCalculation:
+    """Build fixed-window PCA-ranked grayscale edges without an M-by-N matrix."""
+    bounds = target_cell_bounds(layout, target_pixels)
+    cell_count, source_count = len(bounds), len(source_ids)
+    if source_reuse_is_infeasible(source_count, cell_count, settings.source_reuse_limit):
+        raise LayoutError(
+            "ranked_grayscale capacity infeasible: "
+            f"N={source_count} sources, M={cell_count} cells, "
+            f"source_reuse_limit='{settings.source_reuse_limit}'"
+        )
+
+    def cancelled() -> bool:
+        return cancel_event is not None and bool(cancel_event.is_set())
+
+    target_vectors = np.stack(tuple(
+        _ranked_lstar_bins(target_pixels, cell, settings.descriptor_chunk_pixels)
+        for cell in bounds
+    ))
+    crop_options: list[tuple[Crop, ...]] = []
+    canonical_crop_indices = []
+    source_vectors = np.empty((source_count, 16), dtype=np.float64)
+    for source_index, source_id in enumerate(source_ids):
+        if cancelled():
+            raise LayoutError("Cost construction cancelled")
+        metadata = source_metadata[source_index] if source_index < len(source_metadata) else {}
+        _, options = _sparse_source_geometry(source_shapes[source_index], layout, metadata)
+        crop_options.append(options)
+        canonical_crop_indices.append(next(
+            (index for index, crop in enumerate(options) if crop.position == "center"), 0,
+        ))
+        try:
+            source = _validate_rgb(source_loader(source_index), f"Source {source_id}")
+            if source.shape[:2] != source_shapes[source_index]:
+                raise LayoutError("Source dimensions changed during ranked candidate calculation")
+            if layout.tile_fit_mode == "pad":
+                prepared = pad_tile_rgb(source, layout.grid.nominal_aspect)
+            else:
+                turns = effective_rotation_quarter_turns(
+                    source.shape[1], source.shape[0], layout.grid.nominal_aspect,
+                    metadata.get("effective_rotation_quarter_turns")
+                    if metadata.get("rotation_mode", "automatic") == "explicit" else None,
+                )
+                prepared = rotate_source_for_effective_shape(source, turns)
+            canonical_crop = next((crop for crop in options if crop.position == "center"), options[0])
+            source_vectors[source_index] = _ranked_lstar_bins(
+                prepared, canonical_crop.bounds, settings.descriptor_chunk_pixels,
+            )
+        finally:
+            if callable(source_release):
+                source_release(source_index)
+        if progress_callback is not None:
+            progress_callback({"completed": source_index + 1, "total": source_count,
+                               "stage": "ranked_descriptors"})
+
+    combined = np.concatenate((target_vectors, source_vectors), axis=0)
+    projected, _ = _ranked_pca(combined)
+    target_projection, source_projection = projected[:cell_count], projected[cell_count:]
+    target_order = sorted(
+        range(cell_count),
+        key=lambda row: (float(target_projection[row, 0]), tuple(target_vectors[row]),
+                         layout.cells[row].row, layout.cells[row].column),
+    )
+    source_order = sorted(
+        range(source_count),
+        key=lambda index: (float(source_projection[index, 0]), tuple(source_vectors[index]),
+                           source_ids[index]),
+    )
+    window = min(settings.ranked_candidate_window, source_count)
+    candidates: list[tuple[int, ...] | None] = [None] * cell_count
+    for target_rank, row in enumerate(target_order):
+        if source_count == 1 or cell_count == 1:
+            mapped = 0
+        else:
+            mapped = round((source_count - 1) * target_rank / (cell_count - 1))
+        start = max(0, min(source_count - window, mapped - window // 2))
+        end = start + window
+        candidates[row] = tuple(source_order[rank] for rank in range(start, end))
+    candidate_rows = tuple(row for row in candidates if row is not None)
+    cost_rows = [np.empty(window, dtype=np.float64) for _ in range(cell_count)]
+    crop_rows = [np.empty(window, dtype=np.uint8) for _ in range(cell_count)]
+    for row, choices in enumerate(candidate_rows):
+        for rank, source_index in enumerate(choices):
+            difference = target_vectors[row] - source_vectors[source_index]
+            cost_rows[row][rank] = float(np.dot(difference, difference) / 16.0)
+            crop_rows[row][rank] = canonical_crop_indices[source_index]
+    costs = tuple(cost_rows)
+    crop_indices = tuple(crop_rows)
+    preselection = _ranked_assignment(
+        costs, candidate_rows, source_ids, settings.source_reuse_limit,
+        cancel_event,
+    )
+    target_means = np.stack(tuple(
+        _mean_linear(target_pixels[cell.y0:cell.y1, cell.x0:cell.x1],
+                     settings.descriptor_chunk_pixels) for cell in bounds
+    ))
+    target_lab_means = np.stack(tuple(
+        _mean_lab(target_pixels[cell.y0:cell.y1, cell.x0:cell.x1],
+                  settings.descriptor_chunk_pixels) for cell in bounds
+    ))
+    for array in (*costs, *crop_indices, target_vectors, target_means, target_lab_means):
+        array.setflags(write=False)
+    return CostCalculation(
+        source_ids=source_ids, cell_bounds=bounds,
+        target_descriptors=target_vectors.reshape(cell_count, 4, 4, 1),
+        target_cell_mean_linear=target_means, target_cell_mean_lab=target_lab_means,
+        costs=costs, crop_indices=crop_indices, crop_options=tuple(crop_options),
+        blend_strength=0.0, descriptor_mode="4x4", image_mode="grayscale",
+        correction_scope=settings.correction_scope,
+        ranked_candidates=candidate_rows,
+        ranked_candidate_window=settings.ranked_candidate_window,
+        ranked_target_order=tuple(target_order),
+        ranked_preselection=preselection,
+        ranked_source_reuse_limit=settings.source_reuse_limit,
+        source_crop_metadata=tuple(
+            dict(metadata, source_id=source_ids[index])
+            for index, metadata in enumerate(source_metadata)
+            if metadata.get("crop_mode") == "fixed"
+            or metadata.get("rotation_mode") == "explicit"
+            or metadata.get("crop_mode") == "pad"
+        ),
+    )
 
 
 def _sparse_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
@@ -1576,6 +1807,30 @@ def _stable_sparse_assignment(costs: np.ndarray, candidates: Sequence[Sequence[i
     return tuple(selected)
 
 
+def _ranked_assignment(costs: np.ndarray, candidates: Sequence[Sequence[int]],
+                       source_ids: tuple[str, ...], reuse_limit: str,
+                       cancel_event: object | None = None) -> tuple[int, ...]:
+    capacities = _source_capacities(reuse_limit, len(source_ids), len(candidates))
+    remaining = list(capacities)
+    selected = [-1] * len(candidates)
+    for row, choices in enumerate(candidates):
+        if cancel_event is not None and bool(cancel_event.is_set()):
+            raise LayoutError("Assignment solving cancelled")
+        available = [rank for rank, source_index in enumerate(choices)
+                     if remaining[source_index] > 0]
+        if not available:
+            raise LayoutError(
+                "Ranked greedy assignment could not fill every cell within the candidate window"
+            )
+        rank = min(available, key=lambda index: (
+            float(costs[row][index]), source_ids[choices[index]], index,
+        ))
+        source_index = choices[rank]
+        selected[row] = source_index
+        remaining[source_index] -= 1
+    return tuple(selected)
+
+
 def _expand_capacity_nodes(costs: np.ndarray, crop_indices: np.ndarray,
                            source_ids: tuple[str, ...], reuse_limit: str,
                            slot_count: int
@@ -1763,16 +2018,58 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         raise LayoutError("Cost calculation uses an unsupported descriptor mode")
     if calculation.image_mode not in ("full_color", "grayscale"):
         raise LayoutError("Cost calculation uses an unsupported image mode")
-    costs = calculation.costs
-    if (not isinstance(costs, np.ndarray) or costs.dtype != np.float64
-            or costs.ndim != 2 or costs.shape[0] == 0
-            or costs.shape[1] != len(calculation.source_ids)):
-        raise LayoutError("Cost calculation must contain a float64 cost matrix")
+    ranked_mode = matching_algorithm == "ranked_grayscale"
+    if ranked_mode:
+        if (not isinstance(calculation.costs, tuple) or not calculation.costs
+                or any(not isinstance(row, np.ndarray) or row.dtype != np.float64
+                       or row.ndim != 1 for row in calculation.costs)
+                or not isinstance(calculation.crop_indices, tuple)
+                or len(calculation.crop_indices) != len(calculation.costs)
+                or any(not isinstance(row, np.ndarray) or row.dtype != np.uint8
+                       or row.ndim != 1 or len(row) != len(calculation.costs[index])
+                       for index, row in enumerate(calculation.crop_indices))):
+            raise LayoutError("Ranked costs and crop indices must be stored as compact per-cell rows")
+        costs = _RankedRowsView(calculation.costs)
+        crop_indices = _RankedRowsView(calculation.crop_indices)
+    else:
+        costs = calculation.costs
+        crop_indices = calculation.crop_indices
+        if (not isinstance(costs, np.ndarray) or costs.dtype != np.float64
+                or costs.ndim != 2 or costs.shape[0] == 0
+                or costs.shape[1] != len(calculation.source_ids)):
+            raise LayoutError("Cost calculation must contain a float64 cost matrix")
+    if costs.shape[0] == 0:
+        raise LayoutError("Cost calculation must contain at least one target cell")
     if (any(not isinstance(source_id, str) or not source_id.strip()
             for source_id in calculation.source_ids)
             or len(set(calculation.source_ids)) != len(calculation.source_ids)):
         raise LayoutError("Cost calculation must have unique, non-empty source IDs")
     sparse_candidates = calculation.sparse_candidates
+    ranked_candidates = calculation.ranked_candidates
+    if matching_algorithm == "ranked_grayscale":
+        if (calculation.image_mode != "grayscale"
+                or calculation.descriptor_mode != "4x4"
+                or calculation.blend_strength != 0.0
+                or ranked_candidates is None
+                or len(ranked_candidates) != costs.shape[0]
+                or any(len(row) != costs.shape[1] for row in ranked_candidates)
+                or any(not isinstance(index, Integral) or isinstance(index, bool)
+                       or not 0 <= index < len(calculation.source_ids)
+                       for row in ranked_candidates for index in row)
+                or any(len(set(row)) != len(row) for row in ranked_candidates)
+                or calculation.ranked_candidate_window is None
+                or not 1 <= calculation.ranked_candidate_window <= MAX_RANKED_CANDIDATE_WINDOW):
+            raise LayoutError("Ranked grayscale calculation has invalid candidate metadata")
+        if (len(calculation.ranked_target_order) != costs.shape[0]
+                or set(calculation.ranked_target_order) != set(range(costs.shape[0]))):
+            raise LayoutError("Ranked grayscale calculation has invalid target rank metadata")
+        if (len(calculation.ranked_preselection) != costs.shape[0]
+                or any(index not in ranked_candidates[row]
+                       for row, index in enumerate(calculation.ranked_preselection))):
+            raise LayoutError("Ranked grayscale calculation has invalid greedy assignment metadata")
+        if any(not np.isfinite(row).all() or np.any(row < 0.0)
+               for row in calculation.costs):
+            raise LayoutError("Ranked grayscale costs must be finite and non-negative")
     if matching_algorithm == "sparse":
         if (sparse_candidates is None or len(sparse_candidates) != costs.shape[0]
             or any(not isinstance(choices, Sequence) for choices in sparse_candidates)):
@@ -1817,20 +2114,30 @@ def solve_assignment(layout: LayoutResult, target_id: str,
                             or int(np.isfinite(costs).sum()) != len(candidate_pairs)
                             or int(np.isnan(costs).sum()) != costs.size - len(candidate_pairs)):
                         raise LayoutError("Sparse costs must be finite on present edges and NaN on absent edges")
-    elif (not np.isfinite(costs).all() or np.any(costs < 0.0)):
+    elif (matching_algorithm != "ranked_grayscale"
+          and (not np.isfinite(costs).all() or np.any(costs < 0.0))):
         raise LayoutError("Cost calculation must contain finite, non-negative float64 costs")
     if (costs.shape[0] != len(layout.cells)
             or len(calculation.cell_bounds) != costs.shape[0]
             or len(calculation.target_cell_mean_linear) != costs.shape[0]
-            or len(calculation.crop_options) != costs.shape[1]
+            or len(calculation.crop_options) != (
+                len(calculation.source_ids) if matching_algorithm == "ranked_grayscale"
+                else costs.shape[1]
+            )
             or any(len(options) not in (1, 3) for options in calculation.crop_options)
-            or not isinstance(calculation.crop_indices, np.ndarray)
-            or calculation.crop_indices.shape != costs.shape
-            or calculation.crop_indices.dtype != np.uint8
-            or (matching_algorithm != "sparse" and np.any(calculation.crop_indices > 2))
-            or (matching_algorithm != "sparse" and any(
+            or (not ranked_mode and not isinstance(crop_indices, np.ndarray))
+            or (not ranked_mode and crop_indices.shape != costs.shape)
+            or (not ranked_mode and crop_indices.dtype != np.uint8)
+            or (matching_algorithm not in ("sparse", "ranked_grayscale")
+                and np.any(calculation.crop_indices > 2))
+            or (matching_algorithm not in ("sparse", "ranked_grayscale") and any(
                 calculation.crop_indices[row, column] >= len(calculation.crop_options[column])
                 for row in range(costs.shape[0]) for column in range(costs.shape[1])
+            ))
+            or (matching_algorithm == "ranked_grayscale" and any(
+                crop_indices[row, rank] >= len(calculation.crop_options[source_index])
+                for row, choices in enumerate(ranked_candidates)
+                for rank, source_index in enumerate(choices)
             ))
             or (matching_algorithm == "sparse" and any(
                 calculation.crop_indices[row, column] > 2
@@ -1866,13 +2173,14 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             or np.any(target_means < 0.0) or np.any(target_means > 1.0)):
         raise LayoutError("Cost calculation contains invalid target descriptors or means")
     solver_costs = costs
-    solver_crop_indices = calculation.crop_indices
+    solver_crop_indices = crop_indices
     solver_source_ids = calculation.source_ids
     node_original_indices: tuple[int, ...] = tuple(range(len(calculation.source_ids)))
     if (source_reuse_limit != "one"
+            and matching_algorithm != "ranked_grayscale"
             and not (matching_algorithm == "sparse" and source_reuse_limit == "unlimited")):
         solver_costs, solver_crop_indices, solver_source_ids, node_original_indices = \
-            _expand_capacity_nodes(costs, calculation.crop_indices,
+            _expand_capacity_nodes(costs, crop_indices,
                                    calculation.source_ids, source_reuse_limit,
                                    costs.shape[0])
 
@@ -1901,6 +2209,16 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         )
     elif matching_algorithm == "greedy":
         selected_columns = _greedy_assignment(solver_costs, solver_source_ids, cancel_event)
+        swap_count = 0
+    elif matching_algorithm == "ranked_grayscale":
+        selected_columns = (
+            calculation.ranked_preselection
+            if source_reuse_limit == calculation.ranked_source_reuse_limit
+            else _ranked_assignment(
+                costs, ranked_candidates, calculation.source_ids, source_reuse_limit,
+                cancel_event,
+            )
+        )
         swap_count = 0
     else:
         sparse_deadline = time.perf_counter() + MAX_SPARSE_SOLVER_SECONDS
@@ -1938,12 +2256,17 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             sparse_fallback_used = None
     if (selected_columns is None or len(selected_columns) != costs.shape[0]
             or any(isinstance(column, bool) or not isinstance(column, Integral)
-                   or not 0 <= column < solver_costs.shape[1]
+                   or not 0 <= column < (
+                       len(calculation.source_ids) if matching_algorithm == "ranked_grayscale"
+                       else solver_costs.shape[1]
+                   )
                    for column in selected_columns)):
         raise LayoutError("Solver did not return a complete assignment")
     selected_counts: dict[int, int] = {}
     for row, column in enumerate(selected_columns):
-        if not np.isfinite(solver_costs[row, column]):
+        cost_column = (ranked_candidates[row].index(column)
+                       if matching_algorithm == "ranked_grayscale" else column)
+        if not np.isfinite(solver_costs[row, cost_column]):
             raise LayoutError("Solver selected an edge without a finite detailed cost")
         if matching_algorithm == "sparse" and column not in solver_sparse_candidates[row]:
             raise LayoutError("Solver selected an edge outside the retained sparse graph")
@@ -1960,9 +2283,12 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     selected_costs = []
     for cell_index, solver_source_index in enumerate(selected_columns):
         source_index = node_original_indices[solver_source_index]
-        crop = calculation.crop_options[source_index][int(calculation.crop_indices[cell_index, source_index])]
+        ranked_rank = (ranked_candidates[cell_index].index(source_index)
+                       if matching_algorithm == "ranked_grayscale" else None)
+        cost_column = ranked_rank if ranked_rank is not None else source_index
+        crop = calculation.crop_options[source_index][int(crop_indices[cell_index, cost_column])]
         cell = layout.cells[cell_index]
-        cost = float(costs[cell_index, source_index])
+        cost = float(costs[cell_index, cost_column])
         selected_costs.append(cost)
         cell_assignments.append(CellAssignment(
             cell_index=cell_index,
@@ -1978,17 +2304,27 @@ def solve_assignment(layout: LayoutResult, target_id: str,
                 float(value) for value in calculation.target_cell_mean_lab[cell_index]
             ),
             cost=cost,
+            ranked_candidate_rank=ranked_rank,
         ))
     total_cost = math.fsum(selected_costs)
     rmse, score = _score(total_cost, len(cell_assignments))
-    repeated_source_counts = tuple(
-        (source_id, count)
-        for source_id, count in (
-            (source_id, sum(cell.source_id == source_id for cell in cell_assignments))
-            for source_id in sorted(set(cell.source_id for cell in cell_assignments))
+    if matching_algorithm == "ranked_grayscale":
+        repeated_source_counts = tuple(
+            (calculation.source_ids[source_index], count)
+            for source_index, count in sorted(
+                selected_counts.items(), key=lambda item: calculation.source_ids[item[0]],
+            )
+            if count > 1
         )
-        if count > 1
-    )
+    else:
+        repeated_source_counts = tuple(
+            (source_id, count)
+            for source_id, count in (
+                (source_id, sum(cell.source_id == source_id for cell in cell_assignments))
+                for source_id in sorted(set(cell.source_id for cell in cell_assignments))
+            )
+            if count > 1
+        )
 
     relaxed_columns = (range(solver_costs.shape[1])
                        if matching_algorithm != "sparse" or sparse_fallback_used
@@ -2001,10 +2337,17 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     )
     relaxed_rmse, relaxed_score = _score(relaxed_total, len(cell_assignments))
     cost_fingerprint = hashlib.sha256()
-    for column in sorted(range(len(calculation.source_ids)),
-                         key=lambda index: calculation.source_ids[index]):
-        cost_fingerprint.update(np.ascontiguousarray(costs[:, column]).tobytes())
-        cost_fingerprint.update(np.ascontiguousarray(calculation.crop_indices[:, column]).tobytes())
+    if matching_algorithm == "ranked_grayscale":
+        for row, choices in enumerate(ranked_candidates):
+            for rank, source_index in enumerate(choices):
+                cost_fingerprint.update(calculation.source_ids[source_index].encode("utf-8"))
+                cost_fingerprint.update(np.float64(costs[row, rank]).tobytes())
+                cost_fingerprint.update(bytes([int(crop_indices[row, rank])]))
+    else:
+        for column in sorted(range(len(calculation.source_ids)),
+                             key=lambda index: calculation.source_ids[index]):
+            cost_fingerprint.update(np.ascontiguousarray(costs[:, column]).tobytes())
+            cost_fingerprint.update(np.ascontiguousarray(calculation.crop_indices[:, column]).tobytes())
     for descriptor_array in descriptor_arrays:
         cost_fingerprint.update(np.ascontiguousarray(descriptor_array).tobytes())
     cost_fingerprint.update(np.ascontiguousarray(target_means).tobytes())
@@ -2033,6 +2376,12 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             for item in cell_assignments
         ],
     }
+    if matching_algorithm == "ranked_grayscale":
+        identity.update({
+            "ranked_candidate_window": calculation.ranked_candidate_window,
+            "ranked_candidates": ranked_candidates,
+            "optimality_scope": "heuristic_ranked_assignment",
+        })
     if calculation.correction_scope == "matching":
         identity["correction_scope"] = calculation.correction_scope
         identity["correction_version"] = calculation.correction_version
@@ -2082,7 +2431,17 @@ def solve_assignment(layout: LayoutResult, target_id: str,
                             MAX_SPARSE_K if matching_algorithm == "sparse" else None,
                             MAX_SPARSE_EDGE_COUNT if matching_algorithm == "sparse" else None,
                             MAX_SPARSE_SOLVER_SECONDS if matching_algorithm == "sparse" else None,
-                            calculation.blend_strength)
+                            calculation.blend_strength,
+                            calculation.ranked_candidate_window
+                            if matching_algorithm == "ranked_grayscale" else None,
+                            ("heuristic_ranked_assignment"
+                             if matching_algorithm == "ranked_grayscale"
+                             else "retained_sparse_graph" if matching_algorithm == "sparse"
+                             else "global_exact_assignment" if matching_algorithm == "exact"
+                             else "heuristic_assignment"),
+                            sum(map(len, ranked_candidates))
+                            if matching_algorithm == "ranked_grayscale" else 0,
+                            len(selected_counts))
 
 
 def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
@@ -2116,6 +2475,12 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
     if not layout.cells:
         raise LayoutError("Cannot assign a layout with zero cells")
     if source_reuse_is_infeasible(len(items), len(layout.cells), settings.source_reuse_limit):
+        if settings.matching_algorithm == "ranked_grayscale":
+            raise LayoutError(
+                "ranked_grayscale capacity infeasible: "
+                f"N={len(items)} sources, M={len(layout.cells)} cells, "
+                f"source_reuse_limit='{settings.source_reuse_limit}'"
+            )
         if settings.source_reuse_limit == "one":
             raise LayoutError("Eligible source count must be at least the cell count")
         raise LayoutError("Source reuse capacity is infeasible: total capacity is less than the cell count")
@@ -2143,6 +2508,38 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
         raise LayoutError(
             f"Cost and assignment working set requires {working_bytes:,} bytes, exceeding the configured "
             f"limit of {settings.max_cost_matrix_bytes:,} bytes"
+        )
+    if settings.matching_algorithm == "ranked_grayscale":
+        if settings.image_mode != "grayscale":
+            raise LayoutError("ranked matching requires image_mode='grayscale'")
+        if settings.descriptor_mode != "4x4":
+            raise LayoutError("ranked matching requires descriptor_mode='4x4'")
+        if settings.blend_strength != 0.0:
+            raise LayoutError("ranked matching does not support nonzero blend_strength")
+        source_shapes = []
+        source_metadata = []
+        for item in ordered:
+            record = getattr(item, "record", item)
+            shape = (record.rgb_srgb.shape[:2] if record.rgb_srgb is not None
+                     else (record.size[1], record.size[0]) if record.size else None)
+            if shape is None:
+                raise LayoutError("Source metadata needs dimensions for ranked descriptor calculation")
+            source_shapes.append(tuple(int(value) for value in shape))
+            source_metadata.append(getattr(item, "crop_orientation_metadata", lambda: {})())
+
+        def load_ranked_source(source_index: int) -> np.ndarray:
+            return source_from_pool_item(ordered[source_index]).rgb
+
+        def release_ranked_source(source_index: int) -> None:
+            release = getattr(ordered[source_index], "release_full_resolution", None)
+            if callable(release):
+                release()
+
+        return _ranked_cost_calculation(
+            layout, target_pixels, ids, load_ranked_source, settings,
+            source_shapes=tuple(source_shapes), source_metadata=tuple(source_metadata),
+            source_release=release_ranked_source, cancel_event=cancel_event,
+            progress_callback=progress_callback,
         )
     if settings.matching_algorithm == "sparse":
         def load_sparse_source(source_index: int) -> np.ndarray:
