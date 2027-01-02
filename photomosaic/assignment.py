@@ -2215,7 +2215,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             calculation.ranked_preselection
             if source_reuse_limit == calculation.ranked_source_reuse_limit
             else _ranked_assignment(
-                costs, ranked_candidates, calculation.source_ids, source_reuse_limit,
+                calculation.costs, ranked_candidates, calculation.source_ids, source_reuse_limit,
                 cancel_event,
             )
         )
@@ -2526,6 +2526,17 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
                 raise LayoutError("Source metadata needs dimensions for ranked descriptor calculation")
             source_shapes.append(tuple(int(value) for value in shape))
             source_metadata.append(getattr(item, "crop_orientation_metadata", lambda: {})())
+
+        source_working_bytes = max(
+            _source_working_bytes(width, height, layout, include_rgb=True)
+            for height, width in source_shapes
+        )
+        required_bytes = working_bytes + source_working_bytes
+        if required_bytes > settings.max_cost_matrix_bytes:
+            raise LayoutError(
+                f"Cost and assignment working set requires {required_bytes:,} bytes, exceeding the configured "
+                f"limit of {settings.max_cost_matrix_bytes:,} bytes"
+            )
 
         def load_ranked_source(source_index: int) -> np.ndarray:
             return source_from_pool_item(ordered[source_index]).rgb

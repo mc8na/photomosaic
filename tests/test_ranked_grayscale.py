@@ -191,6 +191,38 @@ class RankedGrayscaleTests(unittest.TestCase):
                 layout, target, items, self.settings(source_reuse_limit="one"),
             )
 
+    def test_items_check_largest_source_before_loading(self):
+        target, _, layout = self.fixtures(cell_count=1, source_count=1)
+        item = SimpleNamespace(
+            record=SimpleNamespace(success=True, rgb_srgb=None, size=(1000, 1000),
+                                   path="/ranked/large.png"),
+            content_hash="large", included=True,
+        )
+        with patch("photomosaic.assignment.source_from_pool_item") as load:
+            with self.assertRaisesRegex(photomosaic.LayoutError, "working set requires"):
+                photomosaic.calculate_costs_from_items(
+                    layout, target, [item],
+                    self.settings(descriptor_chunk_pixels=1, max_cost_matrix_bytes=100_000),
+                )
+            load.assert_not_called()
+
+    def test_reuse_limit_override_uses_compact_cost_rows(self):
+        target, sources, layout = self.fixtures(cell_count=4, source_count=4)
+        calculation = photomosaic.calculate_costs(
+            layout, target, sources,
+            self.settings(source_reuse_limit="one", ranked_candidate_window=4),
+        )
+        for reuse in ("two", "unlimited"):
+            result = photomosaic.solve_assignment(
+                layout, "target", calculation, matching_algorithm="ranked_grayscale",
+                source_reuse_limit=reuse,
+            )
+            self.assertEqual(len(result.cell_assignments), 4)
+            self.assertLessEqual(max(
+                sum(cell.source_id == source.source_id for cell in result.cell_assignments)
+                for source in sources
+            ), 2 if reuse == "two" else 4)
+
     def test_public_rank_targets_uses_ranked_preview_and_pruning(self):
         target, sources, _ = self.fixtures(cell_count=3, source_count=6)
         result = photomosaic.rank_targets(
