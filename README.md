@@ -206,6 +206,8 @@ Ranked Structure is a grayscale-only heuristic, requires `--blend 0` and
 `--descriptor-mode 4x4`, and uses CIELAB lightness descriptors. Its `--ranked-candidate-window`
 defaults to 32 and is limited to 1–256. Source reuse limits still apply;
 infeasible capacity or an incomplete candidate graph fails explicitly.
+Each source is loaded once and described using the rendered fit for each
+distinct output cell size.
 Score and comparison JSON identify the algorithm, window, version, heuristic
 optimality scope, and source reuse counts; the result is not globally optimal.
 For M sources, N cells and a fixed window K, descriptor and PCA setup is

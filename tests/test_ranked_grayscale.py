@@ -80,6 +80,47 @@ class RankedGrayscaleTests(unittest.TestCase):
         self.assertTrue(all(call.args[0].shape[0] <= 1
                             for call in convert.call_args_list))
 
+    def test_costs_use_fitted_geometry_for_each_cell_size(self):
+        target = np.zeros((8, 19, 3), dtype=np.uint8)
+        target[:, :9] = 70
+        target[:, 9:] = 160
+        pixels = np.full((8, 8, 3), 100, dtype=np.uint8)
+        pixels[:2] = 255
+        pixels[-2:] = 0
+        items = [SimpleNamespace(
+            record=SimpleNamespace(success=True, rgb_srgb=pixels.copy(), size=(8, 8),
+                                   path=f"/ranked/fit-{index}.png"),
+            content_hash=f"fit-{index}", included=True,
+        ) for index in range(2)]
+        for fit_mode in ("fill", "pad"):
+            with self.subTest(fit_mode=fit_mode):
+                layout = photomosaic.build_layout(
+                    target, [(8, 8)] * 2, 19, 8,
+                    photomosaic.LayoutSettings(tile_shape="square", tile_fit_mode=fit_mode,
+                                               cell_limit=2),
+                )
+                self.assertEqual(len({(cell.width, cell.height) for cell in layout.cells}), 2)
+                self.assertTrue(all(cell.width != cell.height for cell in layout.cells))
+                with patch("photomosaic.assignment.source_from_pool_item",
+                           wraps=assignment.source_from_pool_item) as load:
+                    calculation = photomosaic.calculate_costs_from_items(
+                        layout, target, items, self.settings(ranked_candidate_window=2),
+                    )
+                self.assertEqual(load.call_count, len(items))
+                for row, cell in enumerate(layout.cells):
+                    crop = calculation.crop_options[0][0].bounds
+                    fitted = photomosaic.resize_fitted_tile(
+                        pixels[crop.y0:crop.y1, crop.x0:crop.x1],
+                        cell.width, cell.height, fit_mode,
+                    )
+                    descriptor = assignment._ranked_lstar_bins(
+                        fitted, photomosaic.CropBounds(0, 0, cell.width, cell.height),
+                        self.settings().descriptor_chunk_pixels,
+                    )
+                    difference = calculation.target_descriptors[row].reshape(-1) - descriptor
+                    expected = float(np.dot(difference, difference) / 16)
+                    np.testing.assert_allclose(calculation.costs[row], expected, atol=1e-10)
+
     def test_equal_luminance_hues_have_equal_ranked_lstar_and_crop_metadata_survives(self):
         red = np.full((8, 8, 3), (49, 0, 0), dtype=np.uint8)
         green = np.full((8, 8, 3), (0, 24, 0), dtype=np.uint8)
@@ -197,6 +238,25 @@ class RankedGrayscaleTests(unittest.TestCase):
             record=SimpleNamespace(success=True, rgb_srgb=None, size=(1000, 1000),
                                    path="/ranked/large.png"),
             content_hash="large", included=True,
+        )
+        with patch("photomosaic.assignment.source_from_pool_item") as load:
+            with self.assertRaisesRegex(photomosaic.LayoutError, "working set requires"):
+                photomosaic.calculate_costs_from_items(
+                    layout, target, [item],
+                    self.settings(descriptor_chunk_pixels=1, max_cost_matrix_bytes=100_000),
+                )
+            load.assert_not_called()
+
+    def test_items_budget_includes_fitted_resize_intermediate(self):
+        target = np.zeros((1, 1000, 3), dtype=np.uint8)
+        layout = photomosaic.build_layout(
+            target, [(8, 8)], 1000, 1,
+            photomosaic.LayoutSettings(tile_shape="square", cell_limit=1),
+        )
+        item = SimpleNamespace(
+            record=SimpleNamespace(success=True, rgb_srgb=None, size=(8, 8),
+                                   path="/ranked/resize.png"),
+            content_hash="resize", included=True,
         )
         with patch("photomosaic.assignment.source_from_pool_item") as load:
             with self.assertRaisesRegex(photomosaic.LayoutError, "working set requires"):

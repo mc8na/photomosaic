@@ -328,6 +328,8 @@ def _base_cost_working_bytes(cell_count: int, source_count: int,
         retained = min(source_count, settings.ranked_candidate_window,
                        MAX_RANKED_CANDIDATE_WINDOW)
         cost_assignment = cell_count * retained * (8 + 1 + 8 + 8 + 32)
+        # Grid partitioning yields at most four cell sizes; allow for PCA temporaries.
+        cost_assignment += source_count * 4 * 16 * 8 * 8
     else:
         cost_assignment = cell_count * source_count * (8 + 1 + 8 + 8)
     if settings.matching_algorithm in ("greedy", "greedy_swaps"):
@@ -368,8 +370,10 @@ def _validate_inputs(layout: LayoutResult, target: np.ndarray,
     cell_count = len(layout.cells)
     source_count = len(sources)
     source_working_bytes = max(
-        _source_working_bytes(source.rgb.shape[1], source.rgb.shape[0], layout,
-                              include_rgb=False)
+        (_ranked_source_working_bytes(source.rgb.shape[:2], layout, {}, include_rgb=False)
+         if settings.matching_algorithm == "ranked_grayscale"
+         else _source_working_bytes(source.rgb.shape[1], source.rgb.shape[0], layout,
+                                    include_rgb=False))
         for source in sources
     )
     working_bytes = (_base_cost_working_bytes(cell_count, source_count, settings)
@@ -1153,6 +1157,25 @@ def _sparse_source_geometry(source_shape: tuple[int, int], layout: LayoutResult,
     return (height, width), options
 
 
+def _ranked_source_working_bytes(source_shape: tuple[int, int], layout: LayoutResult,
+                                 metadata: dict, *, include_rgb: bool) -> int:
+    height, width = source_shape
+    working_bytes = _source_working_bytes(width, height, layout, include_rgb=include_rgb)
+    if layout.tile_fit_mode != "fill":
+        return working_bytes
+    _, options = _sparse_source_geometry(source_shape, layout, metadata)
+    crop = next((option for option in options if option.position == "center"), options[0])
+    aspect = crop.width / crop.height
+    largest_cell = max(cell.width * cell.height for cell in layout.cells)
+    largest_resize = max(
+        (max(cell.width, int(round(cell.height * aspect))) * cell.height
+         if aspect > cell.width / cell.height else
+         cell.width * max(cell.height, int(round(cell.width / aspect))))
+        for cell in layout.cells
+    )
+    return working_bytes + max(0, largest_resize - largest_cell) * 12
+
+
 def _coarse_descriptor_cost(target_descriptors: tuple[np.ndarray, np.ndarray],
                             source_descriptors: tuple[np.ndarray, np.ndarray]) -> float:
     return (0.625 * _cost(target_descriptors[0], source_descriptors[0])
@@ -1311,7 +1334,9 @@ def _ranked_cost_calculation(
     ))
     crop_options: list[tuple[Crop, ...]] = []
     canonical_crop_indices = []
-    source_vectors = np.empty((source_count, 16), dtype=np.float64)
+    cell_sizes = tuple(dict.fromkeys((cell.width, cell.height) for cell in layout.cells))
+    size_indices = {size: index for index, size in enumerate(cell_sizes)}
+    source_vectors = np.empty((len(cell_sizes), source_count, 16), dtype=np.float64)
     for source_index, source_id in enumerate(source_ids):
         if cancelled():
             raise LayoutError("Cost construction cancelled")
@@ -1335,9 +1360,14 @@ def _ranked_cost_calculation(
                 )
                 prepared = rotate_source_for_effective_shape(source, turns)
             canonical_crop = next((crop for crop in options if crop.position == "center"), options[0])
-            source_vectors[source_index] = _ranked_lstar_bins(
-                prepared, canonical_crop.bounds, settings.descriptor_chunk_pixels,
-            )
+            crop = canonical_crop.bounds
+            cropped = np.ascontiguousarray(prepared[crop.y0:crop.y1, crop.x0:crop.x1])
+            for size_index, (width, height) in enumerate(cell_sizes):
+                fitted = resize_fitted_tile(cropped, width, height, layout.tile_fit_mode)
+                source_vectors[size_index, source_index] = _ranked_lstar_bins(
+                    fitted, CropBounds(0, 0, width, height), settings.descriptor_chunk_pixels,
+                )
+            del source, prepared, cropped, fitted
         finally:
             if callable(source_release):
                 source_release(source_index)
@@ -1345,18 +1375,22 @@ def _ranked_cost_calculation(
             progress_callback({"completed": source_index + 1, "total": source_count,
                                "stage": "ranked_descriptors"})
 
-    combined = np.concatenate((target_vectors, source_vectors), axis=0)
+    combined = np.concatenate((target_vectors, source_vectors.reshape(-1, 16)), axis=0)
     projected, _ = _ranked_pca(combined)
-    target_projection, source_projection = projected[:cell_count], projected[cell_count:]
+    target_projection = projected[:cell_count]
+    source_projection = projected[cell_count:].reshape(len(cell_sizes), source_count, 16)
     target_order = sorted(
         range(cell_count),
         key=lambda row: (float(target_projection[row, 0]), tuple(target_vectors[row]),
                          layout.cells[row].row, layout.cells[row].column),
     )
-    source_order = sorted(
-        range(source_count),
-        key=lambda index: (float(source_projection[index, 0]), tuple(source_vectors[index]),
-                           source_ids[index]),
+    source_orders = tuple(
+        sorted(
+            range(source_count),
+            key=lambda index: (float(source_projection[size_index, index, 0]),
+                               tuple(source_vectors[size_index, index]), source_ids[index]),
+        )
+        for size_index in range(len(cell_sizes))
     )
     window = min(settings.ranked_candidate_window, source_count)
     candidates: list[tuple[int, ...] | None] = [None] * cell_count
@@ -1367,13 +1401,17 @@ def _ranked_cost_calculation(
             mapped = round((source_count - 1) * target_rank / (cell_count - 1))
         start = max(0, min(source_count - window, mapped - window // 2))
         end = start + window
+        cell = layout.cells[row]
+        source_order = source_orders[size_indices[(cell.width, cell.height)]]
         candidates[row] = tuple(source_order[rank] for rank in range(start, end))
     candidate_rows = tuple(row for row in candidates if row is not None)
     cost_rows = [np.empty(window, dtype=np.float64) for _ in range(cell_count)]
     crop_rows = [np.empty(window, dtype=np.uint8) for _ in range(cell_count)]
     for row, choices in enumerate(candidate_rows):
+        cell = layout.cells[row]
+        size_index = size_indices[(cell.width, cell.height)]
         for rank, source_index in enumerate(choices):
-            difference = target_vectors[row] - source_vectors[source_index]
+            difference = target_vectors[row] - source_vectors[size_index, source_index]
             cost_rows[row][rank] = float(np.dot(difference, difference) / 16.0)
             crop_rows[row][rank] = canonical_crop_indices[source_index]
     costs = tuple(cost_rows)
@@ -2528,8 +2566,8 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             source_metadata.append(getattr(item, "crop_orientation_metadata", lambda: {})())
 
         source_working_bytes = max(
-            _source_working_bytes(width, height, layout, include_rgb=True)
-            for height, width in source_shapes
+            _ranked_source_working_bytes(shape, layout, metadata, include_rgb=True)
+            for shape, metadata in zip(source_shapes, source_metadata)
         )
         required_bytes = working_bytes + source_working_bytes
         if required_bytes > settings.max_cost_matrix_bytes:
