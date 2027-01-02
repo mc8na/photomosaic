@@ -1220,7 +1220,8 @@ class LocalAppBackend:
                     "assignment_id": assignment.assignment_id,
                     "mean_assignment_error": assignment.total_cost / len(layout.cells),
                     "rmse": assignment.rmse,
-                    "rmse_warning": _rmse_warning_for(assignment.rmse),
+                    "rmse_warning": (None if assignment.matching_algorithm == "mean_oklab_pca"
+                                     else _rmse_warning_for(assignment.rmse)),
                     "relative_match_score": assignment.relative_match_score,
                     "relaxed_rmse_diagnostic": assignment.relaxed_rmse,
                     "relaxed_score_diagnostic": assignment.relaxed_relative_match_score,
@@ -1260,11 +1261,13 @@ class LocalAppBackend:
                 "completed_candidates": len(results),
                 "pool_source_ids": [source_item_id(item) for item in sources],
                 "results": results,
-                "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
+                "rmse_warning_threshold": (None if assignment_settings.matching_algorithm == "mean_oklab_pca"
+                                           else PROVISIONAL_RMSE_WARNING_THRESHOLD),
                 "descriptor_cache": descriptor_stats,
                 "cost_profile": dict(job.get("cost_profile", {})),
                 "effective_settings": dict(job["settings"]),
-                "rmse_warning_state": "provisional",
+                "rmse_warning_state": ("unconfigured" if assignment_settings.matching_algorithm == "mean_oklab_pca"
+                                       else "provisional"),
             }
             job["status"] = "cancelled" if cancel.is_set() else "complete"
             job["stage"] = job["status"]

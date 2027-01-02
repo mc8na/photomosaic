@@ -1416,6 +1416,22 @@ def _oklab_rank_graph(target_vectors: np.ndarray, source_vectors: np.ndarray,
         index = choices[rank]
         selected[row] = index
         capacities[index] -= 1
+    for first, second in zip(target_order, target_order[1:]):
+        if cancel_event is not None and cancel_event.is_set():
+            raise LayoutError("Assignment solving cancelled")
+        first_source, second_source = selected[first], selected[second]
+        if first_source == second_source:
+            continue
+        if second_source not in candidates[first] or first_source not in candidates[second]:
+            continue
+        first_costs = cost_rows[first]
+        second_costs = cost_rows[second]
+        old_cost = (first_costs[candidates[first].index(first_source)]
+                    + second_costs[candidates[second].index(second_source)])
+        new_cost = (first_costs[candidates[first].index(second_source)]
+                    + second_costs[candidates[second].index(first_source)])
+        if new_cost < old_cost:
+            selected[first], selected[second] = second_source, first_source
     if profile is not None:
         profile["oklab_assignment_seconds"] = time.perf_counter() - started
     return tuple(candidates), tuple(cost_rows), tuple(target_order), tuple(selected)
@@ -1432,9 +1448,13 @@ def _oklab_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
                             cost_profile: dict | None = None) -> CostCalculation:
     bounds = target_cell_bounds(layout, target_pixels)
     target_means = np.stack([_mean_linear(target_pixels[b.y0:b.y1, b.x0:b.x1],
-                                          settings.descriptor_chunk_pixels) for b in bounds])
+                                          settings.descriptor_chunk_pixels,
+                                          cancel_check=cancel_event.is_set if cancel_event is not None else None)
+                             for b in bounds])
     target_lab = np.stack([_mean_lab(target_pixels[b.y0:b.y1, b.x0:b.x1],
-                                    settings.descriptor_chunk_pixels) for b in bounds])
+                                    settings.descriptor_chunk_pixels,
+                                    cancel_check=cancel_event.is_set if cancel_event is not None else None)
+                           for b in bounds])
     targets = linear_srgb_to_oklab(target_means)
     sources = np.empty((len(source_ids), 3), dtype=np.float64)
     options_list = []
@@ -1462,8 +1482,10 @@ def _oklab_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
                 prepared = rotate_source_for_effective_shape(source, turns)
             crop = options[crop_index].bounds
             mean = _mean_linear(prepared[crop.y0:crop.y1, crop.x0:crop.x1],
-                                settings.descriptor_chunk_pixels)
+                                settings.descriptor_chunk_pixels,
+                                cancel_check=cancel_event.is_set if cancel_event is not None else None)
             sources[index] = linear_srgb_to_oklab(mean)
+            del source, prepared
         finally:
             if callable(source_release):
                 source_release(index)
@@ -2214,9 +2236,9 @@ def _sparse_greedy_swaps_assignment(
     return tuple(selected), swaps
 
 
-def _score(total_cost: float, cell_count: int) -> tuple[float, float]:
+def _score(total_cost: float, cell_count: int, *, scale: float = 30.0) -> tuple[float, float]:
     rmse = math.sqrt(total_cost / cell_count)
-    return rmse, 100.0 * max(0.0, 1.0 - rmse / 30.0)
+    return rmse, 100.0 * max(0.0, 1.0 - rmse / scale)
 
 
 def solve_assignment(layout: LayoutResult, target_id: str,
@@ -2551,7 +2573,9 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             ranked_candidate_rank=ranked_rank,
         ))
     total_cost = math.fsum(selected_costs)
-    rmse, score = _score(total_cost, len(cell_assignments))
+    score_scale = 1.0 if matching_algorithm == "mean_oklab_pca" else 30.0
+    score_version = 2 if matching_algorithm == "mean_oklab_pca" else SCORE_VERSION
+    rmse, score = _score(total_cost, len(cell_assignments), scale=score_scale)
     if ranked_mode:
         repeated_source_counts = tuple(
             (calculation.source_ids[source_index], count)
@@ -2579,7 +2603,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         ) if np.isfinite(solver_costs[row, column])))
         for row in range(costs.shape[0])
     )
-    relaxed_rmse, relaxed_score = _score(relaxed_total, len(cell_assignments))
+    relaxed_rmse, relaxed_score = _score(relaxed_total, len(cell_assignments), scale=score_scale)
     cost_fingerprint = hashlib.sha256()
     if ranked_mode:
         for row, choices in enumerate(ranked_candidates):
@@ -2600,7 +2624,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         "target": target_id,
         "cost_version": COST_VERSION,
         "descriptor_version": DESCRIPTOR_VERSION,
-        "score_version": SCORE_VERSION,
+        "score_version": score_version,
         "matching_algorithm": matching_algorithm,
         "algorithm_version": algorithm_version,
         "source_reuse_limit": source_reuse_limit,
@@ -2663,7 +2687,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     ).hexdigest()
     return AssignmentResult(assignment_id, target_id, tuple(cell_assignments), total_cost,
                             rmse, score, relaxed_total, relaxed_rmse, relaxed_score,
-                            SCORE_VERSION, COST_VERSION, matching_algorithm, algorithm_version,
+                            score_version, COST_VERSION, matching_algorithm, algorithm_version,
                             source_reuse_limit, swap_count, calculation.descriptor_mode,
                             calculation.sparse_attempted_k if matching_algorithm == "sparse" else (),
                             calculation.sparse_final_k if matching_algorithm == "sparse" else None,
@@ -3203,7 +3227,7 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
         assignment=assignment,
         cost_calculation=calculation,
         cost_version=COST_VERSION,
-        score_version=SCORE_VERSION,
+        score_version=assignment.score_version,
         image_mode=calculation.image_mode,
         correction_method=calculation.correction_method,
         correction_scope=calculation.correction_scope,
@@ -3240,7 +3264,7 @@ def build_preview_data(layout: LayoutResult, target_id: str, target: np.ndarray,
         assignment=assignment,
         cost_calculation=calculation,
         cost_version=COST_VERSION,
-        score_version=SCORE_VERSION,
+        score_version=assignment.score_version,
         image_mode=calculation.image_mode,
         correction_method=calculation.correction_method,
         correction_scope=calculation.correction_scope,

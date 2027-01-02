@@ -80,3 +80,8 @@ class OklabCliIntegrationTests(unittest.TestCase):
                     self.assertEqual(summary["source_reuse_limit"], "one")
                     self.assertEqual(summary["correction_scope"], "render_only")
                     self.assertEqual(summary["optimality_scope"], "heuristic_mean_oklab_rank_assignment")
+                    self.assertEqual(summary["score_version"], 2)
+                    if command == "compare":
+                        self.assertEqual(result["rmse_warning_state"], "unconfigured")
+                        self.assertIsNone(result["rmse_warning_threshold"])
+                        self.assertIsNone(summary["rmse_warning"])

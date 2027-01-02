@@ -109,6 +109,10 @@ class OklabServerIntegrationTests(unittest.TestCase):
             compared = wait(started["job_id"], token)
             self.assertEqual(compared["status"], "complete", compared.get("error"))
             result = compared["result"]["results"][0]
+            self.assertEqual(compared["result"]["rmse_warning_state"], "unconfigured")
+            self.assertIsNone(compared["result"]["rmse_warning_threshold"])
+            self.assertIsNone(result["rmse_warning"])
+            self.assertEqual(result["score_version"], 2)
             metadata = result["solver_metadata"]
             self.assertEqual(metadata["algorithm"], "mean_oklab_pca")
             self.assertEqual(metadata["optimality_scope"], "heuristic_mean_oklab_rank_assignment")

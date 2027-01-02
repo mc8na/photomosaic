@@ -296,7 +296,8 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
                 "assignment_id": assignment.assignment_id,
                 "mean_assignment_error": assignment.total_cost / len(layout.cells),
                 "rmse": assignment.rmse,
-                "rmse_warning": _rmse_warning_for(assignment.rmse),
+                "rmse_warning": (None if assignment.matching_algorithm == "mean_oklab_pca"
+                                 else _rmse_warning_for(assignment.rmse)),
                 "relative_match_score": assignment.relative_match_score,
                 "relaxed_rmse_diagnostic": assignment.relaxed_rmse,
                 "score_version": assignment.score_version,
@@ -353,8 +354,10 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
         "oklab_candidate_window": (assignment_settings.oklab_candidate_window
                                     if assignment_settings.matching_algorithm == "mean_oklab_pca" else None),
         "source_reuse_limit": assignment_settings.source_reuse_limit,
-        "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
-        "rmse_warning_state": "provisional",
+        "rmse_warning_threshold": (None if assignment_settings.matching_algorithm == "mean_oklab_pca"
+                                   else PROVISIONAL_RMSE_WARNING_THRESHOLD),
+        "rmse_warning_state": ("unconfigured" if assignment_settings.matching_algorithm == "mean_oklab_pca"
+                               else "provisional"),
     }
     if not complete or chosen_item is None:
         return result

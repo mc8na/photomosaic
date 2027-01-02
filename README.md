@@ -235,6 +235,9 @@ assignment can fail even when the candidate graph is feasible, and never
 falls back to another algorithm. Matching
 correction cannot use a nonzero blend; render-only correction does not change
 the ranking. JSON metadata identifies the heuristic, window and reuse counts.
+OKLab RMSE uses OKLab distance units; its relative score v2 is
+`100 * max(0, 1 - RMSE)` and its advisory threshold is unconfigured.
+The provisional 20.0 threshold applies only to the other matching modes.
 For M sources, N cells and a fixed window K, PCA setup is O(M+N), sorting is
 O(M log M + N log N), and the candidate graph requires O(NK) time and space;
 no M-by-N cost matrix is constructed.

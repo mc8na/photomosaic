@@ -1,4 +1,6 @@
 import unittest
+import threading
+import weakref
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -67,6 +69,83 @@ class MeanOKLabTests(unittest.TestCase):
                                               [(1, 0), (0, 0), (2, 0)], 1, "one")
         self.assertEqual(graph[2], (1, 0, 2))
         self.assertEqual(graph[3], (0, 1, 2))
+
+    def test_equal_counts_allow_cost_improving_bounded_swap(self):
+        target = np.array([[-10., 0, 0], [0., 2, 0], [1., -2, 0], [10., 0, 0]])
+        source = np.array([[-10., 0, 0], [0., -2, 0], [1., 2, 0], [10., 0, 0]])
+        ids = ("a", "b", "c", "d")
+        coordinates = [(0, i) for i in range(4)]
+        narrow = assignment._oklab_rank_graph(target, source, ids, coordinates, 1, "one")
+        wide = assignment._oklab_rank_graph(target, source, ids, coordinates, 4, "one")
+        self.assertEqual(narrow[3], (0, 1, 2, 3))
+        self.assertEqual(wide[3], (0, 2, 1, 3))
+        self.assertEqual(len(set(wide[3])), 4)
+        self.assertEqual(wide[3], assignment._oklab_rank_graph(
+            target, source, ids, coordinates, 4, "one")[3])
+
+    def test_oklab_score_and_relaxed_score_use_oklab_scale(self):
+        layout, target, _ = self.fixture(1, 2)
+        target[:] = 0
+        sources = (p.SourceImage("a", np.full((8, 8, 3), 255, dtype=np.uint8)),
+                   p.SourceImage("b", np.full((8, 8, 3), 255, dtype=np.uint8)))
+        settings = p.AssignmentSettings(matching_algorithm="mean_oklab_pca")
+        calc = p.calculate_costs(layout, target, sources, settings)
+        result = p.solve_assignment(layout, "t", calc, matching_algorithm="mean_oklab_pca")
+        self.assertAlmostEqual(result.rmse, 1.0, places=6)
+        self.assertAlmostEqual(result.relative_match_score, 0.0, places=5)
+        self.assertAlmostEqual(result.relaxed_relative_match_score, 0.0, places=5)
+        self.assertEqual(result.score_version, 2)
+        self.assertEqual(assignment._score(900.0, 1), (30.0, 0.0))
+
+    def test_mean_scans_check_cancellation(self):
+        layout, target, sources = self.fixture(1, 2)
+        settings = p.AssignmentSettings(matching_algorithm="mean_oklab_pca")
+        for stage in ("target_linear", "target_lab", "source_linear"):
+            with self.subTest(stage=stage):
+                event = threading.Event()
+                original_linear, original_lab = assignment._mean_linear, assignment._mean_lab
+                linear_calls = 0
+
+                def linear(*args, **kwargs):
+                    nonlocal linear_calls
+                    linear_calls += 1
+                    if stage == ("target_linear" if linear_calls == 1 else "source_linear"):
+                        event.set()
+                    return original_linear(*args, **kwargs)
+
+                def lab(*args, **kwargs):
+                    if stage == "target_lab":
+                        event.set()
+                    return original_lab(*args, **kwargs)
+
+                with patch.object(assignment, "_mean_linear", side_effect=linear), \
+                     patch.object(assignment, "_mean_lab", side_effect=lab):
+                    with self.assertRaisesRegex(p.LayoutError, "Cost construction cancelled"):
+                        p.calculate_costs(layout, target, sources, settings, cancel_event=event)
+
+    def test_source_buffers_released_before_next_load(self):
+        target = np.full((8, 8, 3), 100, dtype=np.uint8)
+        layout = p.build_layout(target, [(16, 8)] * 2, 8, 8,
+            p.LayoutSettings(tile_shape="square", tile_fit_mode="pad", cell_limit=1))
+        settings = p.AssignmentSettings(matching_algorithm="mean_oklab_pca")
+        previous = []
+        original_pad = assignment.pad_tile_rgb
+
+        def load(index):
+            if previous:
+                self.assertTrue(all(ref() is None for ref in previous))
+            source = np.full((8, 16, 3), 30 + index * 100, dtype=np.uint8)
+            previous[:] = [weakref.ref(source)]
+            return source
+
+        def pad(*args):
+            prepared = original_pad(*args)
+            previous.append(weakref.ref(prepared))
+            return prepared
+
+        with patch.object(assignment, "pad_tile_rgb", new=pad):
+            assignment._oklab_cost_calculation(
+                layout, target, ("a", "b"), load, settings, source_shapes=((8, 16), (8, 16)))
 
     def test_no_dense_allocation(self):
         layout, target, sources = self.fixture(5, 13)
