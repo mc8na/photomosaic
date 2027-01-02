@@ -74,6 +74,30 @@ class T7CliTests(unittest.TestCase):
         self.assertEqual(sparse.descriptor_mode, "4x4")
         self.assertEqual(sparse.image_mode, "full_color")
 
+    def test_ranked_grayscale_options_and_early_validation(self):
+        for command, target_option in (("score", "--target"), ("compare", "--candidate")):
+            args = cli._parser().parse_args([
+                command, target_option, "target.png", "--width", "8", "--height", "8",
+                "--matching-algorithm", "ranked_grayscale", "--ranked-candidate-window", "7",
+                "target.png",
+            ])
+            self.assertEqual(args.ranked_candidate_window, 7)
+            with self.assertRaisesRegex(ValueError, "requires --image-mode grayscale"):
+                cli._run(args)
+            args.image_mode = "grayscale"
+            args.blend = 0.1
+            with self.assertRaisesRegex(ValueError, "requires --blend 0"):
+                cli._run(args)
+            args.blend = 0
+            args.descriptor_mode = "multiscale"
+            with self.assertRaisesRegex(ValueError, "requires --descriptor-mode 4x4"):
+                cli._run(args)
+            args.descriptor_mode = "4x4"
+            for window in (0, 257):
+                args.ranked_candidate_window = window
+                with self.assertRaisesRegex(ValueError, "--ranked-candidate-window must be between"):
+                    cli._run(args)
+
     def test_sparse_settings_propagate_to_assignment(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

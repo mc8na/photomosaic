@@ -38,6 +38,7 @@ const state = {
   cropDrag: null,
   matchingPresetActive: false,
   matchingPresetBackup: null,
+  rankedSettingsBackup: null,
 };
 
 const byId = (id) => document.getElementById(id);
@@ -752,9 +753,12 @@ function updateMatchingPresetControls() {
     greedy_swaps: "Uses greedy matching with swaps; faster, but may miss a lower-cost assignment.",
     greedy: "Builds a quick, simple assignment; may produce a weaker match.",
     sparse: "Searches a limited set of candidates per cell; faster than Exact, with optional fallback.",
+    ranked_grayscale: "Fast grayscale matching that preserves spatial structure. Uses a small rank window instead of comparing every source with every cell.",
   };
-  byId("matchingHelp").textContent = descriptions[byId("matchingAlgorithm").value] || "";
-  const fast = byId("matchingAlgorithm").value === "fast_sparse";
+  const algorithm = byId("matchingAlgorithm").value;
+  const fast = algorithm === "fast_sparse";
+  const ranked = algorithm === "ranked_grayscale";
+  const wasRanked = Boolean(state.rankedSettingsBackup);
   const fixedControls = {
     sourceReuseLimit: "one",
     sparseCandidateCount: "30",
@@ -762,6 +766,12 @@ function updateMatchingPresetControls() {
     descriptorMode: "4x4",
     blend: "0",
   };
+  if (!ranked && wasRanked) {
+    Object.entries(state.rankedSettingsBackup).forEach(([id, value]) => {
+      byId(id).value = value;
+    });
+    state.rankedSettingsBackup = null;
+  }
   if (fast && !state.matchingPresetActive) {
     state.matchingPresetBackup = Object.fromEntries(
       Object.keys(fixedControls).map((id) => [id, byId(id).value]),
@@ -777,6 +787,24 @@ function updateMatchingPresetControls() {
     if (fast) control.value = value;
     control.disabled = fast;
   });
+  if (ranked && !wasRanked) {
+    state.rankedSettingsBackup = Object.fromEntries(
+      ["imageMode", "descriptorMode", "blend"].map((id) => [id, byId(id).value]),
+    );
+  }
+  byId("matchingHelp").textContent = descriptions[algorithm] || "";
+  if (ranked) {
+    byId("imageMode").value = "grayscale";
+    byId("descriptorMode").value = "4x4";
+    byId("blend").value = "0";
+  }
+  byId("rankedGrayscaleOption").disabled = byId("imageMode").value !== "grayscale";
+  byId("rankedAvailabilityHelp").hidden = byId("imageMode").value === "grayscale";
+  byId("imageMode").disabled = ranked;
+  byId("rankedCandidateWindow").disabled = !ranked;
+  byId("descriptorMode").disabled = fast || ranked;
+  byId("blend").disabled = fast || ranked;
+  updateCorrectionControls();
   state.matchingPresetActive = fast;
   byId("blendValue").textContent = Number(byId("blend").value) === 0
     ? "Off" : `${byId("blend").value}%`;
@@ -898,7 +926,7 @@ function renderComparison(result) {
     const exact = document.createElement("p");
     exact.className = "result-extra";
     const solver = candidate.solver_metadata;
-    const solverText = solver ? `; ${matchingDescription(solver)}, ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}, ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}, ${solver.correction_method}, ${solver.correction_scope}, reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `, ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : ""}; ${optimalityDescription(solver)}` : "";
+    const solverText = solver ? `; ${matchingDescription(solver)}, ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}, ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}, ${solver.correction_method}, ${solver.correction_scope}, reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `, ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : solver.algorithm === "ranked_grayscale" ? `, ${rankedMatchingDetails(solver)}` : ""}; ${optimalityDescription(solver)}` : "";
     exact.textContent = `Mean assignment error: ${Number(candidate.mean_assignment_error).toFixed(3)}. Tile pool: ${candidate.eligible_source_ids.length} eligible sources${solverText}. Nominal ${candidate.layout.tile_shape}; actual cell aspect ${candidate.layout.actual_cell_aspect.toFixed(3)}; deviation ${(candidate.layout.relative_aspect_error * 100).toFixed(2)}%. Target area retained ${(candidate.layout.target_retained_fraction * 100).toFixed(1)}%.`;
     card.append(title, dimension, metrics, exact);
     grid.append(card);
@@ -1053,24 +1081,55 @@ async function uploadSelectedFiles(files) {
 }
 
 function effectiveComparisonSettings(paper) {
-  const fast = byId("matchingAlgorithm").value === "fast_sparse";
+  const selectedAlgorithm = byId("matchingAlgorithm").value || "fast_sparse";
+  const fast = selectedAlgorithm === "fast_sparse";
+  const ranked = selectedAlgorithm === "ranked_grayscale";
   return {
     ...paper,
     tile_shape: byId("tileShape").value,
     correction_strength: fast ? 0 : Number(byId("blend").value) / 100,
     blend: fast ? 0 : Number(byId("blend").value) / 100,
     cell_limit: byId("cellLimit").value ? Number(byId("cellLimit").value) : null,
-    matching_algorithm: fast ? "sparse" : byId("matchingAlgorithm").value,
+    matching_algorithm: fast ? "sparse" : selectedAlgorithm,
     matching_preset: fast ? "fast_sparse" : null,
-    source_reuse_limit: fast ? "one" : byId("sourceReuseLimit").value,
+    source_reuse_limit: fast ? "one" : (byId("sourceReuseLimit").value || "one"),
     swap_iteration_limit: 100,
     sparse_candidate_count: fast ? 30 : (byId("sparseCandidateCount")?.value ? Number(byId("sparseCandidateCount").value) : 20),
+    ranked_candidate_window: ranked ? Number(byId("rankedCandidateWindow").value) : 32,
     sparse_fallback: fast ? "none" : (byId("sparseFallback")?.value || "greedy_swaps"),
-    descriptor_mode: fast ? "4x4" : byId("descriptorMode").value,
-    image_mode: byId("imageMode").value,
-    correction_method: byId("correctionMethod").value,
-    correction_scope: byId("correctionScope").value,
+    descriptor_mode: fast ? "4x4" : (byId("descriptorMode").value || "4x4"),
+    image_mode: byId("imageMode").value || "full_color",
+    correction_method: byId("correctionMethod").value || "linear_blend",
+    correction_scope: byId("correctionScope").value || "matching",
   };
+}
+
+function validateComparisonSettings(settings) {
+  const algorithms = new Set(["exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale"]);
+  const imageModes = new Set(["full_color", "grayscale"]);
+  const reuseLimits = new Set(["one", "two", "three", "unlimited"]);
+  if (!algorithms.has(settings.matching_algorithm)) return "Choose a supported matching algorithm.";
+  if (!imageModes.has(settings.image_mode)) return "Choose Full Color or Black and White image mode.";
+  if (!reuseLimits.has(settings.source_reuse_limit)) return "Choose a supported repeated-source limit.";
+  if (!Number.isInteger(settings.ranked_candidate_window)
+    || settings.ranked_candidate_window < 1 || settings.ranked_candidate_window > 256) {
+    return "Ranked candidate window must be a whole number from 1 to 256.";
+  }
+  if (settings.matching_algorithm === "ranked_grayscale") {
+    if (settings.image_mode !== "grayscale") return "Ranked Structure requires Black and White mode.";
+    if (settings.descriptor_mode !== "4x4") return "Ranked Structure requires the 4 x 4 tile descriptor.";
+    if (settings.correction_strength !== 0 || settings.blend !== 0) {
+      return "Ranked Structure does not support correction strength.";
+    }
+  }
+  if (settings.image_mode === "grayscale" && settings.correction_method === "lab_mean_shift") {
+    return "Lab mean shift correction is unavailable for Black and White mosaics.";
+  }
+  if (settings.cell_limit !== null
+    && (!Number.isInteger(settings.cell_limit) || settings.cell_limit < 1 || settings.cell_limit > 1500)) {
+    return "Cell limit must be a whole number from 1 to 1,500.";
+  }
+  return "";
 }
 
 function matchingDescription(solver) {
@@ -1080,6 +1139,7 @@ function matchingDescription(solver) {
     greedy: "Greedy approximate",
     greedy_swaps: "Fast approximate",
     sparse: "Sparse approximate",
+    ranked_grayscale: "Ranked Structure (Grayscale)",
   };
   const label = labels[solver.algorithm] || "Configured";
   return solver.algorithm === "sparse" && solver.fallback_used
@@ -1101,7 +1161,13 @@ function sparseMatchingDetails(solver) {
 function optimalityDescription(solver) {
   if (solver.optimality_scope === "retained_sparse_graph") return "approximate over retained graph";
   if (solver.optimality_scope === "global_exact_assignment") return "global Exact optimum";
+  if (solver.algorithm === "ranked_grayscale") return "limited to the ranked candidate window";
   return "heuristic assignment";
+}
+
+function rankedMatchingDetails(solver) {
+  const window = solver.ranked_candidate_window;
+  return `ranked candidate window ${Number.isInteger(window) ? window : "unspecified"}`;
 }
 
 function assignmentUsageText(usage) {
@@ -1239,7 +1305,7 @@ function renderPreviewDetails(preview) {
   const layout = preview.layout;
   const targetCrop = layout.target_crop;
   const solver = preview.solver_metadata;
-  const solverText = solver ? ` Matching ${matchingDescription(solver)}; ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}; ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}; ${solver.correction_method}; ${solver.correction_scope}; reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `; ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : ""}; ${optimalityDescription(solver)}.` : "";
+  const solverText = solver ? ` Matching ${matchingDescription(solver)}; ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}; ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}; ${solver.correction_method}; ${solver.correction_scope}; reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `; ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : solver.algorithm === "ranked_grayscale" ? `; ${rankedMatchingDetails(solver)}` : ""}; ${optimalityDescription(solver)}.` : "";
   details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${(dims.physical_height_inches).toFixed(2)} in after rounding. Selected grid ${layout.columns} x ${layout.rows}; ${assignmentUsageText(preview)}. ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation); tile fit ${layout.tile_fit_mode === "pad" ? "rotate and pad" : "rotate and crop"}. Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Preview correction: ${preview.render_correction.correction_method}, ${(preview.blend_strength * 100).toFixed(0)}%. Original match correction: ${preview.settings.correction_method}, ${(preview.settings.correction_strength * 100).toFixed(0)}%, ${preview.settings.correction_scope}.${solverText}`;
   replaceElementChildren("previewWarnings");
   const warnings = byId("previewWarnings");
@@ -1315,12 +1381,9 @@ async function startComparison() {
       candidate_ids: selectedIds,
       ...effectiveComparisonSettings(paper),
     };
-    if (settings.image_mode === "grayscale" && settings.correction_method === "lab_mean_shift") {
-      showNotice("Lab mean shift correction is unavailable for Black and White mosaics.", "error");
-      return;
-    }
-    if (settings.cell_limit !== null && (!Number.isInteger(settings.cell_limit) || settings.cell_limit < 1 || settings.cell_limit > 1500)) {
-      showNotice("Cell limit must be a whole number from 1 to 1,500.", "error");
+    const validationError = validateComparisonSettings(settings);
+    if (validationError) {
+      showNotice(validationError, "error");
       return;
     }
     const started = await post("/api/compare", settings);
@@ -1724,17 +1787,17 @@ function bindEvents() {
   };
   byId("tileShape").addEventListener("change", resetCropSettings);
   byId("tileFitMode").addEventListener("change", resetCropSettings);
-  ["paperWidth", "paperHeight", "fitMode", "tileFitMode", "dpi", "tileShape", "cellLimit", "blend", "matchingAlgorithm", "sourceReuseLimit", "sparseCandidateCount", "sparseFallback", "imageMode", "descriptorMode", "correctionMethod", "correctionScope"].forEach((id) => {
+  ["paperWidth", "paperHeight", "fitMode", "tileFitMode", "dpi", "tileShape", "cellLimit", "blend", "matchingAlgorithm", "sourceReuseLimit", "sparseCandidateCount", "rankedCandidateWindow", "sparseFallback", "imageMode", "descriptorMode", "correctionMethod", "correctionScope"].forEach((id) => {
     byId(id).addEventListener("input", () => {
       if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
-      if (id === "imageMode") updateCorrectionControls();
+      if (id === "imageMode") updateMatchingPresetControls();
       if (id === "matchingAlgorithm") updateMatchingPresetControls();
       invalidateLocalState("mosaic settings changed");
       updateDimensionReadout();
     });
     byId(id).addEventListener("change", () => {
       if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
-      if (id === "imageMode") updateCorrectionControls();
+      if (id === "imageMode") updateMatchingPresetControls();
       if (id === "matchingAlgorithm") updateMatchingPresetControls();
       updateDimensionReadout();
     });

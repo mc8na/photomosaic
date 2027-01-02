@@ -188,9 +188,12 @@ def rank_targets(
             source_capacity=source_reuse_capacity(len(eligible), assignment_settings.source_reuse_limit),
         )
         calculation = calculate_costs(layout, target.rgb, eligible, assignment_settings)
-        relaxed_total_error = math.fsum(
-            float(value) for value in np.min(calculation.costs, axis=1)
+        relaxed_cell_costs = (
+            (float(np.min(row)) for row in calculation.costs)
+            if isinstance(calculation.costs, tuple)
+            else (float(value) for value in np.min(calculation.costs, axis=1))
         )
+        relaxed_total_error = math.fsum(relaxed_cell_costs)
         relaxed_mean_error = relaxed_total_error / len(layout.cells)
         if (prune and len(exact_results) >= top_k
                 and _is_strictly_worse(
