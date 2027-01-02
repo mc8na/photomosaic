@@ -98,6 +98,125 @@ test("Fast preview is the browser default and supported shapes are explicit", ()
   assert.match(html, /value="4:3">4:3 landscape/);
 });
 
+test("Fast Color Rank controls follow image mode and preserve independent windows", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "../photomosaic/static/index.html"), "utf8");
+  assert.match(html, /value="mean_oklab_pca">Fast Color Rank \(OKLab\)/);
+  assert.match(html, /id="oklabCandidateWindow"[^>]*min="1" max="256" value="32"/);
+  const app = setup();
+  app.element("imageMode").value = "full_color";
+  app.element("matchingAlgorithm").value = "mean_oklab_pca";
+  app.element("oklabCandidateWindow").value = "17";
+  app.element("sparseCandidateCount").value = "9";
+  await app.element("matchingAlgorithm").emit("change");
+  assert.equal(app.element("oklabWindowSetting").hidden, false);
+  assert.equal(app.element("oklabCandidateWindow").disabled, false);
+  assert.equal(app.element("matchingHelp").textContent, "Fast full-color matching using mean OKLab PCA rank keys. It preserves mean color and brightness but does not preserve tile structure.");
+  assert.equal(app.evaluate("effectiveComparisonSettings({}).oklab_candidate_window"), 17);
+  assert.equal(app.evaluate("effectiveComparisonSettings({}).sparse_candidate_count"), 9);
+  app.element("imageMode").value = "grayscale";
+  await app.element("imageMode").emit("input");
+  assert.equal(app.element("matchingAlgorithm").value, "fast_sparse");
+  assert.equal(app.element("oklabOption").disabled, true);
+  assert.equal(app.element("oklabWindowSetting").hidden, true);
+  assert.equal(app.element("oklabCandidateWindow").disabled, true);
+  assert.match(app.element("matchingHelp").textContent, /Fast approximate matching/);
+  app.element("matchingAlgorithm").value = "mean_oklab_pca";
+  await app.element("matchingAlgorithm").emit("change");
+  assert.equal(app.element("matchingAlgorithm").value, "fast_sparse");
+  app.element("imageMode").value = "full_color";
+  await app.element("imageMode").emit("change");
+  app.element("matchingAlgorithm").value = "mean_oklab_pca";
+  await app.element("matchingAlgorithm").emit("change");
+  assert.equal(app.element("oklabOption").disabled, false);
+  assert.equal(app.element("oklabCandidateWindow").value, "17");
+  assert.equal(app.element("sparseCandidateCount").value, "9");
+});
+
+test("Fast Color Rank validates mode, window, correction, and known capacity", () => {
+  const app = setup();
+  app.evaluate(`settings = { matching_algorithm: "mean_oklab_pca", image_mode: "full_color",
+    source_reuse_limit: "one", ranked_candidate_window: 32, oklab_candidate_window: 32,
+    correction_scope: "matching", correction_strength: 0, blend: 0, cell_limit: null }`);
+  assert.equal(app.evaluate("validateComparisonSettings(settings, { sources: 2, cells: 2 })"), "");
+  assert.match(app.evaluate("validateComparisonSettings(settings, { sources: 2, cells: 3 })"), /cannot assign 3 cells/);
+  assert.equal(app.evaluate('settings.source_reuse_limit = "two"; validateComparisonSettings(settings, { sources: 2, cells: 4 })'), "");
+  assert.match(app.evaluate("validateComparisonSettings(settings, { sources: 2, cells: 5 })"), /cannot assign/);
+  assert.equal(app.evaluate('settings.source_reuse_limit = "unlimited"; validateComparisonSettings(settings, { sources: 2, cells: 100 })'), "");
+  assert.match(app.evaluate('settings.source_reuse_limit = "invalid"; validateComparisonSettings(settings)'), /repeated-source/);
+  app.evaluate('settings.source_reuse_limit = "one"');
+  for (const value of ["0", "257", "1.5", "NaN"]) {
+    assert.match(app.evaluate(`settings.oklab_candidate_window = ${value}; validateComparisonSettings(settings)`), /candidate window/);
+  }
+  assert.equal(app.evaluate("settings.oklab_candidate_window = 256; validateComparisonSettings(settings)"), "");
+  assert.match(app.evaluate('settings.image_mode = "grayscale"; validateComparisonSettings(settings)'), /Full Color/);
+  assert.match(app.evaluate('settings.image_mode = "full_color"; settings.blend = .5; settings.correction_strength = .5; validateComparisonSettings(settings)'), /Render only/);
+  assert.equal(app.evaluate('settings.correction_scope = "render_only"; validateComparisonSettings(settings)'), "");
+});
+
+test("comparison refuses an invalid Fast Color Rank payload before submitting", async () => {
+  const app = setup();
+  const calls = [];
+  app.context.globalPost = async (...args) => { calls.push(args); return {}; };
+  app.evaluate(`
+    state.inventory = [{ id: "p", success: true, included: true }];
+    state.selectedCandidates = ["p"];
+    paperSettings = () => ({ paper_width_inches: 12, paper_height_inches: 18 });
+  `);
+  app.element("matchingAlgorithm").value = "mean_oklab_pca";
+  app.element("imageMode").value = "grayscale";
+  app.element("oklabCandidateWindow").value = "32";
+  await app.evaluate("startComparison()");
+  assert.equal(calls.length, 0);
+  assert.match(app.element("noticeMessage").textContent, /requires Full Color/);
+  app.element("imageMode").value = "full_color";
+  app.element("oklabCandidateWindow").value = "257";
+  await app.evaluate("startComparison()");
+  assert.equal(calls.length, 0);
+  assert.match(app.element("noticeMessage").textContent, /candidate window/);
+});
+
+test("Fast Color Rank freezes the comparison payload for preview and reports heuristic metadata", async () => {
+  const app = setup();
+  const calls = [];
+  app.context.URL = { createObjectURL: () => "blob:preview", revokeObjectURL() {} };
+  app.element("retouchMethod").options = [{ disabled: false }, { disabled: false }];
+  app.context.globalPost = async (url, payload) => {
+    calls.push({ url, payload });
+    if (url === "/api/compare") return { job_id: "comparison" };
+    if (url === "/api/preview") return { preview_id: "preview", download_url: "/preview",
+      render_correction: { correction_method: "linear_blend", correction_strength: 0 },
+      settings: { image_mode: "full_color" }, warnings: [], layout: { mismatch_requires_approval: false } };
+    return {};
+  };
+  app.evaluate(`
+    state.inventory = [{ id: "p", success: true, included: true }];
+    state.selectedCandidates = ["p"];
+    paperSettings = () => ({ paper_width_inches: 12, paper_height_inches: 18, dpi: 300 });
+    pollJob = async () => ({ result: { candidate_count: 1, completed_candidates: 1,
+      pool_source_ids: ["p"], results: [{ eligible_source_ids: ["p"] }] } });
+    renderComparison = () => {};
+    request = async () => new Blob();
+    renderPreviewDetails = () => {};
+  `);
+  for (const [id, value] of Object.entries({ matchingAlgorithm: "mean_oklab_pca",
+    imageMode: "full_color", oklabCandidateWindow: "7", blend: "0", correctionScope: "matching" })) {
+    app.element(id).value = value;
+  }
+  await app.evaluate("startComparison()");
+  const comparison = calls.find((call) => call.url === "/api/compare").payload;
+  assert.equal(comparison.matching_algorithm, "mean_oklab_pca");
+  assert.equal(comparison.oklab_candidate_window, 7);
+  app.evaluate('state.finalTargetId = "p"');
+  app.element("oklabCandidateWindow").value = "99";
+  await app.evaluate("buildPreview()");
+  const preview = calls.find((call) => call.url === "/api/preview").payload;
+  assert.equal(preview.matching_algorithm, "mean_oklab_pca");
+  assert.equal(preview.oklab_candidate_window, 7);
+  assert.match(app.evaluate('matchingDescription({ algorithm: "mean_oklab_pca" })'), /Fast Color Rank/);
+  assert.match(app.evaluate('optimalityDescription({ algorithm: "mean_oklab_pca" })'), /heuristic/);
+  assert.match(app.evaluate('oklabMatchingDetails({ oklab_candidate_window: 7 })'), /window 7/);
+});
+
 test("retouch changes reset approvals and block rendering until the preview is updated", async () => {
   const app = setup();
   const calls = [];

@@ -14,6 +14,7 @@ import threading
 
 from .assignment import (
     AssignmentSettings,
+    MAX_OKLAB_CANDIDATE_WINDOW,
     MAX_RANKED_CANDIDATE_WINDOW,
     build_preview_data_from_items,
     source_from_pool_item,
@@ -57,8 +58,8 @@ def _parser() -> argparse.ArgumentParser:
                                  help="fill tiles by rotating/cropping, or pad by rotating/padding")
             command.add_argument("--cell-limit", type=int)
             command.add_argument("--blend", type=float, default=0.0, help="linear-light blend strength from 0 to 0.5")
-            command.add_argument("--matching-algorithm", choices=("exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale"),
-                                 default="exact", help="matching solver; ranked_grayscale is a grayscale heuristic (default: exact)")
+            command.add_argument("--matching-algorithm", choices=("exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale", "mean_oklab_pca"),
+                                 default="exact", help="matching solver; ranked_grayscale and mean_oklab_pca are rank heuristics (default: exact)")
             command.add_argument("--source-reuse-limit", choices=("one", "two", "three", "unlimited"),
                                  default="one", help="maximum reuse of a source image")
             command.add_argument("--swap-iteration-limit", type=int, default=100,
@@ -69,10 +70,14 @@ def _parser() -> argparse.ArgumentParser:
                                  default="greedy_swaps", help="sparse retained-edge fallback policy")
             command.add_argument("--ranked-candidate-window", type=int, default=32,
                                  help="ranked grayscale candidates per cell (default: 32, maximum: 256)")
+            command.add_argument("--oklab-candidate-window", type=int, default=32,
+                                 help="OKLab rank candidates per cell (default: 32, maximum: 256)")
             command.add_argument("--descriptor-mode", choices=("4x4", "multiscale"),
                                  default="4x4", help="source and target descriptor mode")
             command.add_argument("--image-mode", choices=("full_color", "grayscale"),
                                  default="full_color", help="matching image color mode")
+            command.add_argument("--correction-scope", choices=("matching", "render_only"),
+                                 default="matching", help="apply correction during matching or only when rendering")
             if name == "score":
                 command.add_argument("--exclude-target", action="store_true")
         if name == "score":
@@ -140,7 +145,7 @@ def _layout_summary(layout):
     }
 
 
-def _assignment_summary(assignment):
+def _assignment_summary(assignment, source_count=None):
     return {
         "assignment_id": assignment.assignment_id,
         "target_id": assignment.target_id,
@@ -155,6 +160,11 @@ def _assignment_summary(assignment):
         "matching_algorithm": assignment.matching_algorithm,
         "algorithm_version": assignment.algorithm_version,
         "ranked_candidate_window": assignment.ranked_candidate_window,
+        "oklab_candidate_window": assignment.oklab_candidate_window,
+        "oklab_candidate_count": (assignment.oklab_candidate_count
+                                   if assignment.matching_algorithm == "mean_oklab_pca" else None),
+        "source_count": source_count,
+        "target_cell_count": len(assignment.cell_assignments),
         "optimality_scope": assignment.optimality_scope,
         "distinct_sources_used": len({cell.source_id for cell in assignment.cell_assignments}),
         "source_reuse_limit": assignment.source_reuse_limit,
@@ -165,11 +175,14 @@ def _assignment_summary(assignment):
         "sparse_edge_count": assignment.sparse_edge_count,
         "sparse_fallback_policy": assignment.sparse_fallback_policy,
         "sparse_fallback_used": assignment.sparse_fallback_used,
+        "fallback_used": assignment.sparse_fallback_used,
         "sparse_max_k": assignment.sparse_max_k,
         "sparse_edge_budget": assignment.sparse_edge_budget,
         "sparse_expansion_time_limit_seconds": assignment.sparse_expansion_time_limit_seconds,
         "sparse_solver_time_limit_seconds": assignment.sparse_solver_time_limit_seconds,
         "blend_strength": assignment.blend_strength,
+        "image_mode": assignment.image_mode,
+        "correction_scope": assignment.correction_scope,
     }
 
 
@@ -267,8 +280,9 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
                 args.height,
                 settings=layout_settings,
                 source_capacity=(source_reuse_capacity(len(source_items), assignment_settings.source_reuse_limit)
-                                 if assignment_settings.matching_algorithm == "ranked_grayscale" else None),
+                                 if assignment_settings.matching_algorithm in ("ranked_grayscale", "mean_oklab_pca") else None),
             )
+            _validate_oklab_capacity(assignment_settings, len(source_items), len(layout.cells))
             preview = _build_cli_preview_data(
                 layout, target.source_id, target.rgb, source_items, assignment_settings,
                 descriptor_cache=descriptor_cache,
@@ -289,6 +303,15 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
                 "matching_algorithm": assignment.matching_algorithm,
                 "algorithm_version": assignment.algorithm_version,
                 "ranked_candidate_window": assignment.ranked_candidate_window,
+                "oklab_candidate_window": assignment.oklab_candidate_window,
+                "oklab_candidate_count": (assignment.oklab_candidate_count
+                                           if assignment.matching_algorithm == "mean_oklab_pca" else None),
+                "source_count": len(source_items),
+                "target_cell_count": len(layout.cells),
+                "source_reuse_limit": assignment.source_reuse_limit,
+                "image_mode": assignment.image_mode,
+                "correction_scope": assignment.correction_scope,
+                "fallback_used": assignment.sparse_fallback_used,
                 "optimality_scope": assignment.optimality_scope,
                 "distinct_sources_used": len({cell.source_id for cell in assignment.cell_assignments}),
                 "repeated_source_counts": list(assignment.repeated_source_counts),
@@ -327,6 +350,9 @@ def _compare(args, pool, imported, inventory, layout_settings, assignment_settin
         "matching_algorithm": assignment_settings.matching_algorithm,
         "ranked_candidate_window": (assignment_settings.ranked_candidate_window
                                      if assignment_settings.matching_algorithm == "ranked_grayscale" else None),
+        "oklab_candidate_window": (assignment_settings.oklab_candidate_window
+                                    if assignment_settings.matching_algorithm == "mean_oklab_pca" else None),
+        "source_reuse_limit": assignment_settings.source_reuse_limit,
         "rmse_warning_threshold": PROVISIONAL_RMSE_WARNING_THRESHOLD,
         "rmse_warning_state": "provisional",
     }
@@ -385,7 +411,25 @@ def _expand_local_paths(files):
     return expanded
 
 
+def _validate_oklab_capacity(settings, source_count, cell_count):
+    if settings.matching_algorithm != "mean_oklab_pca":
+        return
+    if source_count == 0 or source_reuse_capacity(source_count, settings.source_reuse_limit) < cell_count:
+        raise ValueError(
+            f"Mean OKLab PCA matching cannot assign {cell_count} target cells to {source_count} sources "
+            f"with reuse limit '{settings.source_reuse_limit}'; use repeated source use or reduce the cell limit"
+        )
+
+
 def _run(args):
+    if getattr(args, "matching_algorithm", None) is not None:
+        if not 1 <= args.oklab_candidate_window <= MAX_OKLAB_CANDIDATE_WINDOW:
+            raise ValueError(f"--oklab-candidate-window must be between 1 and {MAX_OKLAB_CANDIDATE_WINDOW}")
+    if getattr(args, "matching_algorithm", None) == "mean_oklab_pca":
+        if args.image_mode != "full_color":
+            raise ValueError("Mean OKLab PCA matching requires --image-mode full_color")
+        if args.blend != 0 and args.correction_scope == "matching":
+            raise ValueError("Mean OKLab PCA matching requires --correction-scope render_only for nonzero blend")
     if getattr(args, "matching_algorithm", None) == "ranked_grayscale":
         if args.image_mode != "grayscale":
             raise ValueError("Ranked grayscale matching requires --image-mode grayscale")
@@ -435,8 +479,10 @@ def _run(args):
             sparse_candidate_count=args.sparse_candidate_count,
             sparse_fallback=args.sparse_fallback,
             ranked_candidate_window=args.ranked_candidate_window,
+            oklab_candidate_window=args.oklab_candidate_window,
             descriptor_mode=args.descriptor_mode,
             image_mode=args.image_mode,
+            correction_scope=args.correction_scope,
         )
         if args.command == "compare":
             return _compare(args, pool, imported, inventory, layout_settings, assignment_settings)
@@ -453,7 +499,8 @@ def _run(args):
         layout = build_layout(target.rgb, [(item.record.size[0], item.record.size[1]) for item in eligible],
                               args.width, args.height, settings=layout_settings,
                               source_capacity=(source_reuse_capacity(len(eligible), assignment_settings.source_reuse_limit)
-                                               if assignment_settings.matching_algorithm == "ranked_grayscale" else None))
+                                               if assignment_settings.matching_algorithm in ("ranked_grayscale", "mean_oklab_pca") else None))
+        _validate_oklab_capacity(assignment_settings, len(eligible), len(layout.cells))
         preview = _build_cli_preview_data(
             layout, target_id, target.rgb, eligible, assignment_settings,
             descriptor_cache={},
@@ -463,7 +510,7 @@ def _run(args):
         del eligible, target
         render_settings = RenderSettings(dpi=args.dpi,
                          compression_level=args.compression_level)
-        result.update(_assignment_summary(preview.assignment))
+        result.update(_assignment_summary(preview.assignment, len(eligible_source_ids)))
         result.update(layout=_layout_summary(layout), blend_strength=preview.blend_strength,
                       cells=[{"source_id": cell.source_id, "crop": asdict(cell.crop),
                               "retained_fraction": cell.crop.retained_fraction}

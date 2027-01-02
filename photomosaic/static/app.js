@@ -19,6 +19,7 @@ const state = {
   thumbnailGeneration: 0,
   comparison: null,
   comparisonJobId: null,
+  comparisonSettings: null,
   comparisonRunning: false,
   finalTargetId: "",
   preview: null,
@@ -48,6 +49,7 @@ function replaceElementChildren(id, ...children) {
 }
 const statusTerminal = new Set(["complete", "failed", "cancelled"]);
 const outputLimits = { side: 40000, pixels: 400000000, warnPixels: 200000000 };
+const MAX_OKLAB_CANDIDATE_WINDOW = 256;
 
 function showNotice(message, type = "") {
   const notice = byId("notice");
@@ -309,6 +311,7 @@ function updateRenderButton() {
 function clearComparison() {
   state.comparison = null;
   state.comparisonJobId = null;
+  state.comparisonSettings = null;
   state.finalTargetId = "";
   byId("comparisonResults").hidden = true;
   replaceElementChildren("comparisonResults");
@@ -754,10 +757,15 @@ function updateMatchingPresetControls() {
     greedy: "Builds a quick, simple assignment; may produce a weaker match.",
     sparse: "Searches a limited set of candidates per cell; faster than Exact, with optional fallback.",
     ranked_grayscale: "Fast grayscale matching that preserves spatial structure. Uses a small rank window instead of comparing every source with every cell.",
+    mean_oklab_pca: "Fast full-color matching using mean OKLab PCA rank keys. It preserves mean color and brightness but does not preserve tile structure.",
   };
+  if (byId("matchingAlgorithm").value === "mean_oklab_pca" && byId("imageMode").value !== "full_color") {
+    byId("matchingAlgorithm").value = "fast_sparse";
+  }
   const algorithm = byId("matchingAlgorithm").value;
   const fast = algorithm === "fast_sparse";
   const ranked = algorithm === "ranked_grayscale";
+  const oklab = algorithm === "mean_oklab_pca";
   const wasRanked = Boolean(state.rankedSettingsBackup);
   const fixedControls = {
     sourceReuseLimit: "one",
@@ -799,6 +807,9 @@ function updateMatchingPresetControls() {
     byId("blend").value = "0";
   }
   byId("rankedGrayscaleOption").disabled = byId("imageMode").value !== "grayscale";
+  byId("oklabOption").disabled = byId("imageMode").value !== "full_color";
+  byId("oklabWindowSetting").hidden = !oklab;
+  byId("oklabCandidateWindow").disabled = !oklab;
   byId("rankedAvailabilityHelp").hidden = byId("imageMode").value === "grayscale";
   byId("imageMode").disabled = ranked;
   byId("rankedCandidateWindow").disabled = !ranked;
@@ -926,7 +937,7 @@ function renderComparison(result) {
     const exact = document.createElement("p");
     exact.className = "result-extra";
     const solver = candidate.solver_metadata;
-    const solverText = solver ? `; ${matchingDescription(solver)}, ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}, ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}, ${solver.correction_method}, ${solver.correction_scope}, reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `, ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : solver.algorithm === "ranked_grayscale" ? `, ${rankedMatchingDetails(solver)}` : ""}; ${optimalityDescription(solver)}` : "";
+    const solverText = solver ? `; ${matchingDescription(solver)}, ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}, ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}, ${solver.correction_method}, ${solver.correction_scope}, reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `, ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : solver.algorithm === "ranked_grayscale" ? `, ${rankedMatchingDetails(solver)}` : solver.algorithm === "mean_oklab_pca" ? `, ${oklabMatchingDetails(solver)}` : ""}; ${optimalityDescription(solver)}` : "";
     exact.textContent = `Mean assignment error: ${Number(candidate.mean_assignment_error).toFixed(3)}. Tile pool: ${candidate.eligible_source_ids.length} eligible sources${solverText}. Nominal ${candidate.layout.tile_shape}; actual cell aspect ${candidate.layout.actual_cell_aspect.toFixed(3)}; deviation ${(candidate.layout.relative_aspect_error * 100).toFixed(2)}%. Target area retained ${(candidate.layout.target_retained_fraction * 100).toFixed(1)}%.`;
     card.append(title, dimension, metrics, exact);
     grid.append(card);
@@ -1084,6 +1095,7 @@ function effectiveComparisonSettings(paper) {
   const selectedAlgorithm = byId("matchingAlgorithm").value || "fast_sparse";
   const fast = selectedAlgorithm === "fast_sparse";
   const ranked = selectedAlgorithm === "ranked_grayscale";
+  const oklab = selectedAlgorithm === "mean_oklab_pca";
   return {
     ...paper,
     tile_shape: byId("tileShape").value,
@@ -1096,6 +1108,7 @@ function effectiveComparisonSettings(paper) {
     swap_iteration_limit: 100,
     sparse_candidate_count: fast ? 30 : (byId("sparseCandidateCount")?.value ? Number(byId("sparseCandidateCount").value) : 20),
     ranked_candidate_window: ranked ? Number(byId("rankedCandidateWindow").value) : 32,
+    oklab_candidate_window: oklab ? Number(byId("oklabCandidateWindow").value) : 32,
     sparse_fallback: fast ? "none" : (byId("sparseFallback")?.value || "greedy_swaps"),
     descriptor_mode: fast ? "4x4" : (byId("descriptorMode").value || "4x4"),
     image_mode: byId("imageMode").value || "full_color",
@@ -1104,8 +1117,8 @@ function effectiveComparisonSettings(paper) {
   };
 }
 
-function validateComparisonSettings(settings) {
-  const algorithms = new Set(["exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale"]);
+function validateComparisonSettings(settings, counts = {}) {
+  const algorithms = new Set(["exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale", "mean_oklab_pca"]);
   const imageModes = new Set(["full_color", "grayscale"]);
   const reuseLimits = new Set(["one", "two", "three", "unlimited"]);
   if (!algorithms.has(settings.matching_algorithm)) return "Choose a supported matching algorithm.";
@@ -1120,6 +1133,21 @@ function validateComparisonSettings(settings) {
     if (settings.descriptor_mode !== "4x4") return "Ranked Structure requires the 4 x 4 tile descriptor.";
     if (settings.correction_strength !== 0 || settings.blend !== 0) {
       return "Ranked Structure does not support correction strength.";
+    }
+  }
+  if (settings.matching_algorithm === "mean_oklab_pca") {
+    if (settings.image_mode !== "full_color") return "Fast Color Rank requires Full Color mode.";
+    if (!Number.isInteger(settings.oklab_candidate_window)
+      || settings.oklab_candidate_window < 1 || settings.oklab_candidate_window > MAX_OKLAB_CANDIDATE_WINDOW) {
+      return `OKLab candidate window must be a whole number from 1 to ${MAX_OKLAB_CANDIDATE_WINDOW}.`;
+    }
+    if (settings.correction_scope === "matching" && (settings.correction_strength !== 0 || settings.blend !== 0)) {
+      return "Fast Color Rank requires zero matching correction strength or Render only correction.";
+    }
+    const capacity = { one: 1, two: 2, three: 3, unlimited: Infinity }[settings.source_reuse_limit];
+    if (Number.isInteger(counts.sources) && Number.isInteger(counts.cells)
+      && counts.cells > 0 && (counts.sources <= 0 || counts.cells > counts.sources * capacity)) {
+      return `Fast Color Rank cannot assign ${counts.cells} cells to ${counts.sources} sources with reuse limit '${settings.source_reuse_limit}'; increase reuse or reduce the cell limit.`;
     }
   }
   if (settings.image_mode === "grayscale" && settings.correction_method === "lab_mean_shift") {
@@ -1140,6 +1168,7 @@ function matchingDescription(solver) {
     greedy_swaps: "Fast approximate",
     sparse: "Sparse approximate",
     ranked_grayscale: "Ranked Structure (Grayscale)",
+    mean_oklab_pca: "Fast Color Rank (OKLab)",
   };
   const label = labels[solver.algorithm] || "Configured";
   return solver.algorithm === "sparse" && solver.fallback_used
@@ -1162,12 +1191,17 @@ function optimalityDescription(solver) {
   if (solver.optimality_scope === "retained_sparse_graph") return "approximate over retained graph";
   if (solver.optimality_scope === "global_exact_assignment") return "global Exact optimum";
   if (solver.algorithm === "ranked_grayscale") return "limited to the ranked candidate window";
+  if (solver.algorithm === "mean_oklab_pca") return "heuristic assignment limited to the OKLab candidate window";
   return "heuristic assignment";
 }
 
 function rankedMatchingDetails(solver) {
   const window = solver.ranked_candidate_window;
   return `ranked candidate window ${Number.isInteger(window) ? window : "unspecified"}`;
+}
+
+function oklabMatchingDetails(solver) {
+  return `OKLab candidate window ${Number.isInteger(solver.oklab_candidate_window) ? solver.oklab_candidate_window : "unspecified"}`;
 }
 
 function assignmentUsageText(usage) {
@@ -1193,7 +1227,7 @@ async function buildPreview() {
       comparison_job_id: state.comparisonJobId,
       target_id: state.finalTargetId,
       dpi: Number(byId("dpi").value),
-      ...effectiveComparisonSettings(paperSettings()),
+      ...(state.comparisonSettings || effectiveComparisonSettings(paperSettings())),
     });
     if (generation !== state.generation) {
       byId("previewProgress").hidden = true;
@@ -1305,7 +1339,7 @@ function renderPreviewDetails(preview) {
   const layout = preview.layout;
   const targetCrop = layout.target_crop;
   const solver = preview.solver_metadata;
-  const solverText = solver ? ` Matching ${matchingDescription(solver)}; ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}; ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}; ${solver.correction_method}; ${solver.correction_scope}; reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `; ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : solver.algorithm === "ranked_grayscale" ? `; ${rankedMatchingDetails(solver)}` : ""}; ${optimalityDescription(solver)}.` : "";
+  const solverText = solver ? ` Matching ${matchingDescription(solver)}; ${solver.image_mode === "grayscale" ? "Black and White" : "Full Color"}; ${solver.descriptor_mode}, descriptor v${solver.descriptor_version}, cost v${solver.cost_version}; ${solver.correction_method}; ${solver.correction_scope}; reuse ${solver.reuse_limit}${solver.algorithm === "sparse" ? `; ${sparseMatchingDetails(solver)}, fallback ${solver.fallback_used || solver.fallback_policy}` : solver.algorithm === "ranked_grayscale" ? `; ${rankedMatchingDetails(solver)}` : solver.algorithm === "mean_oklab_pca" ? `; ${oklabMatchingDetails(solver)}` : ""}; ${optimalityDescription(solver)}.` : "";
   details.textContent = `${dims.width.toLocaleString()} x ${dims.height.toLocaleString()} px at ${dims.dpi} DPI; ${dims.physical_width_inches.toFixed(2)} x ${(dims.physical_height_inches).toFixed(2)} in after rounding. Selected grid ${layout.columns} x ${layout.rows}; ${assignmentUsageText(preview)}. ${layout.tile_shape} nominal / actual cell aspect ${layout.actual_cell_aspect.toFixed(3)} (${(layout.relative_aspect_error * 100).toFixed(2)}% deviation); tile fit ${layout.tile_fit_mode === "pad" ? "rotate and pad" : "rotate and crop"}. Target retained ${(layout.target_retained_fraction * 100).toFixed(1)}% (crop ${targetCrop.bounds.x0},${targetCrop.bounds.y0} to ${targetCrop.bounds.x1},${targetCrop.bounds.y1}); tiles average ${(preview.crop_summary.mean_retained_fraction * 100).toFixed(1)}%, worst ${(preview.crop_summary.worst_retained_fraction * 100).toFixed(1)}%. Preview correction: ${preview.render_correction.correction_method}, ${(preview.blend_strength * 100).toFixed(0)}%. Original match correction: ${preview.settings.correction_method}, ${(preview.settings.correction_strength * 100).toFixed(0)}%, ${preview.settings.correction_scope}.${solverText}`;
   replaceElementChildren("previewWarnings");
   const warnings = byId("previewWarnings");
@@ -1381,7 +1415,9 @@ async function startComparison() {
       candidate_ids: selectedIds,
       ...effectiveComparisonSettings(paper),
     };
-    const validationError = validateComparisonSettings(settings);
+    const validationError = validateComparisonSettings(settings, {
+      sources: state.inventory.filter((item) => item.success && item.included && item.id).length,
+    });
     if (validationError) {
       showNotice(validationError, "error");
       return;
@@ -1407,6 +1443,8 @@ async function startComparison() {
       throw new Error("Candidates were not fitted against an identical frozen tile pool.");
     }
     state.comparison = job.result;
+    const { candidate_ids: _candidateIds, ...frozenSettings } = settings;
+    state.comparisonSettings = frozenSettings;
     renderComparison(job.result);
     showNotice(`Compared ${job.result.completed_candidates} explicit target candidate(s) against one shared pool of ${candidateSet.size} eligible photos.`, "success");
   } catch (error) {
@@ -1787,7 +1825,7 @@ function bindEvents() {
   };
   byId("tileShape").addEventListener("change", resetCropSettings);
   byId("tileFitMode").addEventListener("change", resetCropSettings);
-  ["paperWidth", "paperHeight", "fitMode", "tileFitMode", "dpi", "tileShape", "cellLimit", "blend", "matchingAlgorithm", "sourceReuseLimit", "sparseCandidateCount", "rankedCandidateWindow", "sparseFallback", "imageMode", "descriptorMode", "correctionMethod", "correctionScope"].forEach((id) => {
+  ["paperWidth", "paperHeight", "fitMode", "tileFitMode", "dpi", "tileShape", "cellLimit", "blend", "matchingAlgorithm", "sourceReuseLimit", "sparseCandidateCount", "rankedCandidateWindow", "oklabCandidateWindow", "sparseFallback", "imageMode", "descriptorMode", "correctionMethod", "correctionScope"].forEach((id) => {
     byId(id).addEventListener("input", () => {
       if (id === "blend") byId("blendValue").textContent = Number(byId("blend").value) === 0 ? "Off" : `${byId("blend").value}%`;
       if (id === "imageMode") updateMatchingPresetControls();

@@ -27,10 +27,11 @@ from urllib.parse import parse_qs, urlsplit
 from PIL import Image
 
 from .assignment import (AssignmentSettings, build_preview_data_from_items,
-                         MAX_RANKED_CANDIDATE_WINDOW,
+                         MAX_OKLAB_CANDIDATE_WINDOW, MAX_RANKED_CANDIDATE_WINDOW,
                          source_from_pool_item,
                          source_item_id)
 from .cli import (PROVISIONAL_RMSE_WARNING_THRESHOLD, _preview_warnings,
+                  _validate_oklab_capacity,
                   _rmse_warning_for, _small_preview)
 from .layout import (LayoutSettings, build_layout, resolve_output_size, source_reuse_capacity,
                       fixed_crop_bounds, effective_rotation_quarter_turns,
@@ -90,7 +91,8 @@ def _require_strength(payload: dict) -> float:
 
 
 def _solver_metadata(assignment, swap_limit: int | None = None,
-                     matching_preset: str | None = None) -> dict:
+                     matching_preset: str | None = None,
+                     source_count: int | None = None) -> dict:
     fallback_scope = (
         "retained_sparse_graph" if assignment.matching_algorithm == "sparse"
         else "global_exact_assignment" if assignment.matching_algorithm == "exact"
@@ -98,6 +100,7 @@ def _solver_metadata(assignment, swap_limit: int | None = None,
     )
     return {
         "algorithm": assignment.matching_algorithm,
+        "matching_algorithm": assignment.matching_algorithm,
         "algorithm_identity": (
             "sparse-retained-graph" if assignment.matching_algorithm == "sparse"
             else assignment.matching_algorithm
@@ -106,12 +109,18 @@ def _solver_metadata(assignment, swap_limit: int | None = None,
         "status": "complete",
         "optimality_scope": (
             assignment.optimality_scope
-            if assignment.matching_algorithm == "ranked_grayscale" else fallback_scope
+            if assignment.matching_algorithm in ("ranked_grayscale", "mean_oklab_pca") else fallback_scope
         ),
         **({
             "ranked_candidate_window": assignment.ranked_candidate_window,
             "ranked_candidate_count": assignment.ranked_candidate_count,
         } if assignment.matching_algorithm == "ranked_grayscale" else {}),
+        **({
+            "oklab_candidate_window": assignment.oklab_candidate_window,
+            "oklab_candidate_count": assignment.oklab_candidate_count,
+            "source_count": source_count,
+            "target_cell_count": len(assignment.cell_assignments),
+        } if assignment.matching_algorithm == "mean_oklab_pca" else {}),
         "matching_preset": matching_preset,
         "cost_version": assignment.cost_version,
         "descriptor_version": assignment.descriptor_version,
@@ -178,6 +187,18 @@ def _validate_ranked_comparison(matching_algorithm: str, image_mode: str,
             raise BackendError(
                 "ranked_grayscale source reuse capacity is infeasible for the mosaic cell count"
             )
+
+
+def _validate_oklab_comparison(matching_algorithm: str, image_mode: str,
+                               correction_strength: float, correction_scope: str) -> None:
+    if matching_algorithm != "mean_oklab_pca":
+        return
+    if image_mode != "full_color":
+        raise BackendError("mean_oklab_pca requires image_mode='full_color'")
+    if correction_strength != 0.0 and correction_scope == "matching":
+        raise BackendError("mean_oklab_pca requires correction_scope='render_only' for nonzero correction_strength")
+
+
 IDLE_CHECK_INTERVAL_SECONDS = 15
 STATIC_FILES = {"/": "index.html", "/app.css": "app.css", "/app.js": "app.js"}
 PHOTOS_ALBUM_CHOOSER = '''
@@ -981,7 +1002,7 @@ class LocalAppBackend:
                 raise BackendError("matching_preset must be 'fast_sparse' or null")
             matching_algorithm = _require_choice(
                 payload, "matching_algorithm",
-                ("exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale"), "exact",
+                ("exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale", "mean_oklab_pca"), "exact",
             )
             source_reuse_limit = _require_choice(payload, "source_reuse_limit", ("one", "two", "three", "unlimited"), "one")
             swap_iteration_limit = _require_integer(payload, "swap_iteration_limit", 100, 0)
@@ -989,6 +1010,9 @@ class LocalAppBackend:
             ranked_candidate_window = _require_integer(
                 payload, "ranked_candidate_window", 32, 1,
                 MAX_RANKED_CANDIDATE_WINDOW,
+            )
+            oklab_candidate_window = _require_integer(
+                payload, "oklab_candidate_window", 32, 1, MAX_OKLAB_CANDIDATE_WINDOW,
             )
             sparse_fallback = _require_choice(payload, "sparse_fallback", ("greedy_swaps", "none"), "greedy_swaps")
             descriptor_mode = _require_choice(payload, "descriptor_mode", ("4x4", "multiscale"), "4x4")
@@ -1027,6 +1051,7 @@ class LocalAppBackend:
                 matching_algorithm, image_mode, descriptor_mode, blend,
                 source_reuse_limit, ranked_candidate_window,
             )
+            _validate_oklab_comparison(matching_algorithm, image_mode, blend, correction_scope)
             if image_mode == "grayscale" and correction_method == "lab_mean_shift":
                 raise BackendError("lab_mean_shift correction is unsupported with grayscale image_mode")
             layout_settings = LayoutSettings(fit_mode=fit_mode, tile_shape=tile_shape,
@@ -1045,6 +1070,7 @@ class LocalAppBackend:
                 correction_scope=correction_scope,
             )
             assignment_kwargs["ranked_candidate_window"] = ranked_candidate_window
+            assignment_kwargs["oklab_candidate_window"] = oklab_candidate_window
             assignment_settings = AssignmentSettings(**assignment_kwargs)
         except (TypeError, ValueError) as exc:
             raise BackendError(str(exc))
@@ -1105,6 +1131,7 @@ class LocalAppBackend:
                             "swap_iteration_limit": swap_iteration_limit,
                             "sparse_candidate_count": sparse_candidate_count,
                             "ranked_candidate_window": ranked_candidate_window,
+                            "oklab_candidate_window": oklab_candidate_window,
                             "sparse_fallback": sparse_fallback,
                             "descriptor_mode": descriptor_mode,
                             "image_mode": image_mode,
@@ -1171,6 +1198,7 @@ class LocalAppBackend:
                     source_count=len(sources),
                     cell_count=len(layout.cells),
                 )
+                _validate_oklab_capacity(assignment_settings, len(sources), len(layout.cells))
                 def target_progress(update):
                     job["target_completed"] = update.get("completed", 0)
                     job["target_total"] = update.get("total", 0)
@@ -1204,6 +1232,7 @@ class LocalAppBackend:
                     "solver_metadata": _solver_metadata(
                         assignment, job["settings"]["swap_iteration_limit"],
                         job["settings"].get("matching_preset"),
+                        len(sources),
                     ),
                 })
                 results[-1]["frozen_handoff"] = self._frozen_handoff(
@@ -1518,7 +1547,7 @@ class LocalAppBackend:
                      "blend", "correction_strength", "cell_limit", "matching_algorithm",
                      "matching_preset",
                      "source_reuse_limit", "swap_iteration_limit", "sparse_candidate_count",
-                     "ranked_candidate_window", "sparse_fallback", "descriptor_mode", "image_mode",
+                     "ranked_candidate_window", "oklab_candidate_window", "sparse_fallback", "descriptor_mode", "image_mode",
                      "correction_method", "correction_scope")
         for key in flat_keys:
             if key not in payload:
@@ -1531,10 +1560,10 @@ class LocalAppBackend:
                 if supplied != float(frozen["correction_strength"]):
                     raise BackendError("Preview settings differ from the comparison job")
                 continue
-            if key == "ranked_candidate_window":
+            if key in ("ranked_candidate_window", "oklab_candidate_window"):
                 supplied = _require_integer(
                     payload, key, frozen.get(key, 32), 1,
-                    MAX_RANKED_CANDIDATE_WINDOW,
+                    MAX_RANKED_CANDIDATE_WINDOW if key == "ranked_candidate_window" else MAX_OKLAB_CANDIDATE_WINDOW,
                 )
                 if supplied != frozen.get(key, 32):
                     raise BackendError("Preview settings differ from the comparison job")
@@ -1595,6 +1624,7 @@ class LocalAppBackend:
         solver_metadata = _solver_metadata(
             preview.assignment, frozen["swap_iteration_limit"],
             frozen.get("matching_preset"),
+            len(preview.source_ids),
         )
         frozen_handoff = self._frozen_handoff(preview, frozen, solver_metadata)
         if retouch is not None:
