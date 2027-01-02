@@ -128,6 +128,22 @@ def _linearize_srgb(rgb: np.ndarray) -> np.ndarray:
     return np.where(channels <= 0.04045, channels / 12.92, ((channels + 0.055) / 1.055) ** 2.4)
 
 
+def linear_srgb_to_oklab(linear: np.ndarray) -> np.ndarray:
+    """Convert finite linear-sRGB vectors to standard OKLab."""
+    rgb = np.asarray(linear, dtype=np.float64)
+    if rgb.ndim == 0 or rgb.shape[-1] != 3 or not np.isfinite(rgb).all():
+        raise ValueError("linear sRGB must contain finite RGB vectors")
+    l = 0.4122214708 * rgb[..., 0] + 0.5363325363 * rgb[..., 1] + 0.0514459929 * rgb[..., 2]
+    m = 0.2119034982 * rgb[..., 0] + 0.6806995451 * rgb[..., 1] + 0.1073969566 * rgb[..., 2]
+    s = 0.0883024619 * rgb[..., 0] + 0.2817188376 * rgb[..., 1] + 0.6299787005 * rgb[..., 2]
+    l, m, s = np.cbrt(l), np.cbrt(m), np.cbrt(s)
+    return np.stack((
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    ), axis=-1)
+
+
 def _encode_srgb(linear: np.ndarray) -> np.ndarray:
     linear = np.clip(linear, 0.0, 1.0)
     encoded = np.where(linear <= 0.0031308, linear * 12.92, 1.055 * (linear ** (1.0 / 2.4)) - 0.055)

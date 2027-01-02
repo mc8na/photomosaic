@@ -32,6 +32,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import maximum_bipartite_matching, min_weight_full_bipartite_matching
 
+from .images import linear_srgb_to_oklab
 from .layout import (
     Crop,
     CropBounds,
@@ -61,6 +62,7 @@ CORRECTION_VERSION = 1
 DESCRIPTOR_SCALE_WEIGHTS = (0.50, 0.30, 0.20)
 MAX_SPARSE_K = 256
 MAX_RANKED_CANDIDATE_WINDOW = 256
+MAX_OKLAB_CANDIDATE_WINDOW = 256
 MAX_SPARSE_EDGE_COUNT = 100_000
 MAX_SPARSE_SOLVER_SECONDS = 30.0
 DEFAULT_COST_MATRIX_LIMIT_BYTES = 512 * 1024 * 1024
@@ -93,12 +95,19 @@ class AssignmentSettings:
     correction_method: Literal["linear_blend", "lab_mean_shift"] = "linear_blend"
     correction_scope: Literal["matching", "render_only"] = "matching"
     ranked_candidate_window: int = 32
+    oklab_candidate_window: int = 32
 
     def __post_init__(self) -> None:
         _validate_solver_settings(self.matching_algorithm, self.source_reuse_limit,
                                   self.swap_iteration_limit)
         _validate_sparse_settings(self.sparse_candidate_count, self.sparse_fallback)
         _validate_ranked_settings(self.ranked_candidate_window)
+        if (isinstance(self.oklab_candidate_window, bool)
+                or not isinstance(self.oklab_candidate_window, Integral)
+                or not 1 <= self.oklab_candidate_window <= MAX_OKLAB_CANDIDATE_WINDOW):
+            raise LayoutError(
+                f"oklab_candidate_window must be an integer from 1 to {MAX_OKLAB_CANDIDATE_WINDOW}"
+            )
         if self.descriptor_mode not in ("4x4", "multiscale"):
             raise LayoutError("descriptor_mode must be '4x4' or 'multiscale'")
         if self.image_mode not in ("full_color", "grayscale"):
@@ -116,6 +125,11 @@ class AssignmentSettings:
                 raise LayoutError("ranked_grayscale does not support nonzero blend_strength")
             if self.correction_method != "linear_blend":
                 raise LayoutError("ranked_grayscale does not support correction_method='lab_mean_shift'")
+        if self.matching_algorithm == "mean_oklab_pca":
+            if self.image_mode != "full_color":
+                raise LayoutError("mean_oklab_pca requires image_mode='full_color'")
+            if self.correction_scope == "matching" and self.blend_strength != 0:
+                raise LayoutError("mean_oklab_pca requires render_only scope for nonzero blend_strength")
         value = self.blend_strength
         if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
             raise LayoutError("Blend strength must be a finite number from 0 to 1")
@@ -155,6 +169,7 @@ class CostCalculation:
     ranked_target_order: tuple[int, ...] = ()
     ranked_preselection: tuple[int, ...] = ()
     ranked_source_reuse_limit: str | None = None
+    oklab_candidate_window: int | None = None
 
 
 class _RankedRowsView:
@@ -222,6 +237,8 @@ class AssignmentResult:
     optimality_scope: str = "global_exact_assignment"
     ranked_candidate_count: int = 0
     distinct_source_count: int = 0
+    oklab_candidate_window: int | None = None
+    oklab_candidate_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -322,10 +339,13 @@ def _source_working_bytes(width: int, height: int, layout: LayoutResult,
 def _base_cost_working_bytes(cell_count: int, source_count: int,
                              settings: AssignmentSettings) -> int:
     descriptor_bins = 21 if settings.descriptor_mode == "multiscale" else 16
-    descriptor_transients = int(settings.descriptor_chunk_pixels) * 3 * 8 * descriptor_bins
+    descriptor_transients = int(settings.descriptor_chunk_pixels) * 3 * 8 * (
+        4 if settings.matching_algorithm == "mean_oklab_pca" else descriptor_bins)
     target_arrays = cell_count * (descriptor_bins * 3 * 8 + 3 * 8) * 2
-    if settings.matching_algorithm == "ranked_grayscale":
-        retained = min(source_count, settings.ranked_candidate_window,
+    if settings.matching_algorithm in ("ranked_grayscale", "mean_oklab_pca"):
+        retained = min(source_count, (settings.ranked_candidate_window
+                                     if settings.matching_algorithm == "ranked_grayscale"
+                                     else settings.oklab_candidate_window),
                        MAX_RANKED_CANDIDATE_WINDOW)
         cost_assignment = cell_count * retained * (8 + 1 + 8 + 8 + 32)
         # Grid partitioning yields at most four cell sizes; allow for PCA temporaries.
@@ -346,9 +366,9 @@ def _validate_inputs(layout: LayoutResult, target: np.ndarray,
     if not layout.cells:
         raise LayoutError("Cannot assign a layout with zero cells")
     if source_reuse_is_infeasible(len(sources), len(layout.cells), settings.source_reuse_limit):
-        if settings.matching_algorithm == "ranked_grayscale":
+        if settings.matching_algorithm in ("ranked_grayscale", "mean_oklab_pca"):
             raise LayoutError(
-                "ranked_grayscale capacity infeasible: "
+                f"{settings.matching_algorithm} capacity infeasible: "
                 f"N={len(sources)} sources, M={len(layout.cells)} cells, "
                 f"source_reuse_limit='{settings.source_reuse_limit}'"
             )
@@ -371,7 +391,7 @@ def _validate_inputs(layout: LayoutResult, target: np.ndarray,
     source_count = len(sources)
     source_working_bytes = max(
         (_ranked_source_working_bytes(source.rgb.shape[:2], layout, {}, include_rgb=False)
-         if settings.matching_algorithm == "ranked_grayscale"
+         if settings.matching_algorithm in ("ranked_grayscale", "mean_oklab_pca")
          else _source_working_bytes(source.rgb.shape[1], source.rgb.shape[0], layout,
                                     include_rgb=False))
         for source in sources
@@ -857,6 +877,11 @@ def calculate_costs(layout: LayoutResult, target: np.ndarray,
     bounds = target_cell_bounds(layout, target_pixels)
     if any(cell.width < 1 or cell.height < 1 for cell in bounds):
         raise LayoutError("Target crop is too small for the layout: a target cell has zero pixels")
+    if settings.matching_algorithm == "mean_oklab_pca":
+        return _oklab_cost_calculation(
+            layout, target_pixels, ids, lambda index: sorted_sources[index].rgb, settings,
+            source_shapes=tuple(source.rgb.shape[:2] for source in sorted_sources),
+            cancel_event=cancel_event, progress_callback=progress_callback)
     if settings.matching_algorithm == "ranked_grayscale":
         if settings.image_mode != "grayscale":
             raise LayoutError("ranked matching requires image_mode='grayscale'")
@@ -1067,8 +1092,8 @@ def _stable_assignment(costs: np.ndarray, source_ids: tuple[str, ...],
 
 def _validate_solver_settings(matching_algorithm: str, source_reuse_limit: str,
                               swap_iteration_limit: int = 100) -> None:
-    if matching_algorithm not in ("exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale"):
-        raise LayoutError("matching_algorithm must be 'exact', 'greedy', 'greedy_swaps', 'sparse', or 'ranked_grayscale'")
+    if matching_algorithm not in ("exact", "greedy", "greedy_swaps", "sparse", "ranked_grayscale", "mean_oklab_pca"):
+        raise LayoutError("matching_algorithm must be 'exact', 'greedy', 'greedy_swaps', 'sparse', 'ranked_grayscale', or 'mean_oklab_pca'")
     if source_reuse_limit not in ("one", "two", "three", "unlimited"):
         raise LayoutError("source_reuse_limit must be 'one', 'two', 'three', or 'unlimited'")
     if (isinstance(swap_iteration_limit, bool)
@@ -1305,6 +1330,191 @@ def _ranked_pca(vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if component[pivot] < 0.0:
             component *= -1.0
     return centered @ components.T, components
+
+
+def _oklab_rank_graph(target_vectors: np.ndarray, source_vectors: np.ndarray,
+                      source_ids: tuple[str, ...], coordinates: Sequence[tuple[int, int]],
+                      window: int, reuse_limit: str, *, cancel_event: object | None = None,
+                      profile: dict | None = None):
+    """Create and greedily resolve a bounded graph from mean-only inputs."""
+    started = time.perf_counter()
+    targets = np.asarray(target_vectors, dtype=np.float64)
+    sources = np.asarray(source_vectors, dtype=np.float64)
+    if (targets.ndim != 2 or sources.ndim != 2 or targets.shape[1:] != (3,)
+            or sources.shape[1:] != (3,) or not len(targets) or not len(sources)
+            or not np.isfinite(targets).all() or not np.isfinite(sources).all()):
+        raise LayoutError("Mean OKLab PCA requires non-empty finite descriptor populations")
+    combined = np.concatenate((targets, sources))
+    centered = combined - combined.mean(axis=0)
+    covariance = centered.T @ centered / len(combined)
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    if not np.any(np.ptp(combined, axis=0)):
+        raise LayoutError("Mean OKLab PCA population has zero variance")
+    # A repeated leading eigenvalue has no unique direction. Project the first
+    # usable coordinate axis into its eigenspace instead of trusting its basis.
+    tolerance = abs(float(eigenvalues[-1])) * 1e-12
+    leading = eigenvectors[:, eigenvalues >= eigenvalues[-1] - tolerance]
+    projector = leading @ leading.T
+    axis = next((projector[:, i] for i in range(3)
+                 if np.linalg.norm(projector[:, i]) > 1e-12), np.array([1., 0., 0.]))
+    axis = axis / np.linalg.norm(axis)
+    maximum = np.max(np.abs(axis))
+    pivot = next(i for i in range(3) if maximum - abs(axis[i]) <= 1e-12)
+    if axis[pivot] < 0:
+        axis = -axis
+    projections = centered @ axis
+    if profile is not None:
+        profile["oklab_pca_seconds"] = time.perf_counter() - started
+    started = time.perf_counter()
+    # Rounding suppresses insignificant numerical noise in nearly equal keys.
+    target_order = sorted(range(len(targets)), key=lambda i: (
+        round(float(projections[i]), 12), coordinates[i][0], coordinates[i][1], i))
+    source_order = sorted(range(len(sources)), key=lambda i: (
+        round(float(projections[len(targets) + i]), 12), source_ids[i]))
+    if profile is not None:
+        profile["oklab_sort_seconds"] = time.perf_counter() - started
+    started = time.perf_counter()
+    width = min(window, len(sources))
+    candidates = [None] * len(targets)
+    aligned = [0] * len(targets)
+    cost_rows = [None] * len(targets)
+    for rank, row in enumerate(target_order):
+        mapped = round((len(sources) - 1) * rank / (len(targets) - 1)) if len(targets) > 1 else 0
+        start = max(0, min(len(sources) - width, mapped - width // 2))
+        choices = tuple(source_order[start:start + width])
+        candidates[row] = choices
+        aligned[row] = source_order[mapped]
+        diff = sources[list(choices)] - targets[row]
+        cost_rows[row] = np.einsum("ij,ij->i", diff, diff)
+    if profile is not None:
+        profile["oklab_alignment_seconds"] = time.perf_counter() - started
+    started = time.perf_counter()
+    capacities = list(_source_capacities(reuse_limit, len(sources), len(targets)))
+    # Reserve available aligned slots first, so local color choices cannot steal
+    # the only rank-aligned slot of a later cell in the common M >= N case.
+    reservations = [0] * len(sources)
+    reserved_rows = set()
+    for row in target_order:
+        index = aligned[row]
+        if reservations[index] < capacities[index]:
+            reservations[index] += 1
+            reserved_rows.add(row)
+    selected = [-1] * len(targets)
+    for row in (*[r for r in target_order if r in reserved_rows],
+                *[r for r in target_order if r not in reserved_rows]):
+        if cancel_event is not None and cancel_event.is_set():
+            raise LayoutError("Assignment solving cancelled")
+        if row in reserved_rows:
+            reservations[aligned[row]] -= 1
+        choices = candidates[row]
+        available = (rank for rank, index in enumerate(choices)
+                     if capacities[index] > reservations[index])
+        rank = min(available, key=lambda i: (float(cost_rows[row][i]),
+                                             source_ids[choices[i]]), default=None)
+        if rank is None:
+            raise LayoutError("Mean OKLab PCA greedy assignment could not fill every cell within the candidate window")
+        index = choices[rank]
+        selected[row] = index
+        capacities[index] -= 1
+    for first, second in zip(target_order, target_order[1:]):
+        if cancel_event is not None and cancel_event.is_set():
+            raise LayoutError("Assignment solving cancelled")
+        first_source, second_source = selected[first], selected[second]
+        if first_source == second_source:
+            continue
+        if second_source not in candidates[first] or first_source not in candidates[second]:
+            continue
+        first_costs = cost_rows[first]
+        second_costs = cost_rows[second]
+        old_cost = (first_costs[candidates[first].index(first_source)]
+                    + second_costs[candidates[second].index(second_source)])
+        new_cost = (first_costs[candidates[first].index(second_source)]
+                    + second_costs[candidates[second].index(first_source)])
+        if new_cost < old_cost:
+            selected[first], selected[second] = second_source, first_source
+    if profile is not None:
+        profile["oklab_assignment_seconds"] = time.perf_counter() - started
+    return tuple(candidates), tuple(cost_rows), tuple(target_order), tuple(selected)
+
+
+def _oklab_cost_calculation(layout: LayoutResult, target_pixels: np.ndarray,
+                            source_ids: tuple[str, ...], source_loader: object,
+                            settings: AssignmentSettings, *,
+                            source_shapes: tuple[tuple[int, int], ...],
+                            source_metadata: tuple[dict, ...] = (),
+                            source_release: object | None = None,
+                            cancel_event: object | None = None,
+                            progress_callback: object | None = None,
+                            cost_profile: dict | None = None) -> CostCalculation:
+    bounds = target_cell_bounds(layout, target_pixels)
+    target_means = np.stack([_mean_linear(target_pixels[b.y0:b.y1, b.x0:b.x1],
+                                          settings.descriptor_chunk_pixels,
+                                          cancel_check=cancel_event.is_set if cancel_event is not None else None)
+                             for b in bounds])
+    target_lab = np.stack([_mean_lab(target_pixels[b.y0:b.y1, b.x0:b.x1],
+                                    settings.descriptor_chunk_pixels,
+                                    cancel_check=cancel_event.is_set if cancel_event is not None else None)
+                           for b in bounds])
+    targets = linear_srgb_to_oklab(target_means)
+    sources = np.empty((len(source_ids), 3), dtype=np.float64)
+    options_list = []
+    crop_choices = []
+    for index, source_id in enumerate(source_ids):
+        if cancel_event is not None and cancel_event.is_set():
+            raise LayoutError("Cost construction cancelled")
+        metadata = source_metadata[index] if index < len(source_metadata) else {}
+        _, options = _sparse_source_geometry(source_shapes[index], layout, metadata)
+        options_list.append(options)
+        # The canonical center (or the sole fixed/pad crop) represents a source.
+        crop_index = next((i for i, crop in enumerate(options) if crop.position == "center"), 0)
+        crop_choices.append(crop_index)
+        try:
+            source = _validate_rgb(source_loader(index), f"Source {source_id}")
+            if source.shape[:2] != source_shapes[index]:
+                raise LayoutError("Source dimensions changed during mean OKLab calculation")
+            if layout.tile_fit_mode == "pad":
+                prepared = pad_tile_rgb(source, layout.grid.nominal_aspect)
+            else:
+                turns = effective_rotation_quarter_turns(
+                    source.shape[1], source.shape[0], layout.grid.nominal_aspect,
+                    metadata.get("effective_rotation_quarter_turns")
+                    if metadata.get("rotation_mode", "automatic") == "explicit" else None)
+                prepared = rotate_source_for_effective_shape(source, turns)
+            crop = options[crop_index].bounds
+            mean = _mean_linear(prepared[crop.y0:crop.y1, crop.x0:crop.x1],
+                                settings.descriptor_chunk_pixels,
+                                cancel_check=cancel_event.is_set if cancel_event is not None else None)
+            sources[index] = linear_srgb_to_oklab(mean)
+            del source, prepared
+        finally:
+            if callable(source_release):
+                source_release(index)
+        if progress_callback is not None:
+            progress_callback({"completed": index + 1, "total": len(source_ids),
+                               "stage": "oklab_descriptors"})
+    candidates, costs, order, selected = _oklab_rank_graph(
+        targets, sources, source_ids, [(cell.row, cell.column) for cell in layout.cells],
+        settings.oklab_candidate_window, settings.source_reuse_limit,
+        cancel_event=cancel_event, profile=cost_profile)
+    crops = tuple(np.asarray([crop_choices[index] for index in row], dtype=np.uint8)
+                  for row in candidates)
+    for array in (*costs, *crops, targets, target_means, target_lab):
+        array.setflags(write=False)
+    return CostCalculation(
+        source_ids=source_ids, cell_bounds=bounds, target_descriptors=targets,
+        target_cell_mean_linear=target_means, target_cell_mean_lab=target_lab,
+        costs=costs, crop_indices=crops, crop_options=tuple(options_list),
+        blend_strength=float(settings.blend_strength), descriptor_mode=settings.descriptor_mode,
+        image_mode="full_color", correction_method=settings.correction_method,
+        correction_scope=settings.correction_scope, ranked_candidates=candidates,
+        ranked_target_order=order, ranked_preselection=selected,
+        ranked_source_reuse_limit=settings.source_reuse_limit,
+        oklab_candidate_window=settings.oklab_candidate_window,
+        source_crop_metadata=tuple(
+            dict(metadata, source_id=source_ids[index])
+            for index, metadata in enumerate(source_metadata)
+            if metadata.get("crop_mode") in ("fixed", "pad")
+            or metadata.get("rotation_mode") == "explicit"))
 
 
 def _ranked_cost_calculation(
@@ -2026,9 +2236,9 @@ def _sparse_greedy_swaps_assignment(
     return tuple(selected), swaps
 
 
-def _score(total_cost: float, cell_count: int) -> tuple[float, float]:
+def _score(total_cost: float, cell_count: int, *, scale: float = 30.0) -> tuple[float, float]:
     rmse = math.sqrt(total_cost / cell_count)
-    return rmse, 100.0 * max(0.0, 1.0 - rmse / 30.0)
+    return rmse, 100.0 * max(0.0, 1.0 - rmse / scale)
 
 
 def solve_assignment(layout: LayoutResult, target_id: str,
@@ -2056,7 +2266,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         raise LayoutError("Cost calculation uses an unsupported descriptor mode")
     if calculation.image_mode not in ("full_color", "grayscale"):
         raise LayoutError("Cost calculation uses an unsupported image mode")
-    ranked_mode = matching_algorithm == "ranked_grayscale"
+    ranked_mode = matching_algorithm in ("ranked_grayscale", "mean_oklab_pca")
     if ranked_mode:
         if (not isinstance(calculation.costs, tuple) or not calculation.costs
                 or any(not isinstance(row, np.ndarray) or row.dtype != np.float64
@@ -2084,10 +2294,15 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         raise LayoutError("Cost calculation must have unique, non-empty source IDs")
     sparse_candidates = calculation.sparse_candidates
     ranked_candidates = calculation.ranked_candidates
-    if matching_algorithm == "ranked_grayscale":
-        if (calculation.image_mode != "grayscale"
-                or calculation.descriptor_mode != "4x4"
-                or calculation.blend_strength != 0.0
+    if ranked_mode:
+        expected_mode = "grayscale" if matching_algorithm == "ranked_grayscale" else "full_color"
+        window = (calculation.ranked_candidate_window if matching_algorithm == "ranked_grayscale"
+                  else calculation.oklab_candidate_window)
+        if (calculation.image_mode != expected_mode
+                or (matching_algorithm == "ranked_grayscale" and calculation.descriptor_mode != "4x4")
+                or (matching_algorithm == "ranked_grayscale" and calculation.blend_strength != 0.0)
+                or (matching_algorithm == "mean_oklab_pca"
+                    and calculation.correction_scope == "matching" and calculation.blend_strength != 0.0)
                 or ranked_candidates is None
                 or len(ranked_candidates) != costs.shape[0]
                 or any(len(row) != costs.shape[1] for row in ranked_candidates)
@@ -2095,9 +2310,11 @@ def solve_assignment(layout: LayoutResult, target_id: str,
                        or not 0 <= index < len(calculation.source_ids)
                        for row in ranked_candidates for index in row)
                 or any(len(set(row)) != len(row) for row in ranked_candidates)
-                or calculation.ranked_candidate_window is None
-                or not 1 <= calculation.ranked_candidate_window <= MAX_RANKED_CANDIDATE_WINDOW):
-            raise LayoutError("Ranked grayscale calculation has invalid candidate metadata")
+                or isinstance(window, bool) or not isinstance(window, Integral)
+                or not 1 <= window <= MAX_RANKED_CANDIDATE_WINDOW
+                or any(len(row) != min(window, len(calculation.source_ids))
+                       for row in ranked_candidates)):
+            raise LayoutError("Ranked calculation has invalid candidate metadata")
         if (len(calculation.ranked_target_order) != costs.shape[0]
                 or set(calculation.ranked_target_order) != set(range(costs.shape[0]))):
             raise LayoutError("Ranked grayscale calculation has invalid target rank metadata")
@@ -2152,27 +2369,27 @@ def solve_assignment(layout: LayoutResult, target_id: str,
                             or int(np.isfinite(costs).sum()) != len(candidate_pairs)
                             or int(np.isnan(costs).sum()) != costs.size - len(candidate_pairs)):
                         raise LayoutError("Sparse costs must be finite on present edges and NaN on absent edges")
-    elif (matching_algorithm != "ranked_grayscale"
+    elif (not ranked_mode
           and (not np.isfinite(costs).all() or np.any(costs < 0.0))):
         raise LayoutError("Cost calculation must contain finite, non-negative float64 costs")
     if (costs.shape[0] != len(layout.cells)
             or len(calculation.cell_bounds) != costs.shape[0]
             or len(calculation.target_cell_mean_linear) != costs.shape[0]
             or len(calculation.crop_options) != (
-                len(calculation.source_ids) if matching_algorithm == "ranked_grayscale"
+                len(calculation.source_ids) if ranked_mode
                 else costs.shape[1]
             )
             or any(len(options) not in (1, 3) for options in calculation.crop_options)
             or (not ranked_mode and not isinstance(crop_indices, np.ndarray))
             or (not ranked_mode and crop_indices.shape != costs.shape)
             or (not ranked_mode and crop_indices.dtype != np.uint8)
-            or (matching_algorithm not in ("sparse", "ranked_grayscale")
+            or (matching_algorithm != "sparse" and not ranked_mode
                 and np.any(calculation.crop_indices > 2))
-            or (matching_algorithm not in ("sparse", "ranked_grayscale") and any(
+            or (matching_algorithm != "sparse" and not ranked_mode and any(
                 calculation.crop_indices[row, column] >= len(calculation.crop_options[column])
                 for row in range(costs.shape[0]) for column in range(costs.shape[1])
             ))
-            or (matching_algorithm == "ranked_grayscale" and any(
+            or (ranked_mode and any(
                 crop_indices[row, rank] >= len(calculation.crop_options[source_index])
                 for row, choices in enumerate(ranked_candidates)
                 for rank, source_index in enumerate(choices)
@@ -2183,7 +2400,15 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             ))):
         raise LayoutError("Cost calculation does not match the layout and source contracts")
     target_means = np.asarray(calculation.target_cell_mean_linear)
-    if calculation.descriptor_mode == "multiscale":
+    if matching_algorithm == "mean_oklab_pca":
+        target_descriptors = calculation.target_descriptors
+        valid_descriptors = (
+            isinstance(target_descriptors, np.ndarray)
+            and target_descriptors.dtype == np.float64
+            and target_descriptors.shape == (costs.shape[0], 3)
+            and np.isfinite(target_descriptors).all())
+        descriptor_arrays = (target_descriptors,) if valid_descriptors else ()
+    elif calculation.descriptor_mode == "multiscale":
         target_descriptors = calculation.target_descriptors
         valid_descriptors = (
             isinstance(target_descriptors, tuple) and len(target_descriptors) == 3
@@ -2215,7 +2440,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     solver_source_ids = calculation.source_ids
     node_original_indices: tuple[int, ...] = tuple(range(len(calculation.source_ids)))
     if (source_reuse_limit != "one"
-            and matching_algorithm != "ranked_grayscale"
+            and not ranked_mode
             and not (matching_algorithm == "sparse" and source_reuse_limit == "unlimited")):
         solver_costs, solver_crop_indices, solver_source_ids, node_original_indices = \
             _expand_capacity_nodes(costs, crop_indices,
@@ -2248,7 +2473,10 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     elif matching_algorithm == "greedy":
         selected_columns = _greedy_assignment(solver_costs, solver_source_ids, cancel_event)
         swap_count = 0
-    elif matching_algorithm == "ranked_grayscale":
+    elif ranked_mode:
+        if (matching_algorithm == "mean_oklab_pca"
+                and source_reuse_limit != calculation.ranked_source_reuse_limit):
+            raise LayoutError("Mean OKLab PCA calculation must be solved with the same reuse limit")
         selected_columns = (
             calculation.ranked_preselection
             if source_reuse_limit == calculation.ranked_source_reuse_limit
@@ -2295,7 +2523,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     if (selected_columns is None or len(selected_columns) != costs.shape[0]
             or any(isinstance(column, bool) or not isinstance(column, Integral)
                    or not 0 <= column < (
-                       len(calculation.source_ids) if matching_algorithm == "ranked_grayscale"
+                       len(calculation.source_ids) if ranked_mode
                        else solver_costs.shape[1]
                    )
                    for column in selected_columns)):
@@ -2303,7 +2531,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     selected_counts: dict[int, int] = {}
     for row, column in enumerate(selected_columns):
         cost_column = (ranked_candidates[row].index(column)
-                       if matching_algorithm == "ranked_grayscale" else column)
+                       if ranked_mode else column)
         if not np.isfinite(solver_costs[row, cost_column]):
             raise LayoutError("Solver selected an edge without a finite detailed cost")
         if matching_algorithm == "sparse" and column not in solver_sparse_candidates[row]:
@@ -2322,7 +2550,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     for cell_index, solver_source_index in enumerate(selected_columns):
         source_index = node_original_indices[solver_source_index]
         ranked_rank = (ranked_candidates[cell_index].index(source_index)
-                       if matching_algorithm == "ranked_grayscale" else None)
+                       if ranked_mode else None)
         cost_column = ranked_rank if ranked_rank is not None else source_index
         crop = calculation.crop_options[source_index][int(crop_indices[cell_index, cost_column])]
         cell = layout.cells[cell_index]
@@ -2345,8 +2573,10 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             ranked_candidate_rank=ranked_rank,
         ))
     total_cost = math.fsum(selected_costs)
-    rmse, score = _score(total_cost, len(cell_assignments))
-    if matching_algorithm == "ranked_grayscale":
+    score_scale = 1.0 if matching_algorithm == "mean_oklab_pca" else 30.0
+    score_version = 2 if matching_algorithm == "mean_oklab_pca" else SCORE_VERSION
+    rmse, score = _score(total_cost, len(cell_assignments), scale=score_scale)
+    if ranked_mode:
         repeated_source_counts = tuple(
             (calculation.source_ids[source_index], count)
             for source_index, count in sorted(
@@ -2373,9 +2603,9 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         ) if np.isfinite(solver_costs[row, column])))
         for row in range(costs.shape[0])
     )
-    relaxed_rmse, relaxed_score = _score(relaxed_total, len(cell_assignments))
+    relaxed_rmse, relaxed_score = _score(relaxed_total, len(cell_assignments), scale=score_scale)
     cost_fingerprint = hashlib.sha256()
-    if matching_algorithm == "ranked_grayscale":
+    if ranked_mode:
         for row, choices in enumerate(ranked_candidates):
             for rank, source_index in enumerate(choices):
                 cost_fingerprint.update(calculation.source_ids[source_index].encode("utf-8"))
@@ -2394,7 +2624,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
         "target": target_id,
         "cost_version": COST_VERSION,
         "descriptor_version": DESCRIPTOR_VERSION,
-        "score_version": SCORE_VERSION,
+        "score_version": score_version,
         "matching_algorithm": matching_algorithm,
         "algorithm_version": algorithm_version,
         "source_reuse_limit": source_reuse_limit,
@@ -2419,6 +2649,12 @@ def solve_assignment(layout: LayoutResult, target_id: str,
             "ranked_candidate_window": calculation.ranked_candidate_window,
             "ranked_candidates": ranked_candidates,
             "optimality_scope": "heuristic_ranked_assignment",
+        })
+    if matching_algorithm == "mean_oklab_pca":
+        identity.update({
+            "oklab_candidate_window": calculation.oklab_candidate_window,
+            "ranked_candidates": ranked_candidates,
+            "optimality_scope": "heuristic_mean_oklab_rank_assignment",
         })
     if calculation.correction_scope == "matching":
         identity["correction_scope"] = calculation.correction_scope
@@ -2451,7 +2687,7 @@ def solve_assignment(layout: LayoutResult, target_id: str,
     ).hexdigest()
     return AssignmentResult(assignment_id, target_id, tuple(cell_assignments), total_cost,
                             rmse, score, relaxed_total, relaxed_rmse, relaxed_score,
-                            SCORE_VERSION, COST_VERSION, matching_algorithm, algorithm_version,
+                            score_version, COST_VERSION, matching_algorithm, algorithm_version,
                             source_reuse_limit, swap_count, calculation.descriptor_mode,
                             calculation.sparse_attempted_k if matching_algorithm == "sparse" else (),
                             calculation.sparse_final_k if matching_algorithm == "sparse" else None,
@@ -2474,12 +2710,18 @@ def solve_assignment(layout: LayoutResult, target_id: str,
                             if matching_algorithm == "ranked_grayscale" else None,
                             ("heuristic_ranked_assignment"
                              if matching_algorithm == "ranked_grayscale"
+                             else "heuristic_mean_oklab_rank_assignment"
+                             if matching_algorithm == "mean_oklab_pca"
                              else "retained_sparse_graph" if matching_algorithm == "sparse"
                              else "global_exact_assignment" if matching_algorithm == "exact"
                              else "heuristic_assignment"),
                             sum(map(len, ranked_candidates))
                             if matching_algorithm == "ranked_grayscale" else 0,
-                            len(selected_counts))
+                            len(selected_counts),
+                            calculation.oklab_candidate_window
+                            if matching_algorithm == "mean_oklab_pca" else None,
+                            sum(map(len, ranked_candidates))
+                            if matching_algorithm == "mean_oklab_pca" else 0)
 
 
 def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
@@ -2513,9 +2755,9 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
     if not layout.cells:
         raise LayoutError("Cannot assign a layout with zero cells")
     if source_reuse_is_infeasible(len(items), len(layout.cells), settings.source_reuse_limit):
-        if settings.matching_algorithm == "ranked_grayscale":
+        if settings.matching_algorithm in ("ranked_grayscale", "mean_oklab_pca"):
             raise LayoutError(
-                "ranked_grayscale capacity infeasible: "
+                f"{settings.matching_algorithm} capacity infeasible: "
                 f"N={len(items)} sources, M={len(layout.cells)} cells, "
                 f"source_reuse_limit='{settings.source_reuse_limit}'"
             )
@@ -2547,12 +2789,13 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             f"Cost and assignment working set requires {working_bytes:,} bytes, exceeding the configured "
             f"limit of {settings.max_cost_matrix_bytes:,} bytes"
         )
-    if settings.matching_algorithm == "ranked_grayscale":
-        if settings.image_mode != "grayscale":
+    if settings.matching_algorithm in ("ranked_grayscale", "mean_oklab_pca"):
+        is_oklab = settings.matching_algorithm == "mean_oklab_pca"
+        if not is_oklab and settings.image_mode != "grayscale":
             raise LayoutError("ranked matching requires image_mode='grayscale'")
-        if settings.descriptor_mode != "4x4":
+        if not is_oklab and settings.descriptor_mode != "4x4":
             raise LayoutError("ranked matching requires descriptor_mode='4x4'")
-        if settings.blend_strength != 0.0:
+        if not is_oklab and settings.blend_strength != 0.0:
             raise LayoutError("ranked matching does not support nonzero blend_strength")
         source_shapes = []
         source_metadata = []
@@ -2584,11 +2827,13 @@ def calculate_costs_from_items(layout: LayoutResult, target: np.ndarray,
             if callable(release):
                 release()
 
-        return _ranked_cost_calculation(
+        calculation_function = _oklab_cost_calculation if is_oklab else _ranked_cost_calculation
+        kwargs = {"cost_profile": cost_profile} if is_oklab else {}
+        return calculation_function(
             layout, target_pixels, ids, load_ranked_source, settings,
             source_shapes=tuple(source_shapes), source_metadata=tuple(source_metadata),
             source_release=release_ranked_source, cancel_event=cancel_event,
-            progress_callback=progress_callback,
+            progress_callback=progress_callback, **kwargs,
         )
     if settings.matching_algorithm == "sparse":
         def load_sparse_source(source_index: int) -> np.ndarray:
@@ -2982,7 +3227,7 @@ def build_preview_data_from_items(layout: LayoutResult, target_id: str, target: 
         assignment=assignment,
         cost_calculation=calculation,
         cost_version=COST_VERSION,
-        score_version=SCORE_VERSION,
+        score_version=assignment.score_version,
         image_mode=calculation.image_mode,
         correction_method=calculation.correction_method,
         correction_scope=calculation.correction_scope,
@@ -3019,7 +3264,7 @@ def build_preview_data(layout: LayoutResult, target_id: str, target: np.ndarray,
         assignment=assignment,
         cost_calculation=calculation,
         cost_version=COST_VERSION,
-        score_version=SCORE_VERSION,
+        score_version=assignment.score_version,
         image_mode=calculation.image_mode,
         correction_method=calculation.correction_method,
         correction_scope=calculation.correction_scope,

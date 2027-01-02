@@ -155,6 +155,17 @@ python -m photomosaic compare \
   --width 2400 --height 3600 photos/*
 ```
 
+For fast full-color rank matching:
+
+```sh
+photomosaic compare \
+  --image-mode full_color \
+  --matching-algorithm mean_oklab_pca \
+  --oklab-candidate-window 32 \
+  --candidate photos/target.jpg \
+  --width 2400 --height 3600 photos/*
+```
+
 Set `JOB_ID` to the `job_id` in the reviewed score or comparison JSON for the
 corresponding command. The CLI recalculates the assignment and refuses
 publication if the ID does not match. The ID binds the chosen assignment,
@@ -200,7 +211,7 @@ EXIF orientation is applied before that step and original files are unchanged.
 See `python -m photomosaic compare --help` and `score --help` for tile shape,
 cell limit, blending and single-target scoring.
 
-CLI score and compare commands expose `--matching-algorithm exact|greedy|greedy_swaps|sparse|ranked_grayscale` (Exact is the default). They also accept `--source-reuse-limit one|two|three|unlimited`, `--swap-iteration-limit`, `--sparse-candidate-count`, `--sparse-fallback none|greedy_swaps`, `--descriptor-mode 4x4|multiscale`, and `--image-mode full_color|grayscale`. Existing `--blend`, tile shape, and tile-fit options remain unchanged. For explicit Fast Approximate parity use sparse, reuse one, K 30, fallback none, 4x4 descriptors, full color, and blend 0.
+CLI score and compare commands expose `--matching-algorithm exact|greedy|greedy_swaps|sparse|ranked_grayscale|mean_oklab_pca` (Exact is the default). They also accept `--source-reuse-limit one|two|three|unlimited`, `--swap-iteration-limit`, `--sparse-candidate-count`, `--sparse-fallback none|greedy_swaps`, `--descriptor-mode 4x4|multiscale`, and `--image-mode full_color|grayscale`. Existing `--blend`, tile shape, and tile-fit options remain unchanged. For explicit Fast Approximate parity use sparse, reuse one, K 30, fallback none, 4x4 descriptors, full color, and blend 0.
 
 Ranked Structure is a grayscale-only heuristic, requires `--blend 0` and
 `--descriptor-mode 4x4`, and uses CIELAB lightness descriptors. Its `--ranked-candidate-window`
@@ -213,6 +224,25 @@ optimality scope, and source reuse counts; the result is not globally optimal.
 For M sources, N cells and a fixed window K, descriptor and PCA setup is
 O(M+N), sorting is O(M log M + N log N), and the retained candidate graph
 requires O(NK) time and space instead of an M-by-N cost matrix.
+
+Fast Color Rank (OKLab) is a full-color heuristic using mean linear-light
+color converted to OKLab and a PCA rank fitted to the combined source and
+target means. It compares squared OKLab distances only within the configured
+`--oklab-candidate-window` (default 32, range 1–256). It preserves mean color
+and brightness but not tile structure, and is neither globally optimal nor a
+CIEDE2000 comparison. Source reuse capacity applies; the bounded greedy
+assignment can fail even when the candidate graph is feasible, and never
+falls back to another algorithm. Matching
+correction cannot use a nonzero blend; render-only correction does not change
+the ranking. JSON metadata identifies the heuristic, window and reuse counts.
+OKLab RMSE uses OKLab distance units; its relative score v2 is
+`100 * max(0, 1 - RMSE)` and its advisory threshold is unconfigured.
+The provisional 20.0 threshold applies only to the other matching modes.
+For M sources, N cells and a fixed window K, PCA setup is O(M+N), sorting is
+O(M log M + N log N), and the candidate graph requires O(NK) time and space;
+no M-by-N cost matrix is constructed.
+The synthetic mean-only complexity benchmark (not a visual-quality test) is
+run with `PYTHONPATH=. python tests/benchmark_mean_oklab.py --sizes 2000 4000 --window 32`.
 
 Matching modes expose Exact as the quality reference and Fast Approximate,
 Greedy Approximate, or Sparse Approximate for larger pools. Sparse mode uses
